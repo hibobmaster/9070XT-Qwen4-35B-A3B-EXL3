@@ -130,8 +130,9 @@ int run_http_server(int port, Qwen4DecodeEngine& engine, const BpeTokenizer& tok
 
 int main(int argc, char** argv) {
     int port = 8080;
-    int ctx_len = 8192;
+    int ctx_len = 393216;  // 384K default: leaves 0.83 GiB VRAM free for on-demand 0.77 GiB Vision tower!
     bool benchmark_only = false;
+    bool multimodal_bench = false;
     bool load_weights = false;
     std::string model_dir;
 
@@ -140,6 +141,7 @@ int main(int argc, char** argv) {
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
         else if (arg == "--ctx" && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
         else if (arg == "--benchmark") benchmark_only = true;
+        else if (arg == "--multimodal-benchmark") multimodal_bench = true;
         else if (arg == "--load-weights") load_weights = true;
         else if (arg == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
     }
@@ -150,6 +152,7 @@ int main(int argc, char** argv) {
     Qwen4ModelConfig cfg;
     cfg.max_seq_len = ctx_len;
     Qwen4DecodeEngine engine;
+    OnDemandVisionStreamer vision_streamer;
 
     if (!model_dir.empty()) {
         std::string tok_path = (fs::path(model_dir) / "tokenizer.json").string();
@@ -159,6 +162,13 @@ int main(int argc, char** argv) {
                         tokenizer.vocab_size(), tok_path.c_str());
         }
         if (load_weights) {
+            if (multimodal_bench) {
+                SafetensorsRepo vis_repo;
+                vis_repo.open(model_dir);
+                vision_streamer.load_from_repo(vis_repo);
+                std::printf("[VISION] Loaded %.2f GiB BF16 Vision tower into pinned host RAM\n",
+                            vision_streamer.bytes() / 1073741824.0);
+            }
             engine.load_from_checkpoint(model_dir, cfg);
         } else {
             SafetensorsRepo repo;
@@ -176,6 +186,42 @@ int main(int argc, char** argv) {
         }
     } else {
         engine.init_synthetic_40layer(cfg, nullptr);
+    }
+
+    if (multimodal_bench) {
+        // Test on-demand Vision staging right alongside the full 384K INT4 KV cache + 40L + MTP!
+        float stage_ms = vision_streamer.stage_to_gpu();
+        size_t free_peak = 0, total_v = 0;
+        HIP_CHECK(hipMemGetInfo(&free_peak, &total_v));
+        double stage_gbps = (static_cast<double>(vision_streamer.bytes()) / 1e9) / (stage_ms / 1e3);
+        std::printf("\n=== ON-DEMAND VISION TOWER STAGE (PCIe 5.0 x16 @ %dK KV ALLOCATED) ===\n",
+                    ctx_len / 1024);
+        std::printf("  Vision DMA (%.2f GiB Pinned -> VRAM): %.2f ms (%.1f GB/s)\n",
+                    vision_streamer.bytes() / 1073741824.0, stage_ms, stage_gbps);
+        std::printf("  Peak VRAM Free WITH Vision Resident:  %.2f / %.2f GiB\n",
+                    free_peak / 1073741824.0, total_v / 1073741824.0);
+        vision_streamer.release_gpu();
+        size_t free_after = 0;
+        HIP_CHECK(hipMemGetInfo(&free_after, &total_v));
+        std::printf("  VRAM Free After Vision Release:       %.2f / %.2f GiB\n\n",
+                    free_after / 1073741824.0, total_v / 1073741824.0);
+
+        // Benchmark multimodal prompt decode across 1K, 128K, 256K, 384K (e.g. image + long doc)
+        const int test_ctxs[] = {1024, 131072, 262144, 393216};
+        std::printf("========================================================================================\n");
+        std::printf("%-10s | %-11s | %-11s | %-11s | %-12s | %-12s\n",
+                    "Context", "Vision DMA", "M=1 Decode", "M=4 Verify", "MTP @ 80%", "MTP Ceiling");
+        std::printf("----------------------------------------------------------------------------------------\n");
+        for (int c : test_ctxs) {
+            if (c > ctx_len) continue;
+            float dma_ms = vision_streamer.stage_to_gpu();
+            vision_streamer.release_gpu();
+            auto m = engine.benchmark_mtp_decode(2, 15, c - 5);
+            std::printf("%-4dK      | %6.2f ms   | %6.1f t/s  | %6.2f ms   | %6.1f t/s   | %6.1f t/s\n",
+                        c / 1024, dma_ms, m.m1_tok_s, m.verify_m4_ms, m.eff_tok_s_80, m.eff_tok_s_max);
+        }
+        std::printf("========================================================================================\n");
+        return 0;
     }
 
     if (benchmark_only) {
