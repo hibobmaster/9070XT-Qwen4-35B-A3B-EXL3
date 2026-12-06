@@ -121,11 +121,13 @@ public:
         bool use_hip_graph = true,
         const std::function<void(int32_t)>& on_token = nullptr);
 
-    // Benchmark N decode steps and return average latency & tok/s.
-    DecodeTimings benchmark_decode(int warmup_steps, int bench_steps, bool use_hip_graph = true);
+    // Benchmark N decode steps at context position `bench_pos` and return average latency & tok/s.
+    DecodeTimings benchmark_decode(int warmup_steps, int bench_steps, bool use_hip_graph = true,
+                                   int bench_pos = 1023);
 
     // Benchmark full MTP speculative pipeline (real mtp.layers.0 + M=4 40-layer HIP Graph verify).
-    MtpBenchmarkResult benchmark_mtp_decode(int warmup_steps = 3, int bench_steps = 20);
+    MtpBenchmarkResult benchmark_mtp_decode(int warmup_steps = 3, int bench_steps = 20,
+                                            int bench_pos = 1023);
 
 private:
     void load_embed_row_to_pinned(int32_t token_id);

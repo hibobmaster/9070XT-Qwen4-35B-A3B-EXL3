@@ -130,6 +130,7 @@ int run_http_server(int port, Qwen4DecodeEngine& engine, const BpeTokenizer& tok
 
 int main(int argc, char** argv) {
     int port = 8080;
+    int ctx_len = 8192;
     bool benchmark_only = false;
     bool load_weights = false;
     std::string model_dir;
@@ -137,6 +138,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (arg == "--ctx" && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--load-weights") load_weights = true;
         else if (arg == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
@@ -146,6 +148,7 @@ int main(int argc, char** argv) {
 
     BpeTokenizer tokenizer;
     Qwen4ModelConfig cfg;
+    cfg.max_seq_len = ctx_len;
     Qwen4DecodeEngine engine;
 
     if (!model_dir.empty()) {
@@ -176,7 +179,10 @@ int main(int argc, char** argv) {
     }
 
     if (benchmark_only) {
-        auto m = engine.benchmark_mtp_decode(3, 20);
+        const int bench_pos = std::max(1023, ctx_len - 5);
+        std::printf("Context Length: %d tokens (INT4 Paged KV Cache allocated, pos=%d)\n",
+                    ctx_len, bench_pos);
+        auto m = engine.benchmark_mtp_decode(3, 20, bench_pos);
         std::printf("--------------------------------------------------------------------------------\n");
         std::printf("M=1  Decode (40L HIP Graph + fdot2):  %6.2f ms/tok  (%6.1f tok/s)\n",
                     m.m1_ms, m.m1_tok_s);

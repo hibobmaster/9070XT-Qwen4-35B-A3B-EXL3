@@ -663,9 +663,9 @@ int32_t Qwen4DecodeEngine::decode_step(
 }
 
 DecodeTimings Qwen4DecodeEngine::benchmark_decode(
-    int warmup_steps, int bench_steps, bool use_hip_graph)
+    int warmup_steps, int bench_steps, bool use_hip_graph, int bench_pos)
 {
-    const int fixed_pos = 1023;  // steady-state 1K context for clean graph benchmark
+    const int fixed_pos = std::min(bench_pos, cfg_.max_seq_len - 5);
     for (int i = 0; i < warmup_steps; ++i) {
         (void)decode_step(10 + i, 20 + i, 30 + i, fixed_pos, use_hip_graph);
     }
@@ -758,15 +758,31 @@ void Qwen4DecodeEngine::run_mtp_draft_1(int pos, hipStream_t stream) {
                 d_argmax_vals_, d_argmax_ids_, stream);
 }
 
-MtpBenchmarkResult Qwen4DecodeEngine::benchmark_mtp_decode(int warmup_steps, int bench_steps) {
+MtpBenchmarkResult Qwen4DecodeEngine::benchmark_mtp_decode(
+    int warmup_steps, int bench_steps, int bench_pos)
+{
     MtpBenchmarkResult r;
 
+    const int pos = std::min(bench_pos, cfg_.max_seq_len - 5);
+
+    // Populate QSA selected_blocks spread across the full context [0 .. num_comp-1]
+    // to simulate realistic non-contiguous long-context sparse KV cache gathers!
+    const int num_comp = (pos + 1) / cfg_.qsa.indexer_compress_ratio;
+    const int budget = cfg_.qsa.indexer_budget;
+    if (num_comp > budget) {
+        std::vector<int32_t> sel(budget);
+        for (int i = 0; i < budget; ++i) {
+            sel[i] = static_cast<int32_t>((static_cast<int64_t>(i) * num_comp) / budget);
+        }
+        HIP_CHECK(hipMemcpy(d_selected_blocks_, sel.data(),
+                            budget * sizeof(int32_t), hipMemcpyHostToDevice));
+    }
+
     // 1. Measure M=1 baseline (with v_dot2_f32_f16)
-    auto t1 = benchmark_decode(warmup_steps, bench_steps, true);
+    auto t1 = benchmark_decode(warmup_steps, bench_steps, true, pos);
     r.m1_ms = t1.total_ms;
     r.m1_tok_s = t1.tok_per_sec;
 
-    const int pos = 1023;
     int32_t pos_m4[12] = {pos, pos, pos, pos + 1, pos + 1, pos + 1,
                           pos + 2, pos + 2, pos + 2, pos + 3, pos + 3, pos + 3};
     HIP_CHECK(hipMemcpyAsync(d_pos_ids_, pos_m4, sizeof(pos_m4), hipMemcpyHostToDevice, compute_stream_));
