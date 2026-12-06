@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.21)
+project(qwen4_hip_engine LANGUAGES CXX HIP)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+
+# Target AMD Radeon RX 9070 XT (RDNA 4 / gfx1201)
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES "gfx1201")
+endif()
+
+find_package(hip REQUIRED PATHS /opt/rocm)
+set(CMAKE_BUILD_RPATH "/opt/rocm/lib")
+
+add_library(qwen4_engine STATIC
+    src/loader/safetensors.cpp
+    src/loader/checkpoint_loader.cpp
+    src/tokenizer/bpe_tokenizer.cpp
+    src/engram/engram_store.cpp
+    src/model/qwen4_model.cpp
+    src/model/mtp_speculative.cpp
+    src/kernels/exl3_gemv.hip
+    src/kernels/exl3_wmma.hip
+    src/kernels/hyper_conn.hip
+    src/kernels/moe_grouped.hip
+    src/kernels/deltanet.hip
+    src/kernels/qsa_attention.hip
+    src/kernels/sampling.hip
+)
+
+target_include_directories(qwen4_engine PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(qwen4_engine PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -fno-gpu-rdc -Wall>
+)
+
+target_link_libraries(qwen4_engine PUBLIC hip::host)
+
+# Phase 1 Parity Test
+add_executable(test_exl3_parity tests/test_exl3_parity.cpp)
+target_link_libraries(test_exl3_parity PRIVATE qwen4_engine)
+target_compile_options(test_exl3_parity PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Phase 1 RX 9070 XT Bandwidth & Latency Benchmark
+add_executable(bench_gfx1201 tests/bench_gfx1201.cpp)
+target_link_libraries(bench_gfx1201 PRIVATE qwen4_engine)
+target_compile_options(bench_gfx1201 PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Phase 2 Core Qwen4 Operator Parity & Benchmarks
+add_executable(test_phase2_ops tests/test_phase2_ops.cpp)
+target_link_libraries(test_phase2_ops PRIVATE qwen4_engine)
+target_compile_options(test_phase2_ops PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Phase 3 Tiered Engram (io_uring) + Full 40-Layer HIP Graph Decode Benchmark
+add_executable(test_phase3_engine tests/test_phase3_engine.cpp)
+target_link_libraries(test_phase3_engine PRIVATE qwen4_engine)
+target_compile_options(test_phase3_engine PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Phase 4 gfx1201 WMMA Prefill + MTP Speculative + PCIe 5.0 Vision Streamer Suite
+add_executable(test_phase4_wmma_mtp tests/test_phase4_wmma_mtp.cpp)
+target_link_libraries(test_phase4_wmma_mtp PRIVATE qwen4_engine)
+target_compile_options(test_phase4_wmma_mtp PRIVATE -O3 -march=native -Wall -Wextra)
+
+# OpenAI-Compatible HTTP Server & CLI Runner
+add_executable(qwen4_server src/server/qwen4_server.cpp)
+target_link_libraries(qwen4_server PRIVATE qwen4_engine)
+target_compile_options(qwen4_server PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Qwen4 BPE Tokenizer & End-to-End Generate Test
+add_executable(test_tokenizer_and_loader tests/test_tokenizer_and_loader.cpp)
+target_link_libraries(test_tokenizer_and_loader PRIVATE qwen4_engine)
+target_compile_options(test_tokenizer_and_loader PRIVATE -O3 -march=native -Wall -Wextra)

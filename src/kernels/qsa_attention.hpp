@@ -1,0 +1,84 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cstdint>
+
+namespace qwen4 {
+
+// Group-32 symmetric INT4 KV block (18 bytes per 32 elements = 0.5625 B/elem):
+// 256K tokens across 11 full-attn layers (2 KV heads x 256 dim) = 1.547 GiB!
+struct alignas(2) Int4Group32 {
+    __half scale;        // max_abs / 7.0f
+    uint8_t q[16];       // 32 signed int4 values biased by +8 (range [1..15] -> [-7..+7])
+};
+static_assert(sizeof(Int4Group32) == 18, "Int4Group32 must be 18 bytes");
+
+// Compressed QSA Indexer Key (1 head x 128 dim, 1 entry per 4 tokens, INT8 + scale = 130 bytes)
+struct alignas(2) Int8Vec128 {
+    __half scale;
+    int8_t q[128];
+};
+
+struct QsaConfig {
+    int num_q_heads = 16;
+    int num_kv_heads = 2;
+    int head_dim = 256;               // 8 Int4Group32 groups per head
+    int page_tokens = 16;             // tokens per KV page
+    int indexer_n_heads = 4;
+    int indexer_head_dim = 128;
+    int indexer_compress_ratio = 4;   // 4 tokens per compressed block
+    int indexer_budget = 2048;        // max selected compressed blocks (<= 8192 tokens)
+};
+
+// Append one token's K [2, 256] and V [2, 256] into the INT4 paged KV cache at token_pos.
+// k_pages / v_pages layout: [num_pages, page_tokens, num_kv_heads, head_dim / 32] of Int4Group32.
+void kv_cache_append_int4(
+    const __half* d_k,                // [num_kv_heads, head_dim]
+    const __half* d_v,                // [num_kv_heads, head_dim]
+    const int32_t* d_page_table,      // [max_pages] logical page -> physical page
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    int token_pos,
+    const QsaConfig& cfg,
+    hipStream_t stream = nullptr);
+
+// Append/update compressed indexer K vector for block_idx = token_pos / 4.
+void qsa_indexer_append_k(
+    const __half* d_idx_k,            // [128]
+    Int8Vec128* d_idx_k_cache,        // [max_compressed_blocks]
+    int compressed_idx,
+    hipStream_t stream = nullptr);
+
+// Stage 1: Score all compressed indexer blocks [0..num_compressed-1] against idx_q [4, 128]
+// and select top-K (K = min(num_compressed, indexer_budget)) block indices.
+void qsa_indexer_score_and_select(
+    const __half* d_idx_q,            // [4, 128]
+    const Int8Vec128* d_idx_k_cache,  // [num_compressed]
+    float* d_scores_scratch,          // [num_compressed]
+    int32_t* d_selected_blocks,       // [indexer_budget] output compressed block indices
+    int num_compressed,
+    int* out_num_selected,
+    const QsaConfig& cfg,
+    hipStream_t stream = nullptr);
+
+// Stage 2: Sparse FlashDecoding over ONLY the selected compressed blocks (each = 4 tokens)
+// from the INT4 paged KV cache, using Split-K across RX 9070 XT's 64 CUs.
+// Scratch required: d_split_o [num_q_heads, num_splits, head_dim] float,
+//                   d_split_ml [num_q_heads, num_splits, 2] float (max, lse).
+void qsa_sparse_flash_decode_int4(
+    const __half* d_q,                // [num_q_heads, head_dim]
+    const int32_t* d_page_table,      // [max_pages]
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    const int32_t* d_selected_blocks, // [num_selected] compressed block indices
+    int num_selected,
+    int seq_len,                      // total valid tokens (clamps last compressed block)
+    float* d_split_o,                 // [num_q_heads, num_splits, head_dim]
+    float* d_split_ml,                // [num_q_heads, num_splits, 2]
+    __half* d_out,                    // [num_q_heads, head_dim]
+    const QsaConfig& cfg,
+    int num_splits = 8,
+    hipStream_t stream = nullptr);
+
+}  // namespace qwen4

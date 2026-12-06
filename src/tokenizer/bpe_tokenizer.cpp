@@ -1,0 +1,498 @@
+#include "tokenizer/bpe_tokenizer.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <climits>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+
+namespace qwen4 {
+
+namespace {
+
+std::string cp_to_utf8(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        s.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+// Fast streaming JSON scanner for Hugging Face tokenizer.json (handles 13+ MB files in ~50 ms).
+class FastJson {
+public:
+    FastJson(const char* data, size_t len) : s_(data), len_(len) {}
+
+    void skip_ws() {
+        while (pos_ < len_ && static_cast<unsigned char>(s_[pos_]) <= 32) ++pos_;
+    }
+
+    char peek() {
+        skip_ws();
+        return pos_ < len_ ? s_[pos_] : '\0';
+    }
+
+    void expect(char c) {
+        skip_ws();
+        if (pos_ >= len_ || s_[pos_] != c) {
+            throw std::runtime_error(std::string("tokenizer.json: expected '") + c + "'");
+        }
+        ++pos_;
+    }
+
+    static int hex_val(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return 0;
+    }
+
+    std::string parse_string() {
+        expect('"');
+        std::string out;
+        while (pos_ < len_) {
+            char c = s_[pos_++];
+            if (c == '"') return out;
+            if (c == '\\' && pos_ < len_) {
+                char e = s_[pos_++];
+                switch (e) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > len_) throw std::runtime_error("tokenizer.json: bad \\u");
+                        uint32_t cp = (hex_val(s_[pos_]) << 12) | (hex_val(s_[pos_ + 1]) << 8) |
+                                      (hex_val(s_[pos_ + 2]) << 4) | hex_val(s_[pos_ + 3]);
+                        pos_ += 4;
+                        // Handle UTF-16 surrogate pair
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= len_ &&
+                            s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                            uint32_t lo = (hex_val(s_[pos_ + 2]) << 12) | (hex_val(s_[pos_ + 3]) << 8) |
+                                          (hex_val(s_[pos_ + 4]) << 4) | hex_val(s_[pos_ + 5]);
+                            pos_ += 6;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                        out += cp_to_utf8(cp);
+                        break;
+                    }
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        throw std::runtime_error("tokenizer.json: unterminated string");
+    }
+
+    int64_t parse_int() {
+        skip_ws();
+        bool neg = false;
+        if (pos_ < len_ && s_[pos_] == '-') { neg = true; ++pos_; }
+        int64_t v = 0;
+        while (pos_ < len_ && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+            v = v * 10 + (s_[pos_++] - '0');
+        }
+        return neg ? -v : v;
+    }
+
+    bool parse_bool() {
+        skip_ws();
+        if (pos_ + 4 <= len_ && std::memcmp(s_ + pos_, "true", 4) == 0) {
+            pos_ += 4;
+            return true;
+        }
+        if (pos_ + 5 <= len_ && std::memcmp(s_ + pos_, "false", 5) == 0) {
+            pos_ += 5;
+            return false;
+        }
+        skip_value();
+        return false;
+    }
+
+    void skip_value() {
+        char c = peek();
+        if (c == '"') {
+            (void)parse_string();
+        } else if (c == '{') {
+            ++pos_;
+            if (peek() == '}') { ++pos_; return; }
+            while (true) {
+                (void)parse_string();
+                expect(':');
+                skip_value();
+                if (peek() == ',') { ++pos_; continue; }
+                expect('}');
+                break;
+            }
+        } else if (c == '[') {
+            ++pos_;
+            if (peek() == ']') { ++pos_; return; }
+            while (true) {
+                skip_value();
+                if (peek() == ',') { ++pos_; continue; }
+                expect(']');
+                break;
+            }
+        } else {
+            while (pos_ < len_ && s_[pos_] != ',' && s_[pos_] != '}' && s_[pos_] != ']' &&
+                   static_cast<unsigned char>(s_[pos_]) > 32) {
+                ++pos_;
+            }
+        }
+    }
+
+private:
+    const char* s_;
+    size_t len_;
+    size_t pos_ = 0;
+};
+
+// Lightweight pre-tokenizer splitting roughly like Qwen/GPT-4 regex:
+// groups contractions/words, numbers (1-3 digits), whitespace, and punctuation.
+void pretokenize_qwen(const std::string& s, std::vector<std::string>& pieces) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        // Whitespace + optional following letters
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (c == '\n' || c == '\r') {
+                size_t start = i++;
+                while (i < n && (s[i] == '\n' || s[i] == '\r')) ++i;
+                pieces.emplace_back(s.data() + start, i - start);
+            } else {
+                size_t start = i++;
+                // Attach single leading space to following word (GPT-2/Qwen BPE style)
+                if (i < n && std::isalpha(static_cast<unsigned char>(s[i]))) {
+                    while (i < n && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
+                    pieces.emplace_back(s.data() + start, i - start);
+                } else {
+                    while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+                    pieces.emplace_back(s.data() + start, i - start);
+                }
+            }
+        } else if (std::isalpha(c)) {
+            size_t start = i++;
+            while (i < n && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
+            pieces.emplace_back(s.data() + start, i - start);
+        } else if (std::isdigit(c)) {
+            // Qwen splits individual digits
+            pieces.emplace_back(s.data() + i, 1);
+            ++i;
+        } else if (c >= 0x80) {
+            // Non-ASCII UTF-8 codepoint
+            size_t start = i++;
+            while (i < n && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
+            pieces.emplace_back(s.data() + start, i - start);
+        } else {
+            pieces.emplace_back(s.data() + i, 1);
+            ++i;
+        }
+    }
+}
+
+}  // namespace
+
+void BpeTokenizer::init_byte_tables() {
+    bool printable[256] = {};
+    for (int b = 33; b <= 126; ++b) printable[b] = true;
+    for (int b = 161; b <= 172; ++b) printable[b] = true;
+    for (int b = 174; b <= 255; ++b) printable[b] = true;
+
+    int extra = 0;
+    for (int b = 0; b < 256; ++b) {
+        uint32_t cp = printable[b] ? static_cast<uint32_t>(b) : static_cast<uint32_t>(256 + extra++);
+        byte_to_utf8_[b] = cp_to_utf8(cp);
+        utf8_to_byte_[byte_to_utf8_[b]] = static_cast<uint8_t>(b);
+    }
+}
+
+void BpeTokenizer::load(const std::string& tokenizer_json_path) {
+    init_byte_tables();
+    token_to_id_.clear();
+    id_to_token_.clear();
+    merge_ranks_.clear();
+    special_tokens_.clear();
+
+    std::ifstream ifs(tokenizer_json_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        throw std::runtime_error("BpeTokenizer: cannot open " + tokenizer_json_path);
+    }
+    size_t sz = static_cast<size_t>(ifs.tellg());
+    ifs.seekg(0);
+    std::string buf(sz, '\0');
+    ifs.read(buf.data(), static_cast<std::streamsize>(sz));
+
+    FastJson js(buf.data(), buf.size());
+    js.expect('{');
+    int32_t max_id = -1;
+
+    if (js.peek() != '}') {
+        while (true) {
+            std::string key = js.parse_string();
+            js.expect(':');
+            if (key == "added_tokens") {
+                js.expect('[');
+                if (js.peek() != ']') {
+                    while (true) {
+                        js.expect('{');
+                        SpecialTok st;
+                        if (js.peek() != '}') {
+                            while (true) {
+                                std::string fk = js.parse_string();
+                                js.expect(':');
+                                if (fk == "id") st.id = static_cast<int32_t>(js.parse_int());
+                                else if (fk == "content") st.content = js.parse_string();
+                                else if (fk == "special") st.is_special = js.parse_bool();
+                                else js.skip_value();
+                                if (js.peek() == ',') { js.expect(','); continue; }
+                                break;
+                            }
+                        }
+                        js.expect('}');
+                        if (st.id >= 0 && !st.content.empty()) {
+                            if (st.id > max_id) max_id = st.id;
+                            token_to_id_[st.content] = st.id;
+                            special_tokens_.push_back(st);
+                        }
+                        if (js.peek() == ',') { js.expect(','); continue; }
+                        break;
+                    }
+                }
+                js.expect(']');
+            } else if (key == "model") {
+                js.expect('{');
+                if (js.peek() != '}') {
+                    while (true) {
+                        std::string mk = js.parse_string();
+                        js.expect(':');
+                        if (mk == "vocab") {
+                            js.expect('{');
+                            if (js.peek() != '}') {
+                                while (true) {
+                                    std::string tok = js.parse_string();
+                                    js.expect(':');
+                                    int32_t id = static_cast<int32_t>(js.parse_int());
+                                    if (id > max_id) max_id = id;
+                                    token_to_id_.emplace(std::move(tok), id);
+                                    if (js.peek() == ',') { js.expect(','); continue; }
+                                    break;
+                                }
+                            }
+                            js.expect('}');
+                        } else if (mk == "merges") {
+                            js.expect('[');
+                            uint32_t rank = 0;
+                            if (js.peek() != ']') {
+                                while (true) {
+                                    std::string a, b;
+                                    if (js.peek() == '[') {
+                                        js.expect('[');
+                                        a = js.parse_string();
+                                        js.expect(',');
+                                        b = js.parse_string();
+                                        js.expect(']');
+                                    } else {
+                                        std::string line = js.parse_string();
+                                        size_t sp = line.find(' ');
+                                        if (sp != std::string::npos) {
+                                            a = line.substr(0, sp);
+                                            b = line.substr(sp + 1);
+                                        }
+                                    }
+                                    if (!a.empty() && !b.empty()) {
+                                        std::string pair_key;
+                                        pair_key.reserve(a.size() + 1 + b.size());
+                                        pair_key.append(a);
+                                        pair_key.push_back('\x1f');
+                                        pair_key.append(b);
+                                        merge_ranks_.emplace(std::move(pair_key), rank++);
+                                    }
+                                    if (js.peek() == ',') { js.expect(','); continue; }
+                                    break;
+                                }
+                            }
+                            js.expect(']');
+                        } else {
+                            js.skip_value();
+                        }
+                        if (js.peek() == ',') { js.expect(','); continue; }
+                        break;
+                    }
+                }
+                js.expect('}');
+            } else {
+                js.skip_value();
+            }
+            if (js.peek() == ',') { js.expect(','); continue; }
+            break;
+        }
+    }
+    js.expect('}');
+
+    id_to_token_.resize(static_cast<size_t>(max_id + 1));
+    is_special_id_.assign(static_cast<size_t>(max_id + 1), 0);
+    for (const auto& [tok, id] : token_to_id_) {
+        if (id >= 0 && static_cast<size_t>(id) < id_to_token_.size()) {
+            id_to_token_[static_cast<size_t>(id)] = tok;
+        }
+    }
+    for (const auto& st : special_tokens_) {
+        if (st.id >= 0 && static_cast<size_t>(st.id) < is_special_id_.size()) {
+            is_special_id_[static_cast<size_t>(st.id)] = st.is_special ? 1 : 0;
+        }
+        if (st.content == "<|endoftext|>") eos_id_ = st.id;
+        if (st.content == "<|im_end|>") im_end_id_ = st.id;
+    }
+
+    // Sort special tokens longest-first for greedy matching
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+              [](const SpecialTok& a, const SpecialTok& b) {
+                  return a.content.size() > b.content.size();
+              });
+}
+
+void BpeTokenizer::encode_bpe_piece(const std::string& piece, std::vector<int32_t>& out) const {
+    if (piece.empty()) return;
+
+    // Convert raw UTF-8 bytes into byte-level unicode symbols
+    std::vector<std::string> syms;
+    syms.reserve(piece.size());
+    for (unsigned char b : piece) {
+        syms.push_back(byte_to_utf8_[b]);
+    }
+
+    // Iterative lowest-rank BPE merge
+    while (syms.size() > 1) {
+        uint32_t best_rank = UINT32_MAX;
+        size_t best_idx = SIZE_MAX;
+        std::string key;
+
+        for (size_t i = 0; i + 1 < syms.size(); ++i) {
+            key.clear();
+            key.append(syms[i]);
+            key.push_back('\x1f');
+            key.append(syms[i + 1]);
+            auto it = merge_ranks_.find(key);
+            if (it != merge_ranks_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx == SIZE_MAX) break;
+
+        syms[best_idx] += syms[best_idx + 1];
+        syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    }
+
+    for (const auto& s : syms) {
+        auto it = token_to_id_.find(s);
+        if (it != token_to_id_.end()) {
+            out.push_back(it->second);
+        }
+    }
+}
+
+std::vector<int32_t> BpeTokenizer::encode(const std::string& text) const {
+    std::vector<int32_t> ids;
+    size_t pos = 0;
+    const size_t n = text.size();
+
+    while (pos < n) {
+        // Check for special token at current position
+        bool matched_special = false;
+        if (text[pos] == '<') {
+            for (const auto& st : special_tokens_) {
+                if (pos + st.content.size() <= n &&
+                    text.compare(pos, st.content.size(), st.content) == 0) {
+                    ids.push_back(st.id);
+                    pos += st.content.size();
+                    matched_special = true;
+                    break;
+                }
+            }
+        }
+        if (matched_special) continue;
+
+        // Scan up to next '<' (potential special token)
+        size_t next_lt = text.find('<', pos + 1);
+        size_t chunk_end = (next_lt == std::string::npos) ? n : next_lt;
+        std::vector<std::string> pieces;
+        pretokenize_qwen(text.substr(pos, chunk_end - pos), pieces);
+        for (const auto& p : pieces) {
+            encode_bpe_piece(p, ids);
+        }
+        pos = chunk_end;
+    }
+    return ids;
+}
+
+std::string BpeTokenizer::decode_token(int32_t id) const {
+    if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return "";
+    const std::string& tok = id_to_token_[static_cast<size_t>(id)];
+    if (is_special_id_[static_cast<size_t>(id)]) return tok;
+
+    std::string raw;
+    size_t i = 0;
+    while (i < tok.size()) {
+        unsigned char c = static_cast<unsigned char>(tok[i]);
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        std::string ch = tok.substr(i, len);
+        auto it = utf8_to_byte_.find(ch);
+        if (it != utf8_to_byte_.end()) {
+            raw.push_back(static_cast<char>(it->second));
+        } else {
+            raw += ch;
+        }
+        i += len;
+    }
+    return raw;
+}
+
+std::string BpeTokenizer::decode(const std::vector<int32_t>& ids, bool skip_special_tokens) const {
+    std::string out;
+    for (int32_t id : ids) {
+        if (skip_special_tokens && id >= 0 &&
+            static_cast<size_t>(id) < is_special_id_.size() &&
+            is_special_id_[static_cast<size_t>(id)]) {
+            continue;
+        }
+        out += decode_token(id);
+    }
+    return out;
+}
+
+std::string BpeTokenizer::format_chat(
+    const std::string& system_prompt,
+    const std::string& user_message) const
+{
+    std::string p;
+    if (!system_prompt.empty()) {
+        p += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+    }
+    p += "<|im_start|>user\n" + user_message + "<|im_end|>\n<|im_start|>assistant\n";
+    return p;
+}
+
+}  // namespace qwen4
