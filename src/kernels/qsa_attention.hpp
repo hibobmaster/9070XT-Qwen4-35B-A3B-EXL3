@@ -62,6 +62,17 @@ void qsa_indexer_score_and_select(
     const QsaConfig& cfg,
     hipStream_t stream = nullptr);
 
+// Pure-GPU, zero-host-sync (HIP Graph safe!) QSA indexer scoring + exact top-K block selection.
+// Selects top min(num_compressed, cfg.indexer_budget) compressed block indices in ascending order.
+void qsa_indexer_topk_gpu(
+    const __half* d_idx_q,            // [indexer_n_heads, 128]
+    const Int8Vec128* d_idx_k_cache,  // [num_compressed]
+    float* d_scores_scratch,          // [num_compressed]
+    int32_t* d_selected_blocks,       // [indexer_budget] output compressed block indices
+    int num_compressed,
+    const QsaConfig& cfg,
+    hipStream_t stream = nullptr);
+
 // Stage 2: Sparse FlashDecoding over ONLY the selected compressed blocks (each = 4 tokens)
 // from the INT4 paged KV cache, using Split-K across RX 9070 XT's 64 CUs.
 // Scratch required: d_split_o [num_q_heads, num_splits, head_dim] float,

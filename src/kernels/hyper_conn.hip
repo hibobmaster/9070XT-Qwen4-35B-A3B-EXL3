@@ -16,6 +16,10 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
 __global__ __launch_bounds__(256)
 void rmsnorm_fp16_kernel(
     const __half* __restrict__ in,
@@ -166,6 +170,653 @@ void hyper_conn_inject_out_kernel(
     }
 }
 
+// Fused Dynamic Hyper-Connections (hc_count = 4, fast path for D % 4 == 0):
+// 1 Wave32 (32 threads) per block, 4 halfs (uint2 = 8 bytes) per lane = 256B/wave (exact gfx1201 cacheline!).
+// Reads H [M, 4, D] ONCE into registers, computes x_in [M, D] AND updates H in-place with H_res [M, 4, 4].
+__global__ __launch_bounds__(32)
+void hyper_conn_dynamic_mix_vec4_kernel(
+    __half* __restrict__ streams,
+    const float* __restrict__ alpha,
+    const float* __restrict__ H_res,
+    __half* __restrict__ x_in,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx >= D) return;
+
+    const float* a = alpha + static_cast<size_t>(m) * 4;
+    const float a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+
+    const float* hr = H_res + static_cast<size_t>(m) * 16;
+
+    __half* base = streams + static_cast<size_t>(m) * 4 * D + idx;
+    float f[4][4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(base + static_cast<size_t>(c) * D);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        f[c][0] = __half2float(__low2half(h2[0]));
+        f[c][1] = __half2float(__high2half(h2[0]));
+        f[c][2] = __half2float(__low2half(h2[1]));
+        f[c][3] = __half2float(__high2half(h2[1]));
+    }
+
+    // 1. Sublayer input x_in[m, d] = sum_c alpha[m, c] * H_old[m, c, d]
+    float xo[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        xo[k] = fmaf(a3, f[3][k], fmaf(a2, f[2][k], fmaf(a1, f[1][k], a0 * f[0][k])));
+    }
+    uint2 x_pack;
+    __half2* xh2 = reinterpret_cast<__half2*>(&x_pack);
+    xh2[0] = __floats2half2_rn(xo[0], xo[1]);
+    xh2[1] = __floats2half2_rn(xo[2], xo[3]);
+    *reinterpret_cast<uint2*>(x_in + static_cast<size_t>(m) * D + idx) = x_pack;
+
+    // 2. In-place 4x4 residual stream transition: H_new[m, r, d] = sum_c H_res[m, r, c] * H_old[m, c, d]
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float r0 = hr[r * 4 + 0];
+        const float r1 = hr[r * 4 + 1];
+        const float r2 = hr[r * 4 + 2];
+        const float r3 = hr[r * 4 + 3];
+        float yo[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            yo[k] = fmaf(r3, f[3][k], fmaf(r2, f[2][k], fmaf(r1, f[1][k], r0 * f[0][k])));
+        }
+        uint2 y_pack;
+        __half2* yh2 = reinterpret_cast<__half2*>(&y_pack);
+        yh2[0] = __floats2half2_rn(yo[0], yo[1]);
+        yh2[1] = __floats2half2_rn(yo[2], yo[3]);
+        *reinterpret_cast<uint2*>(base + static_cast<size_t>(r) * D) = y_pack;
+    }
+}
+
+__global__ __launch_bounds__(64)
+void hyper_conn_dynamic_mix_scalar_kernel(
+    __half* __restrict__ streams,
+    const float* __restrict__ alpha,
+    const float* __restrict__ H_res,
+    __half* __restrict__ x_in,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= D) return;
+
+    const float* a = alpha + static_cast<size_t>(m) * 4;
+    const float* hr = H_res + static_cast<size_t>(m) * 16;
+    __half* base = streams + static_cast<size_t>(m) * 4 * D + idx;
+
+    const float f0 = __half2float(base[0 * D]);
+    const float f1 = __half2float(base[1 * D]);
+    const float f2 = __half2float(base[2 * D]);
+    const float f3 = __half2float(base[3 * D]);
+
+    const float xv = fmaf(a[3], f3, fmaf(a[2], f2, fmaf(a[1], f1, a[0] * f0)));
+    x_in[static_cast<size_t>(m) * D + idx] = __float2half_rn(xv);
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float yv = fmaf(hr[r * 4 + 3], f3,
+                         fmaf(hr[r * 4 + 2], f2,
+                         fmaf(hr[r * 4 + 1], f1, hr[r * 4 + 0] * f0)));
+        base[static_cast<size_t>(r) * D] = __float2half_rn(yv);
+    }
+}
+
+// Layer-1 PLE / Engram gated causal depthwise conv1d + norm_conv + SiLU (single-workgroup fused kernel).
+// Fast register-resident path for D <= 2048 (512 threads = 16 Wave32s, <= 2 half2 pairs = 4 channels/thread):
+// Loads norm weights, conv weights, and conv_state ONCE across all M tokens; stores conv_state ONCE.
+__global__ __launch_bounds__(512)
+void ple_gate_conv_fuse_reg2k_kernel(
+    const __half* __restrict__ query,
+    const __half* __restrict__ key,
+    const __half* __restrict__ value,
+    const __half* __restrict__ norm_query_w,
+    const __half* __restrict__ norm_key_w,
+    const __half* __restrict__ norm_conv_w,
+    const __half* __restrict__ conv_weight,
+    __half* __restrict__ conv_state,
+    __half* __restrict__ out,
+    int M,
+    int D,
+    float eps)
+{
+    constexpr int MAX_PAIRS = 2;  // up to 512 * 2 * 2 = 2048 channels
+    const int tid = threadIdx.x;  // 0..511
+    const int lane = tid & 31;
+    const int warp = tid >> 5;    // 0..15
+
+    __shared__ float s_red[3][16];
+    __shared__ float s_gate;
+    __shared__ float s_inv_rms_c;
+
+    // Preload per-channel weights and conv_state into registers once for all M tokens
+    float nwq[MAX_PAIRS * 2];
+    float nwk[MAX_PAIRS * 2];
+    float nwc[MAX_PAIRS * 2];
+    float cw0[MAX_PAIRS * 2], cw1[MAX_PAIRS * 2], cw2[MAX_PAIRS * 2], cw3[MAX_PAIRS * 2];
+    float st0[MAX_PAIRS * 2], st1[MAX_PAIRS * 2], st2[MAX_PAIRS * 2];
+
+    #pragma unroll
+    for (int p = 0; p < MAX_PAIRS; ++p) {
+        const int c = (p * 512 + tid) * 2;
+        if (c < D) {
+            const __half2 hq = *reinterpret_cast<const __half2*>(norm_query_w + c);
+            const __half2 hk = *reinterpret_cast<const __half2*>(norm_key_w + c);
+            const __half2 hc = *reinterpret_cast<const __half2*>(norm_conv_w + c);
+            nwq[p * 2 + 0] = __half2float(__low2half(hq));
+            nwq[p * 2 + 1] = __half2float(__high2half(hq));
+            nwk[p * 2 + 0] = __half2float(__low2half(hk));
+            nwk[p * 2 + 1] = __half2float(__high2half(hk));
+            nwc[p * 2 + 0] = __half2float(__low2half(hc));
+            nwc[p * 2 + 1] = __half2float(__high2half(hc));
+
+            // conv_weight [D, 4]: channels c and c+1 are 8 contiguous halfs = 16B uint4
+            const uint4 wv = *reinterpret_cast<const uint4*>(conv_weight + static_cast<size_t>(c) * 4);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+            cw0[p * 2 + 0] = __half2float(__low2half(w2[0]));
+            cw1[p * 2 + 0] = __half2float(__high2half(w2[0]));
+            cw2[p * 2 + 0] = __half2float(__low2half(w2[1]));
+            cw3[p * 2 + 0] = __half2float(__high2half(w2[1]));
+            cw0[p * 2 + 1] = __half2float(__low2half(w2[2]));
+            cw1[p * 2 + 1] = __half2float(__high2half(w2[2]));
+            cw2[p * 2 + 1] = __half2float(__low2half(w2[3]));
+            cw3[p * 2 + 1] = __half2float(__high2half(w2[3]));
+
+            // conv_state [D, 3]: channels c and c+1 are 6 contiguous halfs = 3 half2s (4B aligned)
+            const __half2* st_ptr = reinterpret_cast<const __half2*>(conv_state + static_cast<size_t>(c) * 3);
+            const __half2 s_a = st_ptr[0];
+            const __half2 s_b = st_ptr[1];
+            const __half2 s_c = st_ptr[2];
+            st0[p * 2 + 0] = __half2float(__low2half(s_a));
+            st1[p * 2 + 0] = __half2float(__high2half(s_a));
+            st2[p * 2 + 0] = __half2float(__low2half(s_b));
+            st0[p * 2 + 1] = __half2float(__high2half(s_b));
+            st1[p * 2 + 1] = __half2float(__low2half(s_c));
+            st2[p * 2 + 1] = __half2float(__high2half(s_c));
+        }
+    }
+
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float inv_sqrt_D = rsqrtf(static_cast<float>(D));
+
+    for (int m = 0; m < M; ++m) {
+        const __half* q_m = query + static_cast<size_t>(m) * D;
+        const __half* k_m = key   + static_cast<size_t>(m) * D;
+        const __half* v_m = value + static_cast<size_t>(m) * D;
+        __half* o_m       = out   + static_cast<size_t>(m) * D;
+
+        // Pass 1: single-pass Q_sq, K_sq, and raw (Q*wQ).(K*wK) dot product
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        float qk_dot = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int c = (p * 512 + tid) * 2;
+            if (c < D) {
+                const __half2 qh = *reinterpret_cast<const __half2*>(q_m + c);
+                const __half2 kh = *reinterpret_cast<const __half2*>(k_m + c);
+                const float q0 = __half2float(__low2half(qh));
+                const float q1 = __half2float(__high2half(qh));
+                const float k0 = __half2float(__low2half(kh));
+                const float k1 = __half2float(__high2half(kh));
+                q_sq = fmaf(q0, q0, fmaf(q1, q1, q_sq));
+                k_sq = fmaf(k0, k0, fmaf(k1, k1, k_sq));
+                qk_dot = fmaf(q0 * nwq[p * 2 + 0], k0 * nwk[p * 2 + 0], qk_dot);
+                qk_dot = fmaf(q1 * nwq[p * 2 + 1], k1 * nwk[p * 2 + 1], qk_dot);
+            }
+        }
+
+        q_sq   = warp_reduce_sum(q_sq);
+        k_sq   = warp_reduce_sum(k_sq);
+        qk_dot = warp_reduce_sum(qk_dot);
+        if (lane == 0) {
+            s_red[0][warp] = q_sq;
+            s_red[1][warp] = k_sq;
+            s_red[2][warp] = qk_dot;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float tq  = (lane < 16) ? s_red[0][lane] : 0.0f;
+            float tk  = (lane < 16) ? s_red[1][lane] : 0.0f;
+            float tqk = (lane < 16) ? s_red[2][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                tq  += __shfl_xor(tq, off, 32);
+                tk  += __shfl_xor(tk, off, 32);
+                tqk += __shfl_xor(tqk, off, 32);
+            }
+            if (lane == 0) {
+                const float inv_rms_q = rsqrtf(tq * inv_D + eps);
+                const float inv_rms_k = rsqrtf(tk * inv_D + eps);
+                const float scaled_dot = (tqk * inv_rms_q * inv_rms_k) * inv_sqrt_D;
+                s_gate = 1.0f / (1.0f + expf(-scaled_dot));
+            }
+        }
+        __syncthreads();
+        const float gate = s_gate;
+
+        // Pass 2: gate * V -> causal depthwise conv1d (width 4) + accumulate conv_out^2
+        float c_out[MAX_PAIRS * 2];
+        float c_sq = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int c = (p * 512 + tid) * 2;
+            if (c < D) {
+                const __half2 vh = *reinterpret_cast<const __half2*>(v_m + c);
+                const float u0 = gate * __half2float(__low2half(vh));
+                const float u1 = gate * __half2float(__high2half(vh));
+
+                const int i0 = p * 2 + 0;
+                const int i1 = p * 2 + 1;
+
+                const float y0 = fmaf(u0, cw3[i0], fmaf(st2[i0], cw2[i0], fmaf(st1[i0], cw1[i0], st0[i0] * cw0[i0])));
+                const float y1 = fmaf(u1, cw3[i1], fmaf(st2[i1], cw2[i1], fmaf(st1[i1], cw1[i1], st0[i1] * cw0[i1])));
+                st0[i0] = st1[i0]; st1[i0] = st2[i0]; st2[i0] = u0;
+                st0[i1] = st1[i1]; st1[i1] = st2[i1]; st2[i1] = u1;
+
+                c_out[i0] = y0;
+                c_out[i1] = y1;
+                c_sq = fmaf(y0, y0, fmaf(y1, y1, c_sq));
+            }
+        }
+
+        c_sq = warp_reduce_sum(c_sq);
+        if (lane == 0) s_red[0][warp] = c_sq;
+        __syncthreads();
+
+        if (warp == 0) {
+            float tc = (lane < 16) ? s_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) tc += __shfl_xor(tc, off, 32);
+            if (lane == 0) s_inv_rms_c = rsqrtf(tc * inv_D + eps);
+        }
+        __syncthreads();
+        const float inv_rms_c = s_inv_rms_c;
+
+        // Pass 3: norm_conv + SiLU -> write residual delta [m, D]
+        #pragma unroll
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int c = (p * 512 + tid) * 2;
+            if (c < D) {
+                const float z0 = c_out[p * 2 + 0] * inv_rms_c * nwc[p * 2 + 0];
+                const float z1 = c_out[p * 2 + 1] * inv_rms_c * nwc[p * 2 + 1];
+                *reinterpret_cast<__half2*>(o_m + c) = __floats2half2_rn(silu_f32(z0), silu_f32(z1));
+            }
+        }
+    }
+
+    // Store updated conv_state ONCE back to global memory
+    #pragma unroll
+    for (int p = 0; p < MAX_PAIRS; ++p) {
+        const int c = (p * 512 + tid) * 2;
+        if (c < D) {
+            __half2* st_ptr = reinterpret_cast<__half2*>(conv_state + static_cast<size_t>(c) * 3);
+            st_ptr[0] = __floats2half2_rn(st0[p * 2 + 0], st1[p * 2 + 0]);
+            st_ptr[1] = __floats2half2_rn(st2[p * 2 + 0], st0[p * 2 + 1]);
+            st_ptr[2] = __floats2half2_rn(st1[p * 2 + 1], st2[p * 2 + 1]);
+        }
+    }
+}
+
+// Fast path for 2048 < D <= 8192 (e.g. D = 8192 = 4 * 2048 full HC PLE width!):
+// 512 threads = 16 Wave32s, <= 8 half2 pairs = 16 channels/thread, conv_out[16] held in registers.
+__global__ __launch_bounds__(512)
+void ple_gate_conv_fuse_reg8k_kernel(
+    const __half* __restrict__ query,
+    const __half* __restrict__ key,
+    const __half* __restrict__ value,
+    const __half* __restrict__ norm_query_w,
+    const __half* __restrict__ norm_key_w,
+    const __half* __restrict__ norm_conv_w,
+    const __half* __restrict__ conv_weight,
+    __half* __restrict__ conv_state,
+    __half* __restrict__ out,
+    int M,
+    int D,
+    float eps)
+{
+    constexpr int MAX_PAIRS = 8;  // up to 512 * 8 * 2 = 8192 channels
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_red[3][16];
+    __shared__ float s_gate;
+    __shared__ float s_inv_rms_c;
+
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float inv_sqrt_D = rsqrtf(static_cast<float>(D));
+
+    for (int m = 0; m < M; ++m) {
+        const __half* q_m = query + static_cast<size_t>(m) * D;
+        const __half* k_m = key   + static_cast<size_t>(m) * D;
+        const __half* v_m = value + static_cast<size_t>(m) * D;
+        __half* o_m       = out   + static_cast<size_t>(m) * D;
+
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        float qk_dot = 0.0f;
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int c = (p * 512 + tid) * 2;
+            if (c >= D) break;
+            const __half2 qh  = *reinterpret_cast<const __half2*>(q_m + c);
+            const __half2 kh  = *reinterpret_cast<const __half2*>(k_m + c);
+            const __half2 wqh = *reinterpret_cast<const __half2*>(norm_query_w + c);
+            const __half2 wkh = *reinterpret_cast<const __half2*>(norm_key_w + c);
+            const float q0 = __half2float(__low2half(qh));
+            const float q1 = __half2float(__high2half(qh));
+            const float k0 = __half2float(__low2half(kh));
+            const float k1 = __half2float(__high2half(kh));
+            q_sq = fmaf(q0, q0, fmaf(q1, q1, q_sq));
+            k_sq = fmaf(k0, k0, fmaf(k1, k1, k_sq));
+            qk_dot = fmaf(q0 * __half2float(__low2half(wqh)),  k0 * __half2float(__low2half(wkh)),  qk_dot);
+            qk_dot = fmaf(q1 * __half2float(__high2half(wqh)), k1 * __half2float(__high2half(wkh)), qk_dot);
+        }
+
+        q_sq   = warp_reduce_sum(q_sq);
+        k_sq   = warp_reduce_sum(k_sq);
+        qk_dot = warp_reduce_sum(qk_dot);
+        if (lane == 0) {
+            s_red[0][warp] = q_sq;
+            s_red[1][warp] = k_sq;
+            s_red[2][warp] = qk_dot;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float tq  = (lane < 16) ? s_red[0][lane] : 0.0f;
+            float tk  = (lane < 16) ? s_red[1][lane] : 0.0f;
+            float tqk = (lane < 16) ? s_red[2][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                tq  += __shfl_xor(tq, off, 32);
+                tk  += __shfl_xor(tk, off, 32);
+                tqk += __shfl_xor(tqk, off, 32);
+            }
+            if (lane == 0) {
+                const float inv_rms_q = rsqrtf(tq * inv_D + eps);
+                const float inv_rms_k = rsqrtf(tk * inv_D + eps);
+                const float scaled_dot = (tqk * inv_rms_q * inv_rms_k) * inv_sqrt_D;
+                s_gate = 1.0f / (1.0f + expf(-scaled_dot));
+            }
+        }
+        __syncthreads();
+        const float gate = s_gate;
+
+        float c_out[MAX_PAIRS * 2];
+        float c_sq = 0.0f;
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int c = (p * 512 + tid) * 2;
+            if (c >= D) break;
+            const __half2 vh = *reinterpret_cast<const __half2*>(v_m + c);
+            const float u0 = gate * __half2float(__low2half(vh));
+            const float u1 = gate * __half2float(__high2half(vh));
+
+            const uint4 wv = *reinterpret_cast<const uint4*>(conv_weight + static_cast<size_t>(c) * 4);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+
+            __half2* st_ptr = reinterpret_cast<__half2*>(conv_state + static_cast<size_t>(c) * 3);
+            const __half2 s_a = st_ptr[0];
+            const __half2 s_b = st_ptr[1];
+            const __half2 s_c = st_ptr[2];
+
+            const float s0_0 = __half2float(__low2half(s_a));
+            const float s1_0 = __half2float(__high2half(s_a));
+            const float s2_0 = __half2float(__low2half(s_b));
+            const float s0_1 = __half2float(__high2half(s_b));
+            const float s1_1 = __half2float(__low2half(s_c));
+            const float s2_1 = __half2float(__high2half(s_c));
+
+            const float y0 = fmaf(u0,   __half2float(__high2half(w2[1])),
+                             fmaf(s2_0, __half2float(__low2half(w2[1])),
+                             fmaf(s1_0, __half2float(__high2half(w2[0])),
+                                  s0_0 * __half2float(__low2half(w2[0])))));
+            const float y1 = fmaf(u1,   __half2float(__high2half(w2[3])),
+                             fmaf(s2_1, __half2float(__low2half(w2[3])),
+                             fmaf(s1_1, __half2float(__high2half(w2[2])),
+                                  s0_1 * __half2float(__low2half(w2[2])))));
+
+            st_ptr[0] = __floats2half2_rn(s1_0, s2_0);
+            st_ptr[1] = __floats2half2_rn(u0,   s1_1);
+            st_ptr[2] = __floats2half2_rn(s2_1, u1);
+
+            c_out[p * 2 + 0] = y0;
+            c_out[p * 2 + 1] = y1;
+            c_sq = fmaf(y0, y0, fmaf(y1, y1, c_sq));
+        }
+
+        c_sq = warp_reduce_sum(c_sq);
+        if (lane == 0) s_red[0][warp] = c_sq;
+        __syncthreads();
+
+        if (warp == 0) {
+            float tc = (lane < 16) ? s_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) tc += __shfl_xor(tc, off, 32);
+            if (lane == 0) s_inv_rms_c = rsqrtf(tc * inv_D + eps);
+        }
+        __syncthreads();
+        const float inv_rms_c = s_inv_rms_c;
+
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int c = (p * 512 + tid) * 2;
+            if (c >= D) break;
+            const __half2 nwc = *reinterpret_cast<const __half2*>(norm_conv_w + c);
+            const float z0 = c_out[p * 2 + 0] * inv_rms_c * __half2float(__low2half(nwc));
+            const float z1 = c_out[p * 2 + 1] * inv_rms_c * __half2float(__high2half(nwc));
+            *reinterpret_cast<__half2*>(o_m + c) = __floats2half2_rn(silu_f32(z0), silu_f32(z1));
+        }
+    }
+}
+
+// Arbitrary-D fallback (> 8192): two-pass conv1d (pass 1 computes norm, pass 2 updates conv_state + emits out).
+__global__ __launch_bounds__(512)
+void ple_gate_conv_fuse_generic_kernel(
+    const __half* __restrict__ query,
+    const __half* __restrict__ key,
+    const __half* __restrict__ value,
+    const __half* __restrict__ norm_query_w,
+    const __half* __restrict__ norm_key_w,
+    const __half* __restrict__ norm_conv_w,
+    const __half* __restrict__ conv_weight,
+    __half* __restrict__ conv_state,
+    __half* __restrict__ out,
+    int M,
+    int D,
+    float eps)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_red[3][16];
+    __shared__ float s_gate;
+    __shared__ float s_inv_rms_c;
+
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float inv_sqrt_D = rsqrtf(static_cast<float>(D));
+
+    for (int m = 0; m < M; ++m) {
+        const __half* q_m = query + static_cast<size_t>(m) * D;
+        const __half* k_m = key   + static_cast<size_t>(m) * D;
+        const __half* v_m = value + static_cast<size_t>(m) * D;
+        __half* o_m       = out   + static_cast<size_t>(m) * D;
+
+        float q_sq = 0.0f, k_sq = 0.0f, qk_dot = 0.0f;
+        for (int c = tid * 2; c < D; c += 1024) {
+            const __half2 qh  = *reinterpret_cast<const __half2*>(q_m + c);
+            const __half2 kh  = *reinterpret_cast<const __half2*>(k_m + c);
+            const __half2 wqh = *reinterpret_cast<const __half2*>(norm_query_w + c);
+            const __half2 wkh = *reinterpret_cast<const __half2*>(norm_key_w + c);
+            const float q0 = __half2float(__low2half(qh));
+            const float q1 = __half2float(__high2half(qh));
+            const float k0 = __half2float(__low2half(kh));
+            const float k1 = __half2float(__high2half(kh));
+            q_sq = fmaf(q0, q0, fmaf(q1, q1, q_sq));
+            k_sq = fmaf(k0, k0, fmaf(k1, k1, k_sq));
+            qk_dot = fmaf(q0 * __half2float(__low2half(wqh)),  k0 * __half2float(__low2half(wkh)),  qk_dot);
+            qk_dot = fmaf(q1 * __half2float(__high2half(wqh)), k1 * __half2float(__high2half(wkh)), qk_dot);
+        }
+
+        q_sq = warp_reduce_sum(q_sq);
+        k_sq = warp_reduce_sum(k_sq);
+        qk_dot = warp_reduce_sum(qk_dot);
+        if (lane == 0) {
+            s_red[0][warp] = q_sq;
+            s_red[1][warp] = k_sq;
+            s_red[2][warp] = qk_dot;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float tq = (lane < 16) ? s_red[0][lane] : 0.0f;
+            float tk = (lane < 16) ? s_red[1][lane] : 0.0f;
+            float tqk = (lane < 16) ? s_red[2][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                tq += __shfl_xor(tq, off, 32);
+                tk += __shfl_xor(tk, off, 32);
+                tqk += __shfl_xor(tqk, off, 32);
+            }
+            if (lane == 0) {
+                const float inv_rms_q = rsqrtf(tq * inv_D + eps);
+                const float inv_rms_k = rsqrtf(tk * inv_D + eps);
+                s_gate = 1.0f / (1.0f + expf(-(tqk * inv_rms_q * inv_rms_k) * inv_sqrt_D));
+            }
+        }
+        __syncthreads();
+        const float gate = s_gate;
+
+        float c_sq = 0.0f;
+        for (int c = tid * 2; c < D; c += 1024) {
+            const __half2 vh = *reinterpret_cast<const __half2*>(v_m + c);
+            const float u0 = gate * __half2float(__low2half(vh));
+            const float u1 = gate * __half2float(__high2half(vh));
+            const uint4 wv = *reinterpret_cast<const uint4*>(conv_weight + static_cast<size_t>(c) * 4);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+            const __half2* st_ptr = reinterpret_cast<const __half2*>(conv_state + static_cast<size_t>(c) * 3);
+            const __half2 s_a = st_ptr[0], s_b = st_ptr[1], s_c = st_ptr[2];
+            const float y0 = fmaf(u0, __half2float(__high2half(w2[1])),
+                             fmaf(__half2float(__low2half(s_b)), __half2float(__low2half(w2[1])),
+                             fmaf(__half2float(__high2half(s_a)), __half2float(__high2half(w2[0])),
+                                  __half2float(__low2half(s_a)) * __half2float(__low2half(w2[0])))));
+            const float y1 = fmaf(u1, __half2float(__high2half(w2[3])),
+                             fmaf(__half2float(__high2half(s_c)), __half2float(__low2half(w2[3])),
+                             fmaf(__half2float(__low2half(s_c)), __half2float(__high2half(w2[2])),
+                                  __half2float(__high2half(s_b)) * __half2float(__low2half(w2[2])))));
+            c_sq = fmaf(y0, y0, fmaf(y1, y1, c_sq));
+        }
+        c_sq = warp_reduce_sum(c_sq);
+        if (lane == 0) s_red[0][warp] = c_sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tc = (lane < 16) ? s_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) tc += __shfl_xor(tc, off, 32);
+            if (lane == 0) s_inv_rms_c = rsqrtf(tc * inv_D + eps);
+        }
+        __syncthreads();
+        const float inv_rms_c = s_inv_rms_c;
+
+        for (int c = tid * 2; c < D; c += 1024) {
+            const __half2 vh = *reinterpret_cast<const __half2*>(v_m + c);
+            const float u0 = gate * __half2float(__low2half(vh));
+            const float u1 = gate * __half2float(__high2half(vh));
+            const uint4 wv = *reinterpret_cast<const uint4*>(conv_weight + static_cast<size_t>(c) * 4);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+            __half2* st_ptr = reinterpret_cast<__half2*>(conv_state + static_cast<size_t>(c) * 3);
+            const __half2 s_a = st_ptr[0], s_b = st_ptr[1], s_c = st_ptr[2];
+            const float s0_0 = __half2float(__low2half(s_a));
+            const float s1_0 = __half2float(__high2half(s_a));
+            const float s2_0 = __half2float(__low2half(s_b));
+            const float s0_1 = __half2float(__high2half(s_b));
+            const float s1_1 = __half2float(__low2half(s_c));
+            const float s2_1 = __half2float(__high2half(s_c));
+            const float y0 = fmaf(u0, __half2float(__high2half(w2[1])),
+                             fmaf(s2_0, __half2float(__low2half(w2[1])),
+                             fmaf(s1_0, __half2float(__high2half(w2[0])),
+                                  s0_0 * __half2float(__low2half(w2[0])))));
+            const float y1 = fmaf(u1, __half2float(__high2half(w2[3])),
+                             fmaf(s2_1, __half2float(__low2half(w2[3])),
+                             fmaf(s1_1, __half2float(__high2half(w2[2])),
+                                  s0_1 * __half2float(__low2half(w2[2])))));
+            st_ptr[0] = __floats2half2_rn(s1_0, s2_0);
+            st_ptr[1] = __floats2half2_rn(u0,   s1_1);
+            st_ptr[2] = __floats2half2_rn(s2_1, u1);
+            const __half2 nwc = *reinterpret_cast<const __half2*>(norm_conv_w + c);
+            const float z0 = y0 * inv_rms_c * __half2float(__low2half(nwc));
+            const float z1 = y1 * inv_rms_c * __half2float(__high2half(nwc));
+            *reinterpret_cast<__half2*>(o_m + c) = __floats2half2_rn(silu_f32(z0), silu_f32(z1));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void broadcast_streams_vec8_kernel(
+    const __half* __restrict__ in,
+    __half* __restrict__ out,
+    int num_streams,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (idx >= D) return;
+    const uint4 v = *reinterpret_cast<const uint4*>(in + static_cast<size_t>(m) * D + idx);
+    __half* dst_m = out + static_cast<size_t>(m) * num_streams * D + idx;
+    for (int s = 0; s < num_streams; ++s) {
+        *reinterpret_cast<uint4*>(dst_m + static_cast<size_t>(s) * D) = v;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void broadcast_streams_scalar_kernel(
+    const __half* __restrict__ in,
+    __half* __restrict__ out,
+    int num_streams,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= D) return;
+    const __half v = in[static_cast<size_t>(m) * D + idx];
+    __half* dst_m = out + static_cast<size_t>(m) * num_streams * D + idx;
+    for (int s = 0; s < num_streams; ++s) {
+        dst_m[static_cast<size_t>(s) * D] = v;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void residual_add_vec2_kernel(
+    __half* __restrict__ dst,
+    const __half* __restrict__ src,
+    int N)
+{
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (idx >= N) return;
+    const __half2 a = *reinterpret_cast<const __half2*>(dst + idx);
+    const __half2 b = *reinterpret_cast<const __half2*>(src + idx);
+    const float r0 = __half2float(__low2half(a)) + __half2float(__low2half(b));
+    const float r1 = __half2float(__high2half(a)) + __half2float(__high2half(b));
+    *reinterpret_cast<__half2*>(dst + idx) = __floats2half2_rn(r0, r1);
+}
+
+__global__ __launch_bounds__(256)
+void residual_add_scalar_kernel(
+    __half* __restrict__ dst,
+    const __half* __restrict__ src,
+    int N)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N) return;
+    dst[idx] = __float2half_rn(__half2float(dst[idx]) + __half2float(src[idx]));
+}
+
 }  // namespace
 
 void rmsnorm_fp16(
@@ -227,6 +878,101 @@ void hyper_conn_inject_out_fp16(
     dim3 block(256);
     dim3 grid(((D / 2) + 255) / 256, M);
     hyper_conn_inject_out_kernel<<<grid, block, 0, stream>>>(d_streams, d_sub_out, d_beta, D);
+    HIP_CHECK(hipGetLastError());
+}
+
+void hyper_conn_dynamic_mix_fp16(
+    __half* d_streams,
+    const float* d_alpha,
+    const float* d_H_res,
+    __half* d_x_in,
+    int M,
+    int D,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    if ((D & 3) == 0) {
+        dim3 block(32);
+        dim3 grid(((D / 4) + 31) / 32, M);
+        hyper_conn_dynamic_mix_vec4_kernel<<<grid, block, 0, stream>>>(
+            d_streams, d_alpha, d_H_res, d_x_in, D);
+    } else {
+        dim3 block(64);
+        dim3 grid((D + 63) / 64, M);
+        hyper_conn_dynamic_mix_scalar_kernel<<<grid, block, 0, stream>>>(
+            d_streams, d_alpha, d_H_res, d_x_in, D);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void ple_gate_conv_fuse_fp16(
+    const __half* d_query,
+    const __half* d_key,
+    const __half* d_value,
+    const __half* d_norm_query_w,
+    const __half* d_norm_key_w,
+    const __half* d_norm_conv_w,
+    const __half* d_conv_weight,
+    __half* d_conv_state,
+    __half* d_out,
+    int M,
+    int D,
+    float eps,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    if ((D & 1) != 0) throw std::invalid_argument("ple_gate_conv_fuse_fp16: D must be even");
+    if (D <= 2048) {
+        ple_gate_conv_fuse_reg2k_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            d_query, d_key, d_value, d_norm_query_w, d_norm_key_w, d_norm_conv_w,
+            d_conv_weight, d_conv_state, d_out, M, D, eps);
+    } else if (D <= 8192) {
+        ple_gate_conv_fuse_reg8k_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            d_query, d_key, d_value, d_norm_query_w, d_norm_key_w, d_norm_conv_w,
+            d_conv_weight, d_conv_state, d_out, M, D, eps);
+    } else {
+        ple_gate_conv_fuse_generic_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            d_query, d_key, d_value, d_norm_query_w, d_norm_key_w, d_norm_conv_w,
+            d_conv_weight, d_conv_state, d_out, M, D, eps);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void broadcast_streams_fp16(
+    const __half* d_in,
+    __half* d_out,
+    int M,
+    int num_streams,
+    int D,
+    hipStream_t stream)
+{
+    if (M <= 0 || num_streams <= 0 || D <= 0) return;
+    dim3 block(256);
+    if ((D & 7) == 0) {
+        dim3 grid(((D / 8) + 255) / 256, M);
+        broadcast_streams_vec8_kernel<<<grid, block, 0, stream>>>(d_in, d_out, num_streams, D);
+    } else {
+        dim3 grid((D + 255) / 256, M);
+        broadcast_streams_scalar_kernel<<<grid, block, 0, stream>>>(d_in, d_out, num_streams, D);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void residual_add_fp16(
+    __half* d_dst,
+    const __half* d_src,
+    int N,
+    hipStream_t stream)
+{
+    if (N <= 0) return;
+    dim3 block(256);
+    if ((N & 1) == 0) {
+        dim3 grid(((N / 2) + 255) / 256);
+        residual_add_vec2_kernel<<<grid, block, 0, stream>>>(d_dst, d_src, N);
+    } else {
+        dim3 grid((N + 255) / 256);
+        residual_add_scalar_kernel<<<grid, block, 0, stream>>>(d_dst, d_src, N);
+    }
     HIP_CHECK(hipGetLastError());
 }
 

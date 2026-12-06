@@ -38,12 +38,22 @@ struct LinearAttnWeightsGpu {
     Exl3LinearGpu in_proj_qkv;   // 2048 -> 8192 @ 6 bpw
     Exl3LinearGpu in_proj_z;     // 2048 -> 4096 @ 6 bpw
     Exl3LinearGpu out_proj;      // 4096 -> 2048 @ 6 bpw
-    const __half* conv1d_w = nullptr;   // [8192, 4]
-    const __half* norm_w = nullptr;     // [128]
-    const float* A_log = nullptr;       // [32]
-    const float* dt_bias = nullptr;     // [32]
-    const __half* a_buf = nullptr;      // [32] (pre-projected or small GEMV)
-    const __half* b_buf = nullptr;      // [32]
+    const __half* conv1d_w = nullptr;     // [8192, 4]
+    const __half* norm_w = nullptr;       // [128]
+    const float* A_log = nullptr;         // [32]
+    const float* dt_bias = nullptr;       // [32]
+    const __half* in_proj_a_w = nullptr;  // [32, 2048]
+    const __half* in_proj_b_w = nullptr;  // [32, 2048]
+};
+
+struct PleWeightsGpu {
+    bool loaded = false;
+    Exl3LinearGpu key_proj;               // 2048 -> 8192 @ 6 bpw (4 HC branches x 2048)
+    Exl3LinearGpu value_proj;             // 2048 -> 2048 @ 6 bpw (shared across 4 HC branches)
+    const __half* norm_query_w = nullptr; // [8192]
+    const __half* norm_key_w = nullptr;   // [8192]
+    const __half* norm_conv_w = nullptr;  // [8192]
+    const __half* conv1d_w = nullptr;     // [8192, 4]
 };
 
 struct FullAttnWeightsGpu {
@@ -160,6 +170,7 @@ private:
     int captured_pos_ = -1;
 
     std::vector<LayerWeightsGpu> layers_;
+    PleWeightsGpu ple_{};
     LayerWeightsGpu mtp_layer_{};
     bool has_mtp_layer_ = false;
     Int4Group32* d_mtp_k_pages_ = nullptr;
@@ -173,15 +184,22 @@ private:
     __half* d_x_norm_ = nullptr;        // [2048]
     __half* d_x_rot_ = nullptr;         // [8192]
     __half* d_sub_out_ = nullptr;       // [2048]
-    __half* d_qkv_ = nullptr;           // [8192]
-    __half* d_qkv_conv_ = nullptr;      // [8192]
-    __half* d_z_ = nullptr;             // [4096]
-    __half* d_dn_out_ = nullptr;        // [4096]
-    __half* d_q_ = nullptr;             // [4096]
-    __half* d_k_ = nullptr;             // [512]
-    __half* d_v_ = nullptr;             // [512]
-    __half* d_attn_out_ = nullptr;      // [4096]
-    __half* d_engram_vec_ = nullptr;    // [2048]
+    __half* d_qkv_ = nullptr;           // [MAX_M, 8192]
+    __half* d_qkv_conv_ = nullptr;      // [MAX_M, 8192]
+    __half* d_z_ = nullptr;             // [MAX_M, 4096]
+    __half* d_a_ = nullptr;             // [MAX_M, 32]
+    __half* d_b_ = nullptr;             // [MAX_M, 32]
+    __half* d_dn_out_ = nullptr;        // [MAX_M, 4096]
+    __half* d_q_ = nullptr;             // [MAX_M, 4096]
+    __half* d_k_ = nullptr;             // [MAX_M, 512]
+    __half* d_v_ = nullptr;             // [MAX_M, 512]
+    __half* d_attn_out_ = nullptr;      // [MAX_M, 4096]
+    __half* d_engram_vec_ = nullptr;    // [MAX_M, 2048]
+    __half* d_ple_key_ = nullptr;       // [MAX_M, 8192]
+    __half* d_ple_val_ = nullptr;       // [MAX_M, 2048]
+    __half* d_ple_val4_ = nullptr;      // [MAX_M, 8192]
+    __half* d_ple_delta_ = nullptr;     // [MAX_M, 8192]
+    __half* d_ple_conv_state_ = nullptr;// [8192, 3]
     __half* d_logits_ = nullptr;        // [248320]
     float* d_partial_ = nullptr;        // [16 * 8192]
     float* d_hc_alpha_ = nullptr;       // [4]

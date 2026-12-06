@@ -41,8 +41,16 @@ void Qwen4DecodeEngine::free_all() {
     graph_verify_m4_.reset();
     graph_mtp_draft_.reset();
     has_mtp_layer_ = false;
+    ple_ = PleWeightsGpu{};
     d_mtp_k_pages_ = nullptr;
     d_mtp_v_pages_ = nullptr;
+    d_a_ = nullptr;
+    d_b_ = nullptr;
+    d_ple_key_ = nullptr;
+    d_ple_val_ = nullptr;
+    d_ple_val4_ = nullptr;
+    d_ple_delta_ = nullptr;
+    d_ple_conv_state_ = nullptr;
     if (engram_ready_ev_) { (void)hipEventDestroy(engram_ready_ev_); engram_ready_ev_ = nullptr; }
     if (compute_stream_) { (void)hipStreamDestroy(compute_stream_); compute_stream_ = nullptr; }
     if (dma_stream_) { (void)hipStreamDestroy(dma_stream_); dma_stream_ = nullptr; }
@@ -77,12 +85,20 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_qkv_        = gpu_alloc<__half>(MAX_M * 8192);
     d_qkv_conv_   = gpu_alloc<__half>(MAX_M * 8192);
     d_z_          = gpu_alloc<__half>(MAX_M * 4096);
+    d_a_          = gpu_alloc<__half>(MAX_M * cfg_.deltanet.num_v_heads);
+    d_b_          = gpu_alloc<__half>(MAX_M * cfg_.deltanet.num_v_heads);
     d_dn_out_     = gpu_alloc<__half>(MAX_M * 4096);
     d_q_          = gpu_alloc<__half>(MAX_M * 4096);
     d_k_          = gpu_alloc<__half>(MAX_M * 512);
     d_v_          = gpu_alloc<__half>(MAX_M * 512);
     d_attn_out_   = gpu_alloc<__half>(MAX_M * 4096);
     d_engram_vec_ = gpu_alloc<__half>(MAX_M * D);
+    const size_t ple_dim = static_cast<size_t>(cfg_.hc_count) * D;
+    d_ple_key_        = gpu_alloc<__half>(MAX_M * ple_dim);
+    d_ple_val_        = gpu_alloc<__half>(MAX_M * D);
+    d_ple_val4_       = gpu_alloc<__half>(MAX_M * ple_dim);
+    d_ple_delta_      = gpu_alloc<__half>(MAX_M * ple_dim);
+    d_ple_conv_state_ = gpu_alloc<__half>(ple_dim * 3);
     d_logits_     = gpu_alloc<__half>(MAX_M * cfg_.vocab_size);
     d_partial_    = gpu_alloc<float>(MAX_M * 16 * 8192);
     d_hc_alpha_   = gpu_alloc<float>(MAX_M * cfg_.hc_count);
@@ -98,6 +114,7 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     HIP_CHECK(hipMemcpy(d_hc_alpha_, alpha_init, sizeof(alpha_init), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemset(d_streams_, 0, MAX_M * cfg_.hc_count * D * sizeof(__half)));
     HIP_CHECK(hipMemset(d_engram_vec_, 0, MAX_M * D * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_ple_conv_state_, 0, ple_dim * 3 * sizeof(__half)));
 
     // MoE scratch sized for MAX_M=4 (~320 KiB, stays in L2)
     moe_scratch_.router_logits = gpu_alloc<float>(MAX_M * 256);
@@ -188,8 +205,11 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
     proto_lin.norm_w      = gpu_alloc<__half>(128);
     proto_lin.A_log       = gpu_alloc<float>(32);
     proto_lin.dt_bias     = gpu_alloc<float>(32);
-    proto_lin.a_buf       = gpu_alloc<__half>(32);
-    proto_lin.b_buf       = gpu_alloc<__half>(32);
+    __half* proto_ab_w    = gpu_alloc<__half>(static_cast<size_t>(cfg_.deltanet.num_v_heads) * D);
+    std::vector<uint16_t> ab_init(static_cast<size_t>(cfg_.deltanet.num_v_heads) * D, f32_to_fp16_bits(0.02f));
+    HIP_CHECK(hipMemcpy(proto_ab_w, ab_init.data(), ab_init.size() * 2, hipMemcpyHostToDevice));
+    proto_lin.in_proj_a_w = proto_ab_w;
+    proto_lin.in_proj_b_w = proto_ab_w;
 
     FullAttnWeightsGpu proto_full;
     proto_full.q_proj = make_exl3(D, 4096, 6);
@@ -228,6 +248,24 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
 
     final_norm_ = proto_norm;
     lm_head_ = make_exl3(D, cfg_.vocab_size, 6);
+
+    // Layer-1 PLE / Engram fusion weights (exact Qwen4 layers.1.ple.* dimensions: 4 HC branches x 2048 = 8192)
+    {
+        const size_t ple_dim = static_cast<size_t>(cfg_.hc_count) * D;
+        ple_.key_proj   = make_exl3(D, static_cast<int>(ple_dim), 6);
+        ple_.value_proj = make_exl3(D, D, 6);
+        __half* ple_norm_w = gpu_alloc<__half>(ple_dim);
+        __half* ple_conv_w = gpu_alloc<__half>(ple_dim * 4);
+        std::vector<uint16_t> ones_ple(ple_dim, 0x3C00u);
+        std::vector<uint16_t> conv_ple(ple_dim * 4, f32_to_fp16_bits(0.05f));
+        HIP_CHECK(hipMemcpy(ple_norm_w, ones_ple.data(), ple_dim * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ple_conv_w, conv_ple.data(), ple_dim * 4 * 2, hipMemcpyHostToDevice));
+        ple_.norm_query_w = ple_norm_w;
+        ple_.norm_key_w   = ple_norm_w;
+        ple_.norm_conv_w  = ple_norm_w;
+        ple_.conv1d_w     = ple_conv_w;
+        ple_.loaded       = true;
+    }
 
     layers_.resize(cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -388,8 +426,10 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             la.norm_w      = upload_fp16_tensor(lp + "linear_attn.norm.weight", 128);
             la.A_log       = upload_f32_tensor(lp + "linear_attn.A_log", 32);
             la.dt_bias     = upload_f32_tensor(lp + "linear_attn.dt_bias", 32);
-            la.a_buf       = gpu_alloc<__half>(32);
-            la.b_buf       = gpu_alloc<__half>(32);
+            la.in_proj_a_w = upload_fp16_tensor(lp + "linear_attn.in_proj_a.weight",
+                                                static_cast<size_t>(cfg_.deltanet.num_v_heads) * D);
+            la.in_proj_b_w = upload_fp16_tensor(lp + "linear_attn.in_proj_b.weight",
+                                                static_cast<size_t>(cfg_.deltanet.num_v_heads) * D);
         } else {
             auto& fa = lw.full_attn;
             fa.q_proj = upload_exl3(lp + "self_attn.q_proj");
@@ -443,6 +483,21 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 
     final_norm_ = upload_fp16_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight", D);
     lm_head_    = upload_exl3("lm_head");
+
+    // 3b. Load Layer-1 PLE / Engram fusion weights (key_proj 2048->8192, value_proj 2048->2048, norms [8192], conv1d [8192,1,4])
+    {
+        const std::string ple_pfx = "model.language_model.layers." + std::to_string(cfg_.ple_layer_id) + ".ple.";
+        if (repo.find(ple_pfx + "key_proj.trellis") != nullptr) {
+            const size_t ple_dim = static_cast<size_t>(cfg_.hc_count) * D;
+            ple_.key_proj     = upload_exl3(ple_pfx + "key_proj");
+            ple_.value_proj   = upload_exl3(ple_pfx + "value_proj");
+            ple_.norm_query_w = upload_fp16_tensor(ple_pfx + "norm_query.weight", ple_dim);
+            ple_.norm_key_w   = upload_fp16_tensor(ple_pfx + "norm_key.weight",   ple_dim);
+            ple_.norm_conv_w  = upload_fp16_tensor(ple_pfx + "norm_conv.weight",  ple_dim);
+            ple_.conv1d_w     = upload_fp16_tensor(ple_pfx + "conv1d.weight",     ple_dim * 4);
+            ple_.loaded       = true;
+        }
+    }
 
     // 4. Load real mtp.layers.0 (full_attention + 256-expert 2,2,3 MoE + 6 bpw shared) for speculative decoding!
     if (repo.find("mtp.layers.0.self_attn.q_proj.trellis") != nullptr) {
@@ -561,11 +616,13 @@ void Qwen4DecodeEngine::run_layer(int l, int pos, hipStream_t stream) {
         exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, 1, stream);
         exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, 1, stream);
         deltanet_conv1d_silu_step(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, 8192, stream);
+        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                              d_a_, d_b_, 1, D, cfg_.deltanet.num_v_heads, stream);
         deltanet_recurrent_decode_step(
             d_qkv_conv_,          // q: [16, 128]
             d_qkv_conv_ + 2048,   // k: [16, 128]
             d_qkv_conv_ + 4096,   // v: [32, 128]
-            d_z_, la.a_buf, la.b_buf, la.A_log, la.dt_bias, la.norm_w,
+            d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
             d_dn_states_[l], d_dn_out_, cfg_.deltanet, stream);
         exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     } else {
@@ -591,9 +648,18 @@ void Qwen4DecodeEngine::run_layer(int l, int pos, hipStream_t stream) {
     }
     hyper_conn_inject_out_fp16(d_streams_, d_sub_out_, lw.attn_hc_beta, 1, D, stream);
 
-    // 2. Layer-2 PLE / Engram injection (Engram DMA already arrived during Layers 0-1!)
-    if (l == cfg_.ple_layer_id && engram_ != nullptr) {
-        hyper_conn_inject_out_fp16(d_streams_, d_engram_vec_, lw.attn_hc_beta, 1, D, stream);
+    // 2. Layer-1 PLE / Engram gated conv1d fusion (Engram DMA already arrived during Layer 0!)
+    if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
+        const int ple_dim = cfg_.hc_count * D;
+        exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, 1, stream);
+        exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, 1, stream);
+        broadcast_streams_fp16(d_ple_val_, d_ple_val4_, 1, cfg_.hc_count, D, stream);
+        ple_gate_conv_fuse_fp16(
+            d_streams_, d_ple_key_, d_ple_val4_,
+            ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
+            ple_.conv1d_w, d_ple_conv_state_, d_ple_delta_,
+            1, ple_dim, cfg_.rms_eps, stream);
+        residual_add_fp16(d_streams_, d_ple_delta_, ple_dim, stream);
     }
 
     // 3. Fused 256-Expert MoE Block
@@ -699,8 +765,10 @@ void Qwen4DecodeEngine::run_layer_batch(
         exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, M, stream);
         exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, M, stream);
         deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, conv_state, d_qkv_conv_, M, 8192, stream);
+        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                              d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
         deltanet_recurrent_decode_batch(
-            d_qkv_conv_, d_z_, la.a_buf, la.b_buf, la.A_log, la.dt_bias, la.norm_w,
+            d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
             dn_state, d_dn_out_, M, cfg_.deltanet, stream);
         exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     } else {
@@ -725,8 +793,17 @@ void Qwen4DecodeEngine::run_layer_batch(
     }
     hyper_conn_inject_out_fp16(d_streams_, d_sub_out_, lw.attn_hc_beta, M, D, stream);
 
-    if (l == cfg_.ple_layer_id && engram_ != nullptr) {
-        hyper_conn_inject_out_fp16(d_streams_, d_engram_vec_, lw.attn_hc_beta, M, D, stream);
+    if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
+        const int ple_dim = cfg_.hc_count * D;
+        exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, M, stream);
+        exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, M, stream);
+        broadcast_streams_fp16(d_ple_val_, d_ple_val4_, M, cfg_.hc_count, D, stream);
+        ple_gate_conv_fuse_fp16(
+            d_streams_, d_ple_key_, d_ple_val4_,
+            ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
+            ple_.conv1d_w, d_ple_conv_state_, d_ple_delta_,
+            M, ple_dim, cfg_.rms_eps, stream);
+        residual_add_fp16(d_streams_, d_ple_delta_, M * ple_dim, stream);
     }
 
     hyper_conn_mix_in_fp16(d_streams_, d_hc_alpha_, d_x_, M, D, stream);

@@ -7,6 +7,14 @@ namespace qwen4 {
 
 namespace {
 
+using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float dn_fdot2_h2(__half2 a, __half2 b, float acc) {
+    fp16x2_t va = *reinterpret_cast<const fp16x2_t*>(&a);
+    fp16x2_t vb = *reinterpret_cast<const fp16x2_t*>(&b);
+    return __builtin_amdgcn_fdot2(va, vb, acc, false);
+}
+
 __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -190,13 +198,120 @@ void deltanet_conv1d_silu_batch_kernel(
     st[2] = __float2half_rn(s2);
 }
 
+// Fused DeltaNet a/b projection:
+//   a_out[m, hv] = dot(x_norm[m], in_proj_a_w[hv])
+//   b_out[m, hv] = dot(x_norm[m], in_proj_b_w[hv])
+// Grid: num_v_heads (32) blocks (1 per WGP on RX 9070 XT)
+// Block: 64 threads = 2 Wave32s (warp 0 -> a, warp 1 -> b; 64 Wave32s total = 1 per CU!)
+// Reads each weight row ONCE across all M tokens using 16B uint4 loads + RDNA 4 v_dot2_f32_f16.
+template <int TM>
+__global__ __launch_bounds__(64)
+void deltanet_proj_ab_fixed_m_kernel(
+    const __half* __restrict__ x_norm,
+    const __half* __restrict__ in_proj_a_w,
+    const __half* __restrict__ in_proj_b_w,
+    __half* __restrict__ a_out,
+    __half* __restrict__ b_out,
+    int K,
+    int num_v_heads)
+{
+    const int hv = blockIdx.x;
+    if (hv >= num_v_heads) return;
+    const int warp = threadIdx.x >> 5;  // 0 -> a, 1 -> b
+    const int lane = threadIdx.x & 31;
+
+    const __half* w_row = ((warp == 0) ? in_proj_a_w : in_proj_b_w) + static_cast<size_t>(hv) * K;
+    __half* out_ptr = (warp == 0) ? a_out : b_out;
+
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+
+    if ((K & 7) == 0) {
+        // Fast path: 8 halfs (16B uint4) per lane -> 256 halfs per Wave32 step
+        for (int k = lane * 8; k < K; k += 256) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+            #pragma unroll
+            for (int m = 0; m < TM; ++m) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x_norm + static_cast<size_t>(m) * K + k);
+                const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+                acc[m] = dn_fdot2_h2(x2[0], w2[0], acc[m]);
+                acc[m] = dn_fdot2_h2(x2[1], w2[1], acc[m]);
+                acc[m] = dn_fdot2_h2(x2[2], w2[2], acc[m]);
+                acc[m] = dn_fdot2_h2(x2[3], w2[3], acc[m]);
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            const float wf = __half2float(w_row[k]);
+            #pragma unroll
+            for (int m = 0; m < TM; ++m) {
+                acc[m] = fmaf(__half2float(x_norm[static_cast<size_t>(m) * K + k]), wf, acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        acc[m] = warp_sum(acc[m]);
+        if (lane == 0) {
+            out_ptr[static_cast<size_t>(m) * num_v_heads + hv] = __float2half_rn(acc[m]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(64)
+void deltanet_proj_ab_general_m_kernel(
+    const __half* __restrict__ x_norm,
+    const __half* __restrict__ in_proj_a_w,
+    const __half* __restrict__ in_proj_b_w,
+    __half* __restrict__ a_out,
+    __half* __restrict__ b_out,
+    int M,
+    int K,
+    int num_v_heads)
+{
+    const int hv = blockIdx.x;
+    const int m = blockIdx.y;
+    if (hv >= num_v_heads || m >= M) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const __half* w_row = ((warp == 0) ? in_proj_a_w : in_proj_b_w) + static_cast<size_t>(hv) * K;
+    const __half* x_row = x_norm + static_cast<size_t>(m) * K;
+    __half* out_ptr = (warp == 0) ? a_out : b_out;
+
+    float acc = 0.0f;
+    if ((K & 7) == 0) {
+        for (int k = lane * 8; k < K; k += 256) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+            const uint4 xv = *reinterpret_cast<const uint4*>(x_row + k);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+            acc = dn_fdot2_h2(x2[0], w2[0], acc);
+            acc = dn_fdot2_h2(x2[1], w2[1], acc);
+            acc = dn_fdot2_h2(x2[2], w2[2], acc);
+            acc = dn_fdot2_h2(x2[3], w2[3], acc);
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            acc = fmaf(__half2float(x_row[k]), __half2float(w_row[k]), acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out_ptr[static_cast<size_t>(m) * num_v_heads + hv] = __float2half_rn(acc);
+    }
+}
+
 // Single-pass M-token (M in 1..4) FP32 DeltaNet: loads S ONCE, updates M times in registers, stores ONCE!
 __global__ __launch_bounds__(128)
 void deltanet_recurrent_decode_batch_kernel(
     const __half* __restrict__ qkv_conv,  // [M, 8192]
     const __half* __restrict__ z,         // [M, 4096]
-    const __half* __restrict__ a,
-    const __half* __restrict__ b,
+    const __half* __restrict__ a,         // [M, num_v_heads]
+    const __half* __restrict__ b,         // [M, num_v_heads]
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
     const __half* __restrict__ norm_w,
@@ -216,11 +331,11 @@ void deltanet_recurrent_decode_batch_kernel(
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
-    __shared__ float s_warp[4];
+    __shared__ float s_warp_q[4];
+    __shared__ float s_warp_k[4];
 
-    const float g = -expf(A_log[hv]) * softplus_f(__half2float(a[hv]) + dt_bias[hv]);
-    const float alpha = expf(g);
-    const float beta = 1.0f / (1.0f + expf(-__half2float(b[hv])));
+    const float neg_exp_A = -expf(A_log[hv]);
+    const float dt_b = dt_bias[hv];
     const float nw = __half2float(norm_w[tid]);
 
     // Load 128-float state row ONCE into registers!
@@ -233,6 +348,11 @@ void deltanet_recurrent_decode_batch_kernel(
     const float4* q4 = reinterpret_cast<const float4*>(s_q);
 
     for (int m = 0; m < M; ++m) {
+        const size_t ab_idx = static_cast<size_t>(m) * num_v_heads + hv;
+        const float g = neg_exp_A * softplus_f(__half2float(a[ab_idx]) + dt_b);
+        const float alpha = expf(g);
+        const float beta = 1.0f / (1.0f + expf(-__half2float(b[ab_idx])));
+
         const __half* qkv_m = qkv_conv + static_cast<size_t>(m) * 8192;
         const float q_raw = __half2float(qkv_m[hk * 128 + tid]);
         const float k_raw = __half2float(qkv_m[2048 + hk * 128 + tid]);
@@ -240,13 +360,13 @@ void deltanet_recurrent_decode_batch_kernel(
 
         float q_sq = warp_sum(q_raw * q_raw);
         float k_sq = warp_sum(k_raw * k_raw);
-        if (lane == 0) s_warp[warp] = q_sq;
+        if (lane == 0) {
+            s_warp_q[warp] = q_sq;
+            s_warp_k[warp] = k_sq;
+        }
         __syncthreads();
-        float q_norm = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) + 1e-6f) * 0.08838834764831845f;
-        __syncthreads();
-        if (lane == 0) s_warp[warp] = k_sq;
-        __syncthreads();
-        float k_norm = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) + 1e-6f);
+        float q_norm = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) + 1e-6f) * 0.08838834764831845f;
+        float k_norm = rsqrtf((s_warp_k[0] + s_warp_k[1] + s_warp_k[2] + s_warp_k[3]) + 1e-6f);
 
         s_q[tid] = q_raw * q_norm;
         s_k[tid] = k_raw * k_norm;
@@ -279,9 +399,9 @@ void deltanet_recurrent_decode_batch_kernel(
         }
 
         float o_sq = warp_sum(o_val * o_val);
-        if (lane == 0) s_warp[warp] = o_sq;
+        if (lane == 0) s_warp_q[warp] = o_sq;
         __syncthreads();
-        const float inv_rms = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) / 128.0f + rms_eps);
+        const float inv_rms = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) / 128.0f + rms_eps);
         const float zv = __half2float(z[static_cast<size_t>(m) * 4096 + hv * 128 + tid]);
         out[static_cast<size_t>(m) * 4096 + hv * 128 + tid] =
             __float2half_rn(o_val * inv_rms * nw * silu_f(zv));
@@ -294,6 +414,38 @@ void deltanet_recurrent_decode_batch_kernel(
 }
 
 }  // namespace
+
+void deltanet_proj_ab_fp16(
+    const __half* d_x_norm,
+    const __half* d_in_proj_a_w,
+    const __half* d_in_proj_b_w,
+    __half* d_a_out,
+    __half* d_b_out,
+    int M,
+    int K,
+    int num_v_heads,
+    hipStream_t stream)
+{
+    if (M <= 0 || K <= 0 || num_v_heads <= 0) return;
+    dim3 block(64);
+    if (M == 1) {
+        deltanet_proj_ab_fixed_m_kernel<1><<<dim3(num_v_heads), block, 0, stream>>>(
+            d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, K, num_v_heads);
+    } else if (M == 2) {
+        deltanet_proj_ab_fixed_m_kernel<2><<<dim3(num_v_heads), block, 0, stream>>>(
+            d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, K, num_v_heads);
+    } else if (M == 3) {
+        deltanet_proj_ab_fixed_m_kernel<3><<<dim3(num_v_heads), block, 0, stream>>>(
+            d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, K, num_v_heads);
+    } else if (M == 4) {
+        deltanet_proj_ab_fixed_m_kernel<4><<<dim3(num_v_heads), block, 0, stream>>>(
+            d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, K, num_v_heads);
+    } else {
+        deltanet_proj_ab_general_m_kernel<<<dim3(num_v_heads, M), block, 0, stream>>>(
+            d_x_norm, d_in_proj_a_w, d_in_proj_b_w, d_a_out, d_b_out, M, K, num_v_heads);
+    }
+    HIP_CHECK(hipGetLastError());
+}
 
 void deltanet_conv1d_silu_batch(
     const __half* d_qkv_in,

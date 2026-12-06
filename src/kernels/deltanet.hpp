@@ -58,14 +58,29 @@ void deltanet_conv1d_silu_batch(
     int conv_dim,
     hipStream_t stream = nullptr);
 
+// Fused per-token DeltaNet a/b scalar projection (M in 1..4, K=2048, num_v_heads=32):
+//   a_out[m, h] = dot(x_norm[m], in_proj_a_w[h])
+//   b_out[m, h] = dot(x_norm[m], in_proj_b_w[h])
+// Uses RDNA 4 (gfx1201) native v_dot2_f32_f16 (Wave32, 1 warp per head per proj, single launch).
+void deltanet_proj_ab_fp16(
+    const __half* d_x_norm,       // [M, K]
+    const __half* d_in_proj_a_w,  // [num_v_heads, K]
+    const __half* d_in_proj_b_w,  // [num_v_heads, K]
+    __half* d_a_out,              // [M, num_v_heads]
+    __half* d_b_out,              // [M, num_v_heads]
+    int M,
+    int K,
+    int num_v_heads,
+    hipStream_t stream = nullptr);
+
 // Single-pass FP32 Gated DeltaNet recurrent state update for M sequential tokens (M in 1..4):
 // Loads the 2 MiB FP32 state ONCE into registers, applies all M updates in registers,
 // and stores back ONCE (4x less state bandwidth during MTP M=4 verification!).
 void deltanet_recurrent_decode_batch(
     const __half* d_qkv_conv,    // [M, 8192] (Q:0..2047, K:2048..4095, V:4096..8191)
     const __half* d_z,           // [M, 4096]
-    const __half* d_a,           // [32]
-    const __half* d_b,           // [32]
+    const __half* d_a,           // [M, num_v_heads] (per-token a[m * 32 + hv])
+    const __half* d_b,           // [M, num_v_heads] (per-token b[m * 32 + hv])
     const float* d_A_log,        // [32]
     const float* d_dt_bias,      // [32]
     const __half* d_norm_w,      // [128]

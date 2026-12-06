@@ -152,15 +152,166 @@ __device__ __forceinline__ uint32_t rshift64_u32(uint32_t hi, uint32_t lo, uint3
     return static_cast<uint32_t>(merged >> shift);
 }
 
-// Decode two 16-bit mcg trellis states into a packed __half2 (v_pk_add_f16).
+// Decode two 16-bit mcg trellis states into a packed __half2 (2x v_perm_b32 + v_pk_add_f16).
 __device__ __forceinline__ __half2 decode_mcg_2(uint32_t w0, uint32_t w1) {
     uint32_t x0 = (w0 & 0xffffu) * 0xCBAC1FEDu;
     uint32_t x1 = (w1 & 0xffffu) * 0xCBAC1FEDu;
     x0 = (x0 & 0x8fff8fffu) ^ 0x3b603b60u;
     x1 = (x1 & 0x8fff8fffu) ^ 0x3b603b60u;
-    __half2 h0 = *reinterpret_cast<__half2*>(&x0);
-    __half2 h1 = *reinterpret_cast<__half2*>(&x1);
-    return __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
+    const uint32_t lo_u32 = __builtin_amdgcn_perm(x1, x0, 0x05040100u);
+    const uint32_t hi_u32 = __builtin_amdgcn_perm(x1, x0, 0x07060302u);
+    const __half2 lo = *reinterpret_cast<const __half2*>(&lo_u32);
+    const __half2 hi = *reinterpret_cast<const __half2*>(&hi_u32);
+    return __hadd2(lo, hi);
+}
+
+// Raw loaded trellis words per Wave32 lane for software-pipelined prefetching.
+template <int BITS>
+struct TrellisRaw {
+    uint32_t u0;
+    uint32_t u1;
+};
+
+template <>
+struct TrellisRaw<6> {
+    uint32_t u0;
+    uint32_t u1;
+    uint32_t u2;
+};
+
+template <>
+struct TrellisRaw<8> {
+    uint32_t u0;
+    uint32_t u1;
+    uint32_t u2;
+};
+
+// Direct L1D-coalesced trellis fetch per Wave32 tile (zero DS/bpermute pressure).
+// Uses unsigned 32-bit offsets so gfx1201 uses SGPR base + 32-bit VGPR offset.
+template <int BITS>
+__device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
+    const uint32_t* __restrict__ ptr,
+    int lane_id)
+{
+    const uint32_t lid = static_cast<uint32_t>(lane_id);
+    TrellisRaw<BITS> raw;
+    if constexpr (BITS == 2) {
+        // 16 uint32 words (64 bytes). 8 weights span 30 bits -> 2 words.
+        const uint32_t i1 = lid >> 1;
+        const uint32_t i0 = (i1 + 15u) & 15u;
+        raw.u0 = ptr[i0];
+        raw.u1 = ptr[i1];
+    } else if constexpr (BITS == 3) {
+        // 24 uint32 words (96 bytes). 8 weights span 37 bits -> 2 words.
+        const uint32_t b0 = (lid * 8u + 257u) * 3u - 16u;
+        const uint32_t b2 = b0 + 37u;
+        const uint32_t i0_raw = b0 >> 5;
+        const uint32_t i2_raw = (b2 - 1u) >> 5;
+        const uint32_t i0 = i0_raw >= 24u ? i0_raw - 24u : i0_raw;
+        const uint32_t i2 = i2_raw >= 24u ? i2_raw - 24u : i2_raw;
+        raw.u0 = ptr[i0];
+        raw.u1 = ptr[i2];
+    } else if constexpr (BITS == 4) {
+        // 32 uint32 words (128 bytes).
+        const uint32_t i1 = lid;
+        const uint32_t i0 = (i1 + 31u) & 31u;
+        raw.u0 = ptr[i0];
+        raw.u1 = ptr[i1];
+    } else if constexpr (BITS == 6) {
+        // 48 uint32 words (192 bytes): lane 2k -> (47/3k-1, 3k, 3k+1), lane 2k+1 -> (3k, 3k+1, 3k+2).
+        // Keep 3 separate aligned 32-bit loads (avoiding unaligned 64-bit cacheline-split penalty).
+        const uint32_t i1 = (lid >> 1) * 3u + (lid & 1u);
+        const uint32_t i2 = (i1 == 47u) ? 0u : (i1 + 1u);
+        const uint32_t i0 = (i1 == 0u) ? 47u : (i1 - 1u);
+        raw.u0 = ptr[i0];
+        raw.u1 = ptr[i1];
+        raw.u2 = ptr[i2];
+    } else if constexpr (BITS == 8) {
+        // 64 uint32 words (256 bytes = 1 full cacheline): aligned global_load_b64 + u0.
+        const uint2 pair = *reinterpret_cast<const uint2*>(ptr + (lid << 1));
+        raw.u0 = ptr[((lid << 1) + 63u) & 63u];
+        raw.u1 = pair.x;
+        raw.u2 = pair.y;
+    }
+    return raw;
+}
+
+// Decode previously loaded raw trellis words into 8 weights (4 __half2 pairs) per lane.
+template <int BITS>
+__device__ __forceinline__ void decode_trellis_raw(
+    const TrellisRaw<BITS>& raw,
+    int lane_id,
+    __half2& f00, __half2& f01,
+    __half2& f10, __half2& f11)
+{
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+
+    if constexpr (BITS == 2) {
+        const uint32_t s = static_cast<uint32_t>(((~(lane_id << 3)) & 8) << 1);
+        const uint32_t v = rshift_pair(raw.u0, raw.u1, s);
+        w7 = v;
+        w6 = v >> 2;
+        w5 = v >> 4;
+        w4 = v >> 6;
+        w3 = v >> 8;
+        w2 = v >> 10;
+        w1 = v >> 12;
+        w0 = v >> 14;
+    } else if constexpr (BITS == 3) {
+        const int b2 = (lane_id * 8 + 257) * 3 + 21;
+        const uint32_t s2 = static_cast<uint32_t>((-b2) & 31);
+        const uint32_t t7 = rshift_pair(raw.u0, raw.u1, s2);
+        const uint32_t t3 = rshift64_u32(raw.u0, raw.u1, s2 + 12u);
+        w7 = t7;
+        w6 = t7 >> 3;
+        w5 = t7 >> 6;
+        w4 = t7 >> 9;
+        w3 = t3;
+        w2 = t3 >> 3;
+        w1 = t3 >> 6;
+        w0 = t3 >> 9;
+    } else if constexpr (BITS == 4) {
+        const uint32_t b = raw.u1;
+        const uint32_t s = rshift_pair(raw.u0, b, 20u);
+        w7 = b;
+        w6 = b >> 4;
+        w5 = b >> 8;
+        w4 = b >> 12;
+        w3 = b >> 16;
+        w2 = s;
+        w1 = s >> 4;
+        w0 = s >> 8;
+    } else if constexpr (BITS == 6) {
+        const uint32_t sh = static_cast<uint32_t>(((lane_id & 1) ^ 1) << 4);
+        const uint32_t lo  = rshift_pair(raw.u1, raw.u2, sh);
+        const uint32_t mid = rshift_pair(raw.u0, raw.u1, sh);
+        const uint32_t m0  = rshift_pair(mid, lo, 18u);
+        w7 = lo;
+        w6 = lo >> 6;
+        w5 = lo >> 12;
+        w4 = m0;
+        w3 = m0 >> 6;
+        w2 = m0 >> 12;
+        w1 = mid >> 4;
+        w0 = mid >> 10;
+    } else if constexpr (BITS == 8) {
+        const uint32_t u0 = raw.u0;
+        const uint32_t u1 = raw.u1;
+        const uint32_t u2 = raw.u2;
+        w7 = u2;
+        w6 = u2 >> 8;
+        w5 = u2 >> 16;
+        w4 = rshift_pair(u1, u2, 24u);
+        w3 = u1;
+        w2 = u1 >> 8;
+        w1 = u1 >> 16;
+        w0 = rshift_pair(u0, u1, 24u);
+    }
+
+    f00 = decode_mcg_2(w0, w1);
+    f01 = decode_mcg_2(w2, w3);
+    f10 = decode_mcg_2(w4, w5);
+    f11 = decode_mcg_2(w6, w7);
 }
 
 // Extract and decode 8 weights (4 __half2 pairs) for one Wave32 lane from a 16x16 tile.
@@ -176,103 +327,8 @@ __device__ __forceinline__ void dq8_mcg_tile(
     __half2& f00, __half2& f01,
     __half2& f10, __half2& f11)
 {
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-
-    if constexpr (BITS == 2) {
-        // 16 uint32 words (64 bytes). 8 weights span 30 bits -> 2 words.
-        const int t_offset = lane_id << 3;
-        const uint32_t i1 = static_cast<uint32_t>(t_offset >> 4);
-        const uint32_t i0 = (i1 + 15u) & 15u;
-        const uint32_t a = ptr[i0];
-        const uint32_t b = ptr[i1];
-        const uint32_t s = static_cast<uint32_t>(((~t_offset) & 8) << 1);
-        const uint32_t v = rshift_pair(a, b, s);
-        w7 = v;
-        w6 = v >> 2;
-        w5 = v >> 4;
-        w4 = v >> 6;
-        w3 = v >> 8;
-        w2 = v >> 10;
-        w1 = v >> 12;
-        w0 = v >> 14;
-    } else if constexpr (BITS == 3) {
-        // 24 uint32 words (96 bytes). 8 weights span 37 bits; invariant guarantees <= 2 words.
-        const int b0 = (lane_id * 8 + 257) * 3 - 16;
-        const int b2 = b0 + 37;
-        const int i0_raw = b0 >> 5;
-        const int i2_raw = (b2 - 1) >> 5;
-        const int i0 = i0_raw >= 24 ? i0_raw - 24 : i0_raw;
-        const int i2 = i2_raw >= 24 ? i2_raw - 24 : i2_raw;
-        const uint32_t s2 = static_cast<uint32_t>((-b2) & 31);
-        const uint32_t a = ptr[i0];
-        const uint32_t b = ptr[i2];
-        const uint32_t t7 = rshift_pair(a, b, s2);
-        const uint32_t t3 = rshift64_u32(a, b, s2 + 12u);
-        w7 = t7;
-        w6 = t7 >> 3;
-        w5 = t7 >> 6;
-        w4 = t7 >> 9;
-        w3 = t3;
-        w2 = t3 >> 3;
-        w1 = t3 >> 6;
-        w0 = t3 >> 9;
-    } else if constexpr (BITS == 4) {
-        // 32 uint32 words (128 bytes). Fixed shift 20 across 2 words.
-        const uint32_t i1 = static_cast<uint32_t>(lane_id);
-        const uint32_t i0 = (i1 + 31u) & 31u;
-        const uint32_t a = ptr[i0];
-        const uint32_t b = ptr[i1];
-        const uint32_t s = rshift_pair(a, b, 20u);
-        w7 = b;
-        w6 = b >> 4;
-        w5 = b >> 8;
-        w4 = b >> 12;
-        w3 = b >> 16;
-        w2 = s;
-        w1 = s >> 4;
-        w0 = s >> 8;
-    } else if constexpr (BITS == 6) {
-        // 48 uint32 words (192 bytes). 8 weights span 58 bits -> 3 words.
-        const int b0 = (lane_id * 8 + 257) * 6 - 16;
-        const int b2 = b0 + 58;
-        int i2 = (b2 - 1) >> 5;
-        if (i2 >= 48) i2 -= 48;
-        const int i1 = i2 == 0 ? 47 : i2 - 1;
-        const int i0 = i1 == 0 ? 47 : i1 - 1;
-        const uint32_t sh = static_cast<uint32_t>((-b2) & 31);
-        const uint32_t u0 = ptr[i0];
-        const uint32_t u1 = ptr[i1];
-        const uint32_t u2 = ptr[i2];
-        const uint32_t lo  = rshift_pair(u1, u2, sh);
-        const uint32_t mid = rshift_pair(u0, u1, sh);
-        const uint32_t m0  = rshift_pair(mid, lo, 18u);
-        w7 = lo;
-        w6 = lo >> 6;
-        w5 = lo >> 12;
-        w4 = m0;
-        w3 = m0 >> 6;
-        w2 = m0 >> 12;
-        w1 = mid >> 4;
-        w0 = mid >> 10;
-    } else if constexpr (BITS == 8) {
-        // 64 uint32 words (256 bytes). Exact byte alignment across 3 words.
-        const uint32_t u0 = ptr[(2u * lane_id + 63u) & 63u];
-        const uint32_t u1 = ptr[(2u * lane_id) & 63u];
-        const uint32_t u2 = ptr[(2u * lane_id + 1u) & 63u];
-        w7 = u2;
-        w6 = u2 >> 8;
-        w5 = u2 >> 16;
-        w4 = rshift_pair(u1, u2, 24u);
-        w3 = u1;
-        w2 = u1 >> 8;
-        w1 = u1 >> 16;
-        w0 = rshift_pair(u0, u1, 24u);
-    }
-
-    f00 = decode_mcg_2(w0, w1);
-    f01 = decode_mcg_2(w2, w3);
-    f10 = decode_mcg_2(w4, w5);
-    f11 = decode_mcg_2(w6, w7);
+    const TrellisRaw<BITS> raw = load_trellis_raw<BITS>(ptr, lane_id);
+    decode_trellis_raw<BITS>(raw, lane_id, f00, f01, f10, f11);
 }
 
 #endif  // __HIPCC__
