@@ -81,4 +81,32 @@ void qsa_sparse_flash_decode_int4(
     int num_splits = 8,
     hipStream_t stream = nullptr);
 
+// Batched M-token (M in 1..4) INT4 KV append + causal Sparse FlashDecoding (for MTP verification).
+void kv_cache_append_int4_batch(
+    const __half* d_k,                // [M, num_kv_heads, head_dim]
+    const __half* d_v,                // [M, num_kv_heads, head_dim]
+    const int32_t* d_page_table,
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    int start_pos,
+    int M,
+    const QsaConfig& cfg,
+    hipStream_t stream = nullptr);
+
+void qsa_sparse_flash_decode_int4_batch(
+    const __half* d_q,                // [M, num_q_heads, head_dim]
+    const int32_t* d_page_table,
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    const int32_t* d_selected_blocks,
+    int num_selected,
+    int start_seq_len,                // seq_len for m=0; token m attends up to start_seq_len + m
+    int M,
+    float* d_split_o,                 // [M, num_q_heads, num_splits, head_dim]
+    float* d_split_ml,                // [M, num_q_heads, num_splits, 2]
+    __half* d_out,                    // [M, num_q_heads, head_dim]
+    const QsaConfig& cfg,
+    int num_splits = 32,
+    hipStream_t stream = nullptr);
+
 }  // namespace qwen4

@@ -136,31 +136,36 @@ void qsa_indexer_score_kernel(
     if (lane == 0) scores[warp_global] = total_score;
 }
 
-// Stage 2A: Split-K Sparse FlashDecoding on INT4 Paged KV Cache.
-// Grid: (num_q_heads = 16, num_splits = 8) = 128 workgroups (saturates all 64 CUs!).
-// Block: 1 Wave32 (32 threads) -> each lane owns 8 dims of head_dim=256 (1 elem per Group32!).
+// Stage 2A: Split-K Sparse FlashDecoding on INT4 Paged KV Cache (3D grid for M in 1..4).
+// Grid: (num_q_heads = 16, num_splits = 32, M) -> keeps INT4 KV pages hot in L2 across all M tokens!
 __global__ __launch_bounds__(32)
 void qsa_sparse_flash_split_kernel(
-    const __half* __restrict__ q,
+    const __half* __restrict__ q_batch,
     const int32_t* __restrict__ page_table,
     const Int4Group32* __restrict__ k_pages,
     const Int4Group32* __restrict__ v_pages,
     const int32_t* __restrict__ selected_blocks,
     int num_selected,
-    int seq_len,
-    float* __restrict__ split_o,    // [num_q_heads, num_splits, 256]
-    float* __restrict__ split_ml,   // [num_q_heads, num_splits, 2]
+    int start_seq_len,
+    float* __restrict__ split_o_batch,    // [M, num_q_heads, num_splits, 256]
+    float* __restrict__ split_ml_batch,   // [M, num_q_heads, num_splits, 2]
     int num_q_heads,
     int num_kv_heads,
     int page_tokens,
     int compress_ratio,
     int num_splits)
 {
+    const int m = blockIdx.z;
     const int hq = blockIdx.x;
     const int sp = blockIdx.y;
     const int lane = threadIdx.x;   // 0..31
     const int hkv = (hq * num_kv_heads) / num_q_heads;
+    const int seq_len = start_seq_len + m;
     const float inv_sqrt_d = 0.0625f;  // 1 / sqrt(256)
+
+    const __half* q = q_batch + static_cast<size_t>(m) * num_q_heads * 256;
+    float* split_o = split_o_batch + static_cast<size_t>(m) * num_q_heads * num_splits * 256;
+    float* split_ml = split_ml_batch + static_cast<size_t>(m) * num_q_heads * num_splits * 2;
 
     // Load Q[hq, 0..255] into 8 registers (lane holds element `lane` of each of the 8 groups)
     float q_reg[8];
@@ -231,16 +236,22 @@ void qsa_sparse_flash_split_kernel(
     }
 }
 
-// Stage 2B: Merge Split-K partials across num_splits for each Q head.
+// Stage 2B: Merge Split-K partials across num_splits for each (m, Q head).
 __global__ __launch_bounds__(256)
 void qsa_sparse_flash_merge_kernel(
-    const float* __restrict__ split_o,
-    const float* __restrict__ split_ml,
-    __half* __restrict__ out,
+    const float* __restrict__ split_o_batch,
+    const float* __restrict__ split_ml_batch,
+    __half* __restrict__ out_batch,
+    int num_q_heads,
     int num_splits)
 {
+    const int m = blockIdx.y;
     const int hq = blockIdx.x;
     const int d = threadIdx.x;  // 0..255
+
+    const float* split_o = split_o_batch + static_cast<size_t>(m) * num_q_heads * num_splits * 256;
+    const float* split_ml = split_ml_batch + static_cast<size_t>(m) * num_q_heads * num_splits * 2;
+    __half* out = out_batch + static_cast<size_t>(m) * num_q_heads * 256;
 
     float g_max = -FLT_MAX;
     for (int sp = 0; sp < num_splits; ++sp) {
@@ -352,14 +363,54 @@ void qsa_sparse_flash_decode_int4(
     int num_splits,
     hipStream_t stream)
 {
-    qsa_sparse_flash_split_kernel<<<dim3(cfg.num_q_heads, num_splits), dim3(32), 0, stream>>>(
+    qsa_sparse_flash_decode_int4_batch(
         d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-        num_selected, seq_len, d_split_o, d_split_ml,
+        num_selected, seq_len, 1, d_split_o, d_split_ml, d_out, cfg, num_splits, stream);
+}
+
+void kv_cache_append_int4_batch(
+    const __half* d_k,
+    const __half* d_v,
+    const int32_t* d_page_table,
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    int start_pos,
+    int M,
+    const QsaConfig& cfg,
+    hipStream_t stream)
+{
+    const size_t kv_stride = static_cast<size_t>(cfg.num_kv_heads) * cfg.head_dim;
+    for (int m = 0; m < M; ++m) {
+        kv_cache_append_int4(d_k + m * kv_stride, d_v + m * kv_stride,
+                             d_page_table, d_k_pages, d_v_pages,
+                             start_pos + m, cfg, stream);
+    }
+}
+
+void qsa_sparse_flash_decode_int4_batch(
+    const __half* d_q,
+    const int32_t* d_page_table,
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    const int32_t* d_selected_blocks,
+    int num_selected,
+    int start_seq_len,
+    int M,
+    float* d_split_o,
+    float* d_split_ml,
+    __half* d_out,
+    const QsaConfig& cfg,
+    int num_splits,
+    hipStream_t stream)
+{
+    qsa_sparse_flash_split_kernel<<<dim3(cfg.num_q_heads, num_splits, M), dim3(32), 0, stream>>>(
+        d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+        num_selected, start_seq_len, d_split_o, d_split_ml,
         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens,
         cfg.indexer_compress_ratio, num_splits);
 
-    qsa_sparse_flash_merge_kernel<<<dim3(cfg.num_q_heads), dim3(256), 0, stream>>>(
-        d_split_o, d_split_ml, d_out, num_splits);
+    qsa_sparse_flash_merge_kernel<<<dim3(cfg.num_q_heads, M), dim3(256), 0, stream>>>(
+        d_split_o, d_split_ml, d_out, cfg.num_q_heads, num_splits);
     HIP_CHECK(hipGetLastError());
 }
 

@@ -133,6 +133,15 @@ inline void reconstruct_tile_mcg_host(const uint16_t* tile_u16, int bits, uint16
 // ============================================================================
 #if defined(__HIPCC__)
 
+using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+// RDNA 4 (gfx1201) native 1-cycle v_dot2_f32_f16: acc + a.x*b.x + a.y*b.y
+__device__ __forceinline__ float fdot2_h2(__half2 a, __half2 b, float acc) {
+    fp16x2_t va = *reinterpret_cast<const fp16x2_t*>(&a);
+    fp16x2_t vb = *reinterpret_cast<const fp16x2_t*>(&b);
+    return __builtin_amdgcn_fdot2(va, vb, acc, false);
+}
+
 __device__ __forceinline__ uint32_t rshift_pair(uint32_t hi, uint32_t lo, uint32_t shift) {
     // RDNA 4 single-cycle v_alignbit_b32: (((uint64_t)hi << 32) | lo) >> (shift & 31)
     return __builtin_amdgcn_alignbit(hi, lo, shift);

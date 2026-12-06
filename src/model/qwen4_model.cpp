@@ -38,6 +38,11 @@ Qwen4DecodeEngine::~Qwen4DecodeEngine() {
 void Qwen4DecodeEngine::free_all() {
     graph_seg0_.reset();
     graph_seg1_.reset();
+    graph_verify_m4_.reset();
+    graph_mtp_draft_.reset();
+    has_mtp_layer_ = false;
+    d_mtp_k_pages_ = nullptr;
+    d_mtp_v_pages_ = nullptr;
     if (engram_ready_ev_) { (void)hipEventDestroy(engram_ready_ev_); engram_ready_ev_ = nullptr; }
     if (compute_stream_) { (void)hipStreamDestroy(compute_stream_); compute_stream_ = nullptr; }
     if (dma_stream_) { (void)hipStreamDestroy(dma_stream_); dma_stream_ = nullptr; }
@@ -63,44 +68,46 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     HIP_CHECK(hipEventCreateWithFlags(&engram_ready_ev_, hipEventDisableTiming));
 
     const int D = cfg_.hidden_size;
-    d_streams_    = gpu_alloc<__half>(cfg_.hc_count * D);
-    d_x_          = gpu_alloc<__half>(D);
-    d_x_norm_     = gpu_alloc<__half>(D);
-    d_x_rot_      = gpu_alloc<__half>(8192);
-    d_sub_out_    = gpu_alloc<__half>(D);
-    d_qkv_        = gpu_alloc<__half>(8192);
-    d_qkv_conv_   = gpu_alloc<__half>(8192);
-    d_z_          = gpu_alloc<__half>(4096);
-    d_dn_out_     = gpu_alloc<__half>(4096);
-    d_q_          = gpu_alloc<__half>(4096);
-    d_k_          = gpu_alloc<__half>(512);
-    d_v_          = gpu_alloc<__half>(512);
-    d_attn_out_   = gpu_alloc<__half>(4096);
-    d_engram_vec_ = gpu_alloc<__half>(D);
-    d_logits_     = gpu_alloc<__half>(cfg_.vocab_size);
-    d_partial_    = gpu_alloc<float>(16 * 8192);
-    d_hc_alpha_   = gpu_alloc<float>(cfg_.hc_count);
-    d_pos_ids_    = gpu_alloc<int32_t>(3);
+    constexpr int MAX_M = 4;
+    d_streams_    = gpu_alloc<__half>(MAX_M * cfg_.hc_count * D);
+    d_x_          = gpu_alloc<__half>(MAX_M * D);
+    d_x_norm_     = gpu_alloc<__half>(MAX_M * D);
+    d_x_rot_      = gpu_alloc<__half>(MAX_M * 8192);
+    d_sub_out_    = gpu_alloc<__half>(MAX_M * D);
+    d_qkv_        = gpu_alloc<__half>(MAX_M * 8192);
+    d_qkv_conv_   = gpu_alloc<__half>(MAX_M * 8192);
+    d_z_          = gpu_alloc<__half>(MAX_M * 4096);
+    d_dn_out_     = gpu_alloc<__half>(MAX_M * 4096);
+    d_q_          = gpu_alloc<__half>(MAX_M * 4096);
+    d_k_          = gpu_alloc<__half>(MAX_M * 512);
+    d_v_          = gpu_alloc<__half>(MAX_M * 512);
+    d_attn_out_   = gpu_alloc<__half>(MAX_M * 4096);
+    d_engram_vec_ = gpu_alloc<__half>(MAX_M * D);
+    d_logits_     = gpu_alloc<__half>(MAX_M * cfg_.vocab_size);
+    d_partial_    = gpu_alloc<float>(MAX_M * 16 * 8192);
+    d_hc_alpha_   = gpu_alloc<float>(MAX_M * cfg_.hc_count);
+    d_pos_ids_    = gpu_alloc<int32_t>(MAX_M * 3);
 
-    d_argmax_vals_ = gpu_alloc<float>(256);
-    d_argmax_ids_  = gpu_alloc<int32_t>(256);
-    HIP_CHECK(hipHostMalloc(&h_pinned_out_tok_, sizeof(int32_t), hipHostMallocDefault));
-    HIP_CHECK(hipHostMalloc(&h_pinned_embed_, D * sizeof(__half), hipHostMallocDefault));
+    d_argmax_vals_ = gpu_alloc<float>(MAX_M * 256);
+    d_argmax_ids_  = gpu_alloc<int32_t>(MAX_M * 256);
+    HIP_CHECK(hipHostMalloc(&h_pinned_out_tok_, MAX_M * sizeof(int32_t), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&h_pinned_embed_, MAX_M * D * sizeof(__half), hipHostMallocDefault));
 
-    float alpha_init[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    float alpha_init[MAX_M * 4];
+    for (int i = 0; i < MAX_M * 4; ++i) alpha_init[i] = 0.25f;
     HIP_CHECK(hipMemcpy(d_hc_alpha_, alpha_init, sizeof(alpha_init), hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemset(d_streams_, 0, cfg_.hc_count * D * sizeof(__half)));
-    HIP_CHECK(hipMemset(d_engram_vec_, 0, D * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_streams_, 0, MAX_M * cfg_.hc_count * D * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_engram_vec_, 0, MAX_M * D * sizeof(__half)));
 
-    // MoE scratch (~80 KiB, stays in L2)
-    moe_scratch_.router_logits = gpu_alloc<float>(256);
-    moe_scratch_.topk_ids      = gpu_alloc<int32_t>(8);
-    moe_scratch_.topk_weights  = gpu_alloc<float>(8);
-    moe_scratch_.shared_gate   = gpu_alloc<float>(1);
-    moe_scratch_.inter_rot     = gpu_alloc<__half>(9 * 512);
-    moe_scratch_.down_partials = gpu_alloc<float>(9 * D);
+    // MoE scratch sized for MAX_M=4 (~320 KiB, stays in L2)
+    moe_scratch_.router_logits = gpu_alloc<float>(MAX_M * 256);
+    moe_scratch_.topk_ids      = gpu_alloc<int32_t>(MAX_M * 8);
+    moe_scratch_.topk_weights  = gpu_alloc<float>(MAX_M * 8);
+    moe_scratch_.shared_gate   = gpu_alloc<float>(MAX_M);
+    moe_scratch_.inter_rot     = gpu_alloc<__half>(MAX_M * 9 * 512);
+    moe_scratch_.down_partials = gpu_alloc<float>(MAX_M * 9 * D);
 
-    // 30 DeltaNet FP32 states (60 MiB) + 10 QSA INT4 Paged KV caches
+    // 30 DeltaNet FP32 states (60 MiB) + 10 QSA INT4 Paged KV caches + 1 MTP KV cache
     const int max_pages = (cfg_.max_seq_len + cfg_.qsa.page_tokens - 1) / cfg_.qsa.page_tokens;
     d_page_table_ = gpu_alloc<int32_t>(max_pages);
     std::vector<int32_t> pt(max_pages);
@@ -113,8 +120,8 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     HIP_CHECK(hipMemcpy(d_selected_blocks_, sel.data(),
                         cfg_.qsa.indexer_budget * sizeof(int32_t), hipMemcpyHostToDevice));
 
-    d_qsa_split_o_  = gpu_alloc<float>(cfg_.qsa.num_q_heads * 32 * 256);
-    d_qsa_split_ml_ = gpu_alloc<float>(cfg_.qsa.num_q_heads * 32 * 2);
+    d_qsa_split_o_  = gpu_alloc<float>(MAX_M * cfg_.qsa.num_q_heads * 32 * 256);
+    d_qsa_split_ml_ = gpu_alloc<float>(MAX_M * cfg_.qsa.num_q_heads * 32 * 2);
 
     d_dn_states_.resize(cfg_.num_layers, nullptr);
     d_conv_states_.resize(cfg_.num_layers, nullptr);
@@ -123,6 +130,11 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
 
     const size_t kv_groups = static_cast<size_t>(max_pages) * cfg_.qsa.page_tokens *
                              cfg_.qsa.num_kv_heads * (cfg_.qsa.head_dim / 32);
+
+    d_mtp_k_pages_ = gpu_alloc<Int4Group32>(kv_groups);
+    d_mtp_v_pages_ = gpu_alloc<Int4Group32>(kv_groups);
+    HIP_CHECK(hipMemset(d_mtp_k_pages_, 0x77, kv_groups * sizeof(Int4Group32)));
+    HIP_CHECK(hipMemset(d_mtp_v_pages_, 0x77, kv_groups * sizeof(Int4Group32)));
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         bool is_full = ((l + 1) % cfg_.full_attention_interval == 0);
@@ -432,9 +444,65 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     final_norm_ = upload_fp16_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight", D);
     lm_head_    = upload_exl3("lm_head");
 
+    // 4. Load real mtp.layers.0 (full_attention + 256-expert 2,2,3 MoE + 6 bpw shared) for speculative decoding!
+    if (repo.find("mtp.layers.0.self_attn.q_proj.trellis") != nullptr) {
+        const std::string mp = "mtp.layers.0.";
+        mtp_layer_.is_full_attn = true;
+        mtp_layer_.attn_norm    = upload_fp16_tensor(mp + "attn_hyper_connection.hc_norm.weight", D);
+        mtp_layer_.mlp_norm     = upload_fp16_tensor(mp + "mlp_hyper_connection.hc_norm.weight", D);
+        mtp_layer_.attn_hc_beta = upload_fp16_tensor(mp + "attn_hyper_connection.block_inject_weight.weight", 4);
+        mtp_layer_.mlp_hc_beta  = upload_fp16_tensor(mp + "mlp_hyper_connection.block_inject_weight.weight", 4);
+
+        mtp_layer_.full_attn.q_proj = upload_exl3(mp + "self_attn.q_proj");
+        mtp_layer_.full_attn.k_proj = upload_exl3(mp + "self_attn.k_proj");
+        mtp_layer_.full_attn.v_proj = upload_exl3(mp + "self_attn.v_proj");
+        mtp_layer_.full_attn.o_proj = upload_exl3(mp + "self_attn.o_proj");
+        mtp_layer_.full_attn.q_norm = upload_fp16_tensor(mp + "self_attn.q_norm.weight", 256);
+        mtp_layer_.full_attn.k_norm = upload_fp16_tensor(mp + "self_attn.k_norm.weight", 256);
+
+        auto& moe = mtp_layer_.moe;
+        moe.K = D; moe.I = I; moe.num_experts = E; moe.top_k = 8; moe.down_bpw = 3;
+        moe.router_weight      = upload_fp16_tensor(mp + "mlp.gate.weight", E * D);
+        moe.shared_gate_weight = upload_fp16_tensor(mp + "mlp.shared_expert_gate.weight", D);
+
+        const size_t mtp_dn_u16 = static_cast<size_t>(I / 16) * (D / 16) * 16 * 3;
+        uint16_t* gt = gpu_alloc<uint16_t>(E * gu_u16);
+        uint16_t* ut = gpu_alloc<uint16_t>(E * gu_u16);
+        uint16_t* dt = gpu_alloc<uint16_t>(E * mtp_dn_u16);
+        __half* gsuh = gpu_alloc<__half>(E * D); __half* gsvh = gpu_alloc<__half>(E * I);
+        __half* usuh = gpu_alloc<__half>(E * D); __half* usvh = gpu_alloc<__half>(E * I);
+        __half* dsuh = gpu_alloc<__half>(E * I); __half* dsvh = gpu_alloc<__half>(E * D);
+
+        auto copy_mtp_ex = [&](const std::string& pfx, uint16_t* t_dst, __half* suh_dst, __half* svh_dst) {
+            Exl3TensorGroup g;
+            if (!repo.get_exl3_group(pfx, g)) throw std::runtime_error("Missing MTP expert: " + pfx);
+            HIP_CHECK(hipMemcpy(t_dst, repo.data_ptr(*g.trellis), g.trellis->nbytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(suh_dst, repo.data_ptr(*g.suh), g.suh->nbytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(svh_dst, repo.data_ptr(*g.svh), g.svh->nbytes, hipMemcpyHostToDevice));
+        };
+        for (int e = 0; e < E; ++e) {
+            std::string ep = mp + "mlp.experts." + std::to_string(e) + ".";
+            copy_mtp_ex(ep + "gate_proj", gt + e * gu_u16, gsuh + e * D, gsvh + e * I);
+            copy_mtp_ex(ep + "up_proj",   ut + e * gu_u16, usuh + e * D, usvh + e * I);
+            copy_mtp_ex(ep + "down_proj", dt + e * mtp_dn_u16, dsuh + e * I, dsvh + e * D);
+        }
+        moe.gate_trellis = gt; moe.gate_suh = gsuh; moe.gate_svh = gsvh;
+        moe.up_trellis   = ut; moe.up_suh   = usuh; moe.up_svh   = usvh;
+        moe.down_trellis = dt; moe.down_suh = dsuh; moe.down_svh = dsvh;
+
+        auto sg = upload_exl3(mp + "mlp.shared_expert.gate_proj");
+        auto su = upload_exl3(mp + "mlp.shared_expert.up_proj");
+        auto sd = upload_exl3(mp + "mlp.shared_expert.down_proj");
+        moe.shared_gate_trellis = sg.trellis; moe.shared_gate_suh = sg.suh; moe.shared_gate_svh = sg.svh;
+        moe.shared_up_trellis   = su.trellis; moe.shared_up_suh   = su.suh; moe.shared_up_svh   = su.svh;
+        moe.shared_down_trellis = sd.trellis; moe.shared_down_suh = sd.suh; moe.shared_down_svh = sd.svh;
+        has_mtp_layer_ = true;
+    }
+
     size_t free_b = 0, total_b = 0;
     HIP_CHECK(hipMemGetInfo(&free_b, &total_b));
-    std::printf("[LOADER] 40 layers + lm_head loaded! VRAM free: %.2f / %.2f GiB\n",
+    std::printf("[LOADER] 40 layers + lm_head%s loaded! VRAM free: %.2f / %.2f GiB\n",
+                has_mtp_layer_ ? " + mtp.layers.0" : "",
                 free_b / 1073741824.0, total_b / 1073741824.0);
 }
 
@@ -614,6 +682,125 @@ DecodeTimings Qwen4DecodeEngine::benchmark_decode(
     res.tok_per_sec = 1000.0 / res.total_ms;
     res.used_hip_graph = use_hip_graph;
     return res;
+}
+
+void Qwen4DecodeEngine::run_layer_batch(
+    const LayerWeightsGpu& lw, int l, int pos, int M,
+    float* dn_state, __half* conv_state,
+    Int4Group32* k_pages, Int4Group32* v_pages,
+    hipStream_t stream)
+{
+    const int D = cfg_.hidden_size;
+    hyper_conn_mix_in_fp16(d_streams_, d_hc_alpha_, d_x_, M, D, stream);
+    rmsnorm_fp16(d_x_, lw.attn_norm, d_x_norm_, M, D, cfg_.rms_eps, stream);
+
+    if (!lw.is_full_attn) {
+        const auto& la = lw.linear_attn;
+        exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, M, stream);
+        exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, M, stream);
+        deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, conv_state, d_qkv_conv_, M, 8192, stream);
+        deltanet_recurrent_decode_batch(
+            d_qkv_conv_, d_z_, la.a_buf, la.b_buf, la.A_log, la.dt_bias, la.norm_w,
+            dn_state, d_dn_out_, M, cfg_.deltanet, stream);
+        exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
+    } else {
+        const auto& fa = lw.full_attn;
+        exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_, d_x_rot_, d_partial_, M, stream);
+        exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, M, stream);
+        exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, M, stream);
+        rmsnorm_fp16(d_q_, fa.q_norm, d_q_, M * cfg_.qsa.num_q_heads, 256, cfg_.rms_eps, stream);
+        rmsnorm_fp16(d_k_, fa.k_norm, d_k_, M * cfg_.qsa.num_kv_heads, 256, cfg_.rms_eps, stream);
+        mrope_interleaved_partial_fp16(d_q_, d_k_, d_pos_ids_, M,
+                                       cfg_.qsa.num_q_heads, cfg_.qsa.num_kv_heads,
+                                       256, 64, cfg_.rope_theta, stream);
+        kv_cache_append_int4_batch(d_k_, d_v_, d_page_table_, k_pages, v_pages, pos, M, cfg_.qsa, stream);
+        int seq_len = pos + 1;
+        int num_comp = (seq_len + M + cfg_.qsa.indexer_compress_ratio - 1) / cfg_.qsa.indexer_compress_ratio;
+        int num_sel = std::min(num_comp, cfg_.qsa.indexer_budget);
+        qsa_sparse_flash_decode_int4_batch(d_q_, d_page_table_, k_pages, v_pages,
+                                           d_selected_blocks_, num_sel, seq_len, M,
+                                           d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
+                                           cfg_.qsa, 32, stream);
+        exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
+    }
+    hyper_conn_inject_out_fp16(d_streams_, d_sub_out_, lw.attn_hc_beta, M, D, stream);
+
+    if (l == cfg_.ple_layer_id && engram_ != nullptr) {
+        hyper_conn_inject_out_fp16(d_streams_, d_engram_vec_, lw.attn_hc_beta, M, D, stream);
+    }
+
+    hyper_conn_mix_in_fp16(d_streams_, d_hc_alpha_, d_x_, M, D, stream);
+    rmsnorm_fp16(d_x_, lw.mlp_norm, d_x_norm_, M, D, cfg_.rms_eps, stream);
+    moe_decode_exl3_batch(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, M, stream);
+    hyper_conn_inject_out_fp16(d_streams_, d_sub_out_, lw.mlp_hc_beta, M, D, stream);
+}
+
+void Qwen4DecodeEngine::run_verify_m4(int pos, hipStream_t stream) {
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        run_layer_batch(layers_[l], l, pos, 4,
+                        d_dn_states_[l], d_conv_states_[l],
+                        d_k_pages_[l], d_v_pages_[l], stream);
+    }
+    hyper_conn_mix_in_fp16(d_streams_, d_hc_alpha_, d_x_, 4, cfg_.hidden_size, stream);
+    rmsnorm_fp16(d_x_, final_norm_, d_x_norm_, 4, cfg_.hidden_size, cfg_.rms_eps, stream);
+    exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 4, stream);
+    argmax_fp16_batch(d_logits_, 4, cfg_.vocab_size, h_pinned_out_tok_,
+                      d_argmax_vals_, d_argmax_ids_, stream);
+}
+
+void Qwen4DecodeEngine::run_mtp_draft_1(int pos, hipStream_t stream) {
+    const LayerWeightsGpu& mtp = has_mtp_layer_ ? mtp_layer_ : layers_[3];
+    run_layer_batch(mtp, -1, pos, 1, nullptr, nullptr, d_mtp_k_pages_, d_mtp_v_pages_, stream);
+    hyper_conn_mix_in_fp16(d_streams_, d_hc_alpha_, d_x_, 1, cfg_.hidden_size, stream);
+    rmsnorm_fp16(d_x_, final_norm_, d_x_norm_, 1, cfg_.hidden_size, cfg_.rms_eps, stream);
+    exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
+    argmax_fp16(d_logits_, cfg_.vocab_size, h_pinned_out_tok_,
+                d_argmax_vals_, d_argmax_ids_, stream);
+}
+
+MtpBenchmarkResult Qwen4DecodeEngine::benchmark_mtp_decode(int warmup_steps, int bench_steps) {
+    MtpBenchmarkResult r;
+
+    // 1. Measure M=1 baseline (with v_dot2_f32_f16)
+    auto t1 = benchmark_decode(warmup_steps, bench_steps, true);
+    r.m1_ms = t1.total_ms;
+    r.m1_tok_s = t1.tok_per_sec;
+
+    const int pos = 1023;
+    int32_t pos_m4[12] = {pos, pos, pos, pos + 1, pos + 1, pos + 1,
+                          pos + 2, pos + 2, pos + 2, pos + 3, pos + 3, pos + 3};
+    HIP_CHECK(hipMemcpyAsync(d_pos_ids_, pos_m4, sizeof(pos_m4), hipMemcpyHostToDevice, compute_stream_));
+
+    // 2. Capture & benchmark 1 x mtp.layers.0 + lm_head draft step
+    graph_mtp_draft_.capture(compute_stream_, [&](hipStream_t s) { run_mtp_draft_1(pos, s); });
+    for (int i = 0; i < warmup_steps; ++i) graph_mtp_draft_.launch(compute_stream_);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    {
+        GpuTimer t;
+        t.start(compute_stream_);
+        for (int i = 0; i < bench_steps; ++i) graph_mtp_draft_.launch(compute_stream_);
+        r.mtp_draft_ms = t.stop_ms(compute_stream_) / bench_steps;
+    }
+
+    // 3. Capture & benchmark full 40-layer M=4 verify + lm_head(M=4) HIP Graph
+    graph_verify_m4_.capture(compute_stream_, [&](hipStream_t s) { run_verify_m4(pos, s); });
+    for (int i = 0; i < warmup_steps; ++i) graph_verify_m4_.launch(compute_stream_);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    {
+        GpuTimer t;
+        t.start(compute_stream_);
+        for (int i = 0; i < bench_steps; ++i) graph_verify_m4_.launch(compute_stream_);
+        r.verify_m4_ms = t.stop_ms(compute_stream_) / bench_steps;
+    }
+
+    // K = 3 MTP drafts + 1 M=4 parallel verify step
+    // Expected tokens per step for geometric acceptance p with K=3 drafts:
+    //   E[tok] = (1 - p^(K+1)) / (1 - p) -> p=0.70: 2.533, p=0.80: 2.952, p=1.00: 4.000
+    r.step_k3_ms    = 3.0 * r.mtp_draft_ms + r.verify_m4_ms;
+    r.eff_tok_s_70  = 1000.0 * 2.533 / r.step_k3_ms;
+    r.eff_tok_s_80  = 1000.0 * 2.952 / r.step_k3_ms;
+    r.eff_tok_s_max = 1000.0 * 4.000 / r.step_k3_ms;
+    return r;
 }
 
 }  // namespace qwen4

@@ -176,9 +176,18 @@ int main(int argc, char** argv) {
     }
 
     if (benchmark_only) {
-        auto t = engine.benchmark_decode(3, 20, true);
-        std::printf("Benchmark (40L HIP Graph, M=1): %.2f ms/tok (%.1f tok/s)\n",
-                    t.total_ms, t.tok_per_sec);
+        auto m = engine.benchmark_mtp_decode(3, 20);
+        std::printf("--------------------------------------------------------------------------------\n");
+        std::printf("M=1  Decode (40L HIP Graph + fdot2):  %6.2f ms/tok  (%6.1f tok/s)\n",
+                    m.m1_ms, m.m1_tok_s);
+        std::printf("MTP  Draft  (1x mtp.layers.0 + head): %6.2f ms/draft\n", m.mtp_draft_ms);
+        std::printf("M=4  Verify (40L HIP Graph + head):   %6.2f ms/4tok (%.2fx of M=1)\n",
+                    m.verify_m4_ms, m.verify_m4_ms / m.m1_ms);
+        std::printf("MTP  K=3 Speculative Step Total:      %6.2f ms/step\n", m.step_k3_ms);
+        std::printf("  -> Effective @ 70%% accept (2.53 tok/step): %6.1f tok/s\n", m.eff_tok_s_70);
+        std::printf("  -> Effective @ 80%% accept (2.95 tok/step): %6.1f tok/s\n", m.eff_tok_s_80);
+        std::printf("  -> Ceiling   @100%% accept (4.00 tok/step): %6.1f tok/s\n", m.eff_tok_s_max);
+        std::printf("--------------------------------------------------------------------------------\n");
         return 0;
     }
     return run_http_server(port, engine, tokenizer);

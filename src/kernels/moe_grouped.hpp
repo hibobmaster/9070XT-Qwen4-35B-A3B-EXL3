@@ -62,15 +62,22 @@ struct MoeDecodeScratch {
     float* down_partials = nullptr;    // [M, 9, K] FP32 (72 KiB, 100% L2 resident)
 };
 
-// Fused 3-kernel decode MoE (M=1 fast path):
-//   1. Router (2048 -> 256) + softmax + top-8 + shared sigmoid gate
-//   2. Fused 9-slot (8 routed 2-bpw + 1 shared 6-bpw) gate_proj + up_proj + SiLU + down_suh/WHT
-//   3. Fused 9-slot down_proj (4/3-bpw routed + 6-bpw shared) + weighted sum -> [K]
+// Fused decode MoE (M=1 fast path):
 void moe_decode_exl3_forward(
     const MoeLayerExl3Gpu& layer,
     const __half* d_x,                 // [K] FP16
     __half* d_y,                       // [K] FP16
     MoeDecodeScratch& scratch,
+    hipStream_t stream = nullptr);
+
+// Batched decode MoE for M in [1..4] (MTP speculative verification):
+//   d_x: [M, K], d_y: [M, K]; scratch buffers sized for M tokens.
+void moe_decode_exl3_batch(
+    const MoeLayerExl3Gpu& layer,
+    const __half* d_x,                 // [M, K] FP16
+    __half* d_y,                       // [M, K] FP16
+    MoeDecodeScratch& scratch,
+    int M,
     hipStream_t stream = nullptr);
 
 }  // namespace qwen4

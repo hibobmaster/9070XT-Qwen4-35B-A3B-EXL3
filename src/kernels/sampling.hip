@@ -128,4 +128,20 @@ void argmax_fp16(
     HIP_CHECK(hipGetLastError());
 }
 
+void argmax_fp16_batch(
+    const __half* d_logits,
+    int M,
+    int vocab_size,
+    int32_t* d_out_tokens,
+    float* d_block_vals,
+    int32_t* d_block_ids,
+    hipStream_t stream)
+{
+    for (int m = 0; m < M; ++m) {
+        argmax_fp16(d_logits + static_cast<size_t>(m) * vocab_size,
+                    vocab_size, d_out_tokens + m,
+                    d_block_vals + m * 256, d_block_ids + m * 256, stream);
+    }
+}
+
 }  // namespace qwen4

@@ -190,35 +190,16 @@ void exl3_gemv_single_split_kernel(
         dq8_mcg_tile<BITS>(tile_ptr, lane_id, f00, f01, f10, f11);
         tile_ptr += k_stride_u32;
 
-        const float w00_0 = __half2float(__low2half(f00));
-        const float w00_1 = __half2float(__high2half(f00));
-        const float w01_0 = __half2float(__low2half(f01));
-        const float w01_1 = __half2float(__high2half(f01));
-        const float w10_0 = __half2float(__low2half(f10));
-        const float w10_1 = __half2float(__high2half(f10));
-        const float w11_0 = __half2float(__low2half(f11));
-        const float w11_1 = __half2float(__high2half(f11));
-
         const int k_base = (kb << 4) + r_in_tile;
         #pragma unroll
         for (int m = 0; m < M_BATCH; ++m) {
             const __half* xm = x_rot + static_cast<size_t>(m) * K + k_base;
             const __half2 x0 = *reinterpret_cast<const __half2*>(xm);
             const __half2 x1 = *reinterpret_cast<const __half2*>(xm + 8);
-            const float x0_0 = __half2float(__low2half(x0));
-            const float x0_1 = __half2float(__high2half(x0));
-            const float x1_0 = __half2float(__low2half(x1));
-            const float x1_1 = __half2float(__high2half(x1));
-
-            acc_lo[m] = fmaf(x0_0, w00_0, acc_lo[m]);
-            acc_lo[m] = fmaf(x0_1, w00_1, acc_lo[m]);
-            acc_lo[m] = fmaf(x1_0, w01_0, acc_lo[m]);
-            acc_lo[m] = fmaf(x1_1, w01_1, acc_lo[m]);
-
-            acc_hi[m] = fmaf(x0_0, w10_0, acc_hi[m]);
-            acc_hi[m] = fmaf(x0_1, w10_1, acc_hi[m]);
-            acc_hi[m] = fmaf(x1_0, w11_0, acc_hi[m]);
-            acc_hi[m] = fmaf(x1_1, w11_1, acc_hi[m]);
+            acc_lo[m] = fdot2_h2(x0, f00, acc_lo[m]);
+            acc_lo[m] = fdot2_h2(x1, f01, acc_lo[m]);
+            acc_hi[m] = fdot2_h2(x0, f10, acc_hi[m]);
+            acc_hi[m] = fdot2_h2(x1, f11, acc_hi[m]);
         }
     }
 
@@ -321,35 +302,16 @@ void exl3_gemv_splitk_kernel(
         dq8_mcg_tile<BITS>(tile_ptr, lane_id, f00, f01, f10, f11);
         tile_ptr += k_stride_u32;
 
-        const float w00_0 = __half2float(__low2half(f00));
-        const float w00_1 = __half2float(__high2half(f00));
-        const float w01_0 = __half2float(__low2half(f01));
-        const float w01_1 = __half2float(__high2half(f01));
-        const float w10_0 = __half2float(__low2half(f10));
-        const float w10_1 = __half2float(__high2half(f10));
-        const float w11_0 = __half2float(__low2half(f11));
-        const float w11_1 = __half2float(__high2half(f11));
-
         const int k_base = (kb << 4) + r_in_tile;
         #pragma unroll
         for (int m = 0; m < M_BATCH; ++m) {
             const __half* xm = x_rot + static_cast<size_t>(m) * K + k_base;
             const __half2 x0 = *reinterpret_cast<const __half2*>(xm);
             const __half2 x1 = *reinterpret_cast<const __half2*>(xm + 8);
-            const float x0_0 = __half2float(__low2half(x0));
-            const float x0_1 = __half2float(__high2half(x0));
-            const float x1_0 = __half2float(__low2half(x1));
-            const float x1_1 = __half2float(__high2half(x1));
-
-            acc_lo[m] = fmaf(x0_0, w00_0, acc_lo[m]);
-            acc_lo[m] = fmaf(x0_1, w00_1, acc_lo[m]);
-            acc_lo[m] = fmaf(x1_0, w01_0, acc_lo[m]);
-            acc_lo[m] = fmaf(x1_1, w01_1, acc_lo[m]);
-
-            acc_hi[m] = fmaf(x0_0, w10_0, acc_hi[m]);
-            acc_hi[m] = fmaf(x0_1, w10_1, acc_hi[m]);
-            acc_hi[m] = fmaf(x1_0, w11_0, acc_hi[m]);
-            acc_hi[m] = fmaf(x1_1, w11_1, acc_hi[m]);
+            acc_lo[m] = fdot2_h2(x0, f00, acc_lo[m]);
+            acc_lo[m] = fdot2_h2(x1, f01, acc_lo[m]);
+            acc_hi[m] = fdot2_h2(x0, f10, acc_hi[m]);
+            acc_hi[m] = fdot2_h2(x1, f11, acc_hi[m]);
         }
     }
 
@@ -416,14 +378,16 @@ void splitk_reduce_wht_kernel(
     }
 }
 
-// Heuristic tuned for RX 9070 XT (64 CUs): keep >= 128 workgroups in flight.
+// Heuristic tuned for RX 9070 XT (32 WGPs / 64 CUs):
+//   n_blocks >= 32 gives >= 256 Wave32s (8 waves/WGP) -> k_splits = 1 fuses WHT-128 + svh
+//   directly in LDS with zero split-K round-trip; smaller N splits K to saturate all 32 WGPs.
 inline int choose_k_splits(int K, int N) {
     const int n_blocks = N >> 7;
-    if (n_blocks >= 128) return 1;
-    int target = 128 / (n_blocks > 0 ? n_blocks : 1);
-    int max_k = K >> 6;  // at least 4 K-tiles (64 elems) per split
+    if (n_blocks >= 32) return 1;
+    int target = 64 / (n_blocks > 0 ? n_blocks : 1);
+    int max_k = K >> 6;
     int splits = 1;
-    while (splits * 2 <= target && splits * 2 <= max_k && splits < 16) {
+    while (splits * 2 <= target && splits * 2 <= max_k && splits < 8) {
         splits <<= 1;
     }
     return splits;

@@ -72,6 +72,17 @@ struct DecodeTimings {
     bool used_hip_graph = false;
 };
 
+struct MtpBenchmarkResult {
+    double m1_ms = 0.0;            // M=1 single-token decode (ms)
+    double m1_tok_s = 0.0;
+    double mtp_draft_ms = 0.0;     // 1 x mtp.layers.0 + lm_head draft step (ms)
+    double verify_m4_ms = 0.0;     // 40-layer M=4 parallel verify + lm_head(M=4) (ms)
+    double step_k3_ms = 0.0;       // 3 drafts + 1 M=4 verify (ms)
+    double eff_tok_s_70 = 0.0;     // Effective tok/s @ 70% draft accept (~2.57 tok/step)
+    double eff_tok_s_80 = 0.0;     // Effective tok/s @ 80% draft accept (~2.95 tok/step)
+    double eff_tok_s_max = 0.0;    // Ceiling @ 100% accept (4.00 tok/step)
+};
+
 // Full 40-layer Qwen4-35B-A3B-EXL3-16GB Decode Engine with:
 //   - 30 Gated DeltaNet layers + 10 QSA INT4 Paged Attention layers
 //   - 40 Fused 256-expert MoE layers (top-8 2/2/4 bpw + shared 6 bpw)
@@ -113,11 +124,20 @@ public:
     // Benchmark N decode steps and return average latency & tok/s.
     DecodeTimings benchmark_decode(int warmup_steps, int bench_steps, bool use_hip_graph = true);
 
+    // Benchmark full MTP speculative pipeline (real mtp.layers.0 + M=4 40-layer HIP Graph verify).
+    MtpBenchmarkResult benchmark_mtp_decode(int warmup_steps = 3, int bench_steps = 20);
+
 private:
     void load_embed_row_to_pinned(int32_t token_id);
     void run_layer(int l, int pos, hipStream_t stream);
+    void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
+                         float* dn_state, __half* conv_state,
+                         Int4Group32* k_pages, Int4Group32* v_pages,
+                         hipStream_t stream);
     void run_segment_0_1(int pos, hipStream_t stream);
     void run_segment_2_39_and_head(int pos, hipStream_t stream);
+    void run_verify_m4(int pos, hipStream_t stream);
+    void run_mtp_draft_1(int pos, hipStream_t stream);
     void allocate_runtime_buffers();
     void free_all();
 
@@ -131,11 +151,17 @@ private:
     hipStream_t dma_stream_ = nullptr;
     hipEvent_t engram_ready_ev_ = nullptr;
 
-    HipGraphRunner graph_seg0_;  // Layers 0..1
-    HipGraphRunner graph_seg1_;  // Layers 2..39 + lm_head + argmax
+    HipGraphRunner graph_seg0_;      // Layers 0..1 (M=1)
+    HipGraphRunner graph_seg1_;      // Layers 2..39 + lm_head + argmax (M=1)
+    HipGraphRunner graph_verify_m4_; // 40-layer M=4 batched verify + lm_head(M=4)
+    HipGraphRunner graph_mtp_draft_; // 1 x mtp.layers.0 + lm_head(M=1)
     int captured_pos_ = -1;
 
     std::vector<LayerWeightsGpu> layers_;
+    LayerWeightsGpu mtp_layer_{};
+    bool has_mtp_layer_ = false;
+    Int4Group32* d_mtp_k_pages_ = nullptr;
+    Int4Group32* d_mtp_v_pages_ = nullptr;
     Exl3LinearGpu lm_head_{};
     const __half* final_norm_ = nullptr;
 

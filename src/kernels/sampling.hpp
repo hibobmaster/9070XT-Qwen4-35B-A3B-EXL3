@@ -16,4 +16,14 @@ void argmax_fp16(
     int32_t* d_block_ids,     // scratch [256]
     hipStream_t stream = nullptr);
 
+// Batched Wave32 argmax over [M, vocab_size] FP16 logits -> M winning token IDs.
+void argmax_fp16_batch(
+    const __half* d_logits,
+    int M,
+    int vocab_size,
+    int32_t* d_out_tokens,    // [M]
+    float* d_block_vals,      // [M * 256]
+    int32_t* d_block_ids,     // [M * 256]
+    hipStream_t stream = nullptr);
+
 }  // namespace qwen4
