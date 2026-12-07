@@ -28,15 +28,24 @@ struct QsaConfig {
     int indexer_n_heads = 4;
     int indexer_head_dim = 128;
     int indexer_compress_ratio = 4;   // 4 tokens per compressed block
-    int indexer_budget = 2048;        // max selected compressed blocks (<= 8192 tokens)
+    int indexer_budget = 2048;        // token budget in config.json (also legacy block count for unit tests)
+    int indexer_block_budget = 512;   // exact Qwen4 compressed block budget: 2048 / 4 = 512 blocks (+ 1 tail block)
 };
 
 // Device-resident per-step position metadata for 100% position-independent HIP Graphs
 // (eliminates graph re-capture on every incrementing token position during generation!).
 struct alignas(16) QsaStepMeta {
-    int32_t start_pos = 0;      // logical token position of m=0 for KV append
-    int32_t start_seq_len = 1;  // seq_len for m=0; token m attends up to start_seq_len + m
-    int32_t num_selected = 1;   // number of compressed QSA blocks to attend
+    int32_t start_pos = 0;        // logical token position of m=0 for KV append
+    int32_t start_seq_len = 1;    // seq_len for m=0; token m attends up to start_seq_len + m
+    int32_t num_selected = 1;     // number of compressed QSA blocks to attend (<= 513)
+    int32_t complete_groups = 0;  // complete 4-token blocks in idx_k_cache: (start_pos + M) / 4
+};
+
+// Per-layer compression tail state for exact Qwen4 group-4 mean-pool + group-start M-RoPE.
+// Sized at 1056 bytes (16B aligned) so it lives directly inside d_recurrent_slab_!
+struct alignas(16) QsaIndexerTailState {
+    __half raw_k[4 * 128];        // raw (pre-norm, pre-RoPE) indexer keys for current incomplete group
+    int32_t group_start_pos[3];   // M-RoPE (T, H, W) of slot 0 in this group
     int32_t pad = 0;
 };
 
@@ -154,6 +163,30 @@ void qsa_sparse_flash_decode_int4_batch_devpos(
     __half* d_out,
     const QsaConfig& cfg,
     int num_splits = 32,
+    hipStream_t stream = nullptr);
+
+// Exact Qwen4MoeTextQSAIndexer end-to-end GPU step (100% HIP Graph safe, zero host sync!):
+//   1. Centered RMSNorm (1+w) + partial interleaved M-RoPE (64/128 dims) on idx_q [4, 128]
+//   2. Group-4 mean-pool + centered RMSNorm (1+w) + group-start M-RoPE + INT8 quantize -> d_idx_k_cache
+//   3. Score all complete_groups blocks & radix-select top indexer_block_budget (512) blocks
+//      in ascending order, always appending the unfinished tail block if (max_seq % 4 != 0)!
+void qsa_indexer_step_devpos(
+    const __half* d_idx_qk,           // [M, 640] raw output of index_qk_proj ([4*128 Q | 128 K])
+    const __half* d_q_norm_w,         // [128] indexer.q_layernorm.weight (centered 1+w)
+    const __half* d_k_norm_w,         // [128] indexer.k_layernorm.weight (centered 1+w)
+    const int32_t* d_pos_ids,         // [M, 3] M-RoPE positions
+    const int32_t* d_page_table,      // [max_pages] (nullable -> linear indexing)
+    const QsaStepMeta* d_meta,        // device step metadata (if nullptr, uses host start_pos)
+    int host_start_pos,               // used only when d_meta == nullptr
+    int M,                            // 1..4
+    QsaIndexerTailState* d_tail,      // [1] per-layer compression tail (updated in-place)
+    Int8Vec128* d_idx_k_cache,        // [max_compressed_blocks] (updated in-place)
+    __half* d_idx_q_scratch,          // [4 * 128] FP16 scratch
+    float* d_scores_scratch,          // [max_compressed_blocks] FP32 scratch
+    int32_t* d_selected_blocks,       // [indexer_block_budget + 1] output block indices
+    const QsaConfig& cfg,
+    float eps = 1e-6f,
+    float rope_theta = 10000000.0f,
     hipStream_t stream = nullptr);
 
 }  // namespace qwen4

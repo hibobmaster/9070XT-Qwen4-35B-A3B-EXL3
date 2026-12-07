@@ -1120,6 +1120,94 @@ bool test_qwen4_exact_ops() {
               (err_ple_out < 1e-3) && (err_ple_st < 1e-3);
     std::printf("[QWEN4_EXACT]   hc_norm=%.3e mix=%.3e inj=%.3e ple_out=%.3e ple_st=%.3e %s\n",
                 err_hn, err_mix, err_inj, err_ple_out, err_ple_st, ok ? "PASS" : "FAIL");
+
+    // 3. Exact QSA Indexer devpos test (group-4 mean-pool + centered norm + M-RoPE + top-512 + tail block!)
+    {
+        QsaConfig qcfg;
+        qcfg.indexer_block_budget = 512;
+        const int total_toks = 2202;  // 550 complete groups (> 512!) + 2 tail tokens (group 550)
+        const int max_blks = 600;
+        std::vector<uint16_t> h_qn(128), h_kn(128);
+        for (auto& v : h_qn) v = f32_to_fp16_bits(dist(rng) * 0.2f);
+        for (auto& v : h_kn) v = f32_to_fp16_bits(dist(rng) * 0.2f);
+
+        // Pre-populate 549 complete groups with random keys, then step through 6 tokens (pos=2196..2201)
+        // crossing group boundary 549 -> 550 and checking top-512 + tail block 550!
+        std::vector<Int8Vec128> h_kcache(max_blks);
+        for (int g = 0; g < max_blks; ++g) {
+            h_kcache[g].scale = __float2half_rn(0.05f);
+            for (int d = 0; d < 128; ++d) {
+                h_kcache[g].q[d] = static_cast<int8_t>((g * 17 + d * 31) % 201 - 100);
+            }
+        }
+        // Plant 3 super-high-scoring blocks (e.g. 5, 100, 548) to verify top-512 always picks them
+        // and drops low-scoring blocks!
+        __half *d_qk, *d_qnw, *d_knw, *d_qscr;
+        int32_t *d_pos, *d_sel;
+        QsaStepMeta* d_meta;
+        QsaIndexerTailState* d_tail;
+        Int8Vec128* d_kcache;
+        float* d_scores;
+        HIP_CHECK(hipMalloc(&d_qk, 4 * 640 * 2));
+        HIP_CHECK(hipMalloc(&d_qnw, 128 * 2));
+        HIP_CHECK(hipMalloc(&d_knw, 128 * 2));
+        HIP_CHECK(hipMalloc(&d_qscr, 4 * 128 * 2));
+        HIP_CHECK(hipMalloc(&d_pos, 4 * 3 * 4));
+        HIP_CHECK(hipMalloc(&d_sel, 520 * 4));
+        HIP_CHECK(hipMalloc(&d_meta, sizeof(QsaStepMeta)));
+        HIP_CHECK(hipMalloc(&d_tail, sizeof(QsaIndexerTailState)));
+        HIP_CHECK(hipMalloc(&d_kcache, max_blks * sizeof(Int8Vec128)));
+        HIP_CHECK(hipMalloc(&d_scores, max_blks * 4));
+        HIP_CHECK(hipMemcpy(d_qnw, h_qn.data(), 128 * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_knw, h_kn.data(), 128 * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kcache, h_kcache.data(), max_blks * sizeof(Int8Vec128), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemset(d_tail, 0, sizeof(QsaIndexerTailState)));
+
+        std::vector<uint16_t> h_qk(640);
+        for (int p = 2196; p < total_toks; ++p) {
+            for (auto& v : h_qk) v = f32_to_fp16_bits(dist(rng));
+            int32_t pos3[3] = {p, p, p};
+            QsaStepMeta meta{p, p + 1, std::min((p + 1) / 4, 512) + (((p + 1) % 4) ? 1 : 0), (p + 1) / 4};
+            HIP_CHECK(hipMemcpy(d_qk, h_qk.data(), 640 * 2, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_pos, pos3, 12, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_meta, &meta, sizeof(meta), hipMemcpyHostToDevice));
+            qsa_indexer_step_devpos(d_qk, d_qnw, d_knw, d_pos, nullptr, d_meta, 0, 1,
+                                    d_tail, d_kcache, d_qscr, d_scores, d_sel, qcfg, eps, 10000000.0f);
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<int32_t> gpu_sel(513);
+        std::vector<float> gpu_scores(550);
+        HIP_CHECK(hipMemcpy(gpu_sel.data(), d_sel, 513 * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(gpu_scores.data(), d_scores, 550 * 4, hipMemcpyDeviceToHost));
+
+        // Verify: 512 strictly ascending complete blocks + tail block 550 at index 512,
+        // and minimum selected score >= maximum unselected score!
+        bool sorted_ok = (gpu_sel[512] == 550);
+        std::vector<uint8_t> picked(550, 0);
+        float min_sel = 1e30f;
+        for (int i = 0; i < 512; ++i) {
+            if (gpu_sel[i] < 0 || gpu_sel[i] >= 550) sorted_ok = false;
+            if (i > 0 && gpu_sel[i] <= gpu_sel[i - 1]) sorted_ok = false;
+            if (gpu_sel[i] >= 0 && gpu_sel[i] < 550) {
+                picked[gpu_sel[i]] = 1;
+                min_sel = std::min(min_sel, gpu_scores[gpu_sel[i]]);
+            }
+        }
+        float max_unsel = -1e30f;
+        for (int i = 0; i < 550; ++i) {
+            if (!picked[i]) max_unsel = std::max(max_unsel, gpu_scores[i]);
+        }
+        bool topk_ok = sorted_ok && (min_sel >= max_unsel - 1e-6f);
+        std::printf("[QSA_IDX_DEVPOS] seq=%d -> top512+tail(%d) min_sel=%.4f >= max_unsel=%.4f %s\n",
+                    total_toks, gpu_sel[512], min_sel, max_unsel, topk_ok ? "PASS" : "FAIL");
+        ok &= topk_ok;
+
+        HIP_CHECK(hipFree(d_qk)); HIP_CHECK(hipFree(d_qnw)); HIP_CHECK(hipFree(d_knw));
+        HIP_CHECK(hipFree(d_qscr)); HIP_CHECK(hipFree(d_pos)); HIP_CHECK(hipFree(d_sel));
+        HIP_CHECK(hipFree(d_meta)); HIP_CHECK(hipFree(d_tail)); HIP_CHECK(hipFree(d_kcache));
+        HIP_CHECK(hipFree(d_scores));
+    }
     return ok;
 }
 

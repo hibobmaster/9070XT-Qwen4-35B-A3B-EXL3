@@ -66,6 +66,10 @@ struct FullAttnWeightsGpu {
     Exl3LinearGpu o_proj;        // 4096 -> 2048 @ 6 bpw
     const __half* q_norm = nullptr;     // [256] (centered 1+w)
     const __half* k_norm = nullptr;     // [256] (centered 1+w)
+    bool has_indexer = false;
+    Exl3LinearGpu index_qk_proj;        // 2048 -> 640  @ 6 bpw (4*128 Q + 1*128 K)
+    const __half* idx_q_norm = nullptr; // [128] (centered 1+w)
+    const __half* idx_k_norm = nullptr; // [128] (centered 1+w)
 };
 
 struct HyperConnWeightsGpu {
@@ -210,6 +214,7 @@ private:
     void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
                          float* dn_state, __half* conv_state,
                          Int4Group32* k_pages, Int4Group32* v_pages,
+                         Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
                          hipStream_t stream, bool use_devpos = false);
     void run_segment_0_1(int M, hipStream_t stream);
     void run_segment_2_39(int M, bool run_head, hipStream_t stream);
@@ -247,6 +252,8 @@ private:
     bool has_mtp_layer_ = false;
     Int4Group32* d_mtp_k_pages_ = nullptr;
     Int4Group32* d_mtp_v_pages_ = nullptr;
+    Int8Vec128* d_mtp_idx_k_cache_ = nullptr;
+    QsaIndexerTailState* d_mtp_idx_k_tail_ = nullptr;
     Exl3LinearGpu lm_head_{};
     FinalHyperConnMixerGpu final_hc_mixer_{};
 
@@ -271,6 +278,8 @@ private:
     __half* d_attn_gate_ = nullptr;     // [MAX_M, 4096]
     __half* d_k_ = nullptr;             // [MAX_M, 512]
     __half* d_v_ = nullptr;             // [MAX_M, 512]
+    __half* d_idx_qk_ = nullptr;        // [MAX_M, 640] (4*128 Q + 1*128 K)
+    __half* d_idx_q_scratch_ = nullptr; // [4, 128]
     __half* d_attn_out_ = nullptr;      // [MAX_M, 4096]
     __half* d_engram_vec_ = nullptr;    // [MAX_M, 2048]
     __half* d_ple_key_ = nullptr;       // [MAX_M, 8192]
@@ -299,13 +308,17 @@ private:
     std::vector<float*> d_dn_states_;      // 30 x [32, 128, 128] FP32 = 60 MiB
     std::vector<__half*> d_conv_states_;   // 30 x [8192, 3] FP16
 
-    // Per-layer INT4 Paged KV caches (10 full-attention layers)
+    // Per-layer INT4 Paged KV caches + QSA compressed indexer caches (10 full-attention layers)
     std::vector<Int4Group32*> d_k_pages_;
     std::vector<Int4Group32*> d_v_pages_;
+    std::vector<Int8Vec128*> d_idx_k_caches_;
+    std::vector<QsaIndexerTailState*> d_idx_k_tails_;  // sub-pointers inside d_recurrent_slab_
     int max_kv_pages_ = 0;
+    int max_compressed_blocks_ = 0;
     size_t kv_page_bytes_per_layer_ = 0;
     int32_t* d_page_table_ = nullptr;
     int32_t* d_selected_blocks_ = nullptr;
+    float* d_idx_scores_ = nullptr;
     float* d_qsa_split_o_ = nullptr;
     float* d_qsa_split_ml_ = nullptr;
 

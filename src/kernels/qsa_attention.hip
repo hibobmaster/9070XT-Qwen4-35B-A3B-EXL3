@@ -183,6 +183,322 @@ void qsa_indexer_append_k_kernel(
     if (tid == 0) cache[compressed_idx].scale = __float2half_rn(scale);
 }
 
+// Helper: interleaved M-RoPE rotation on 128-dim vector in LDS (rotary_dim=64, section=[11,11,10]).
+__device__ __forceinline__ float apply_idx_mrope_128(
+    const float* s_vec, int d, const int32_t pos3[3], float rope_theta)
+{
+    if (d >= 64) return s_vec[d];
+    const int pair = (d < 32) ? d : (d - 32);
+    int axis = pair % 3;
+    if (axis == 2 && (pair / 3) >= 10) axis = 0;
+    const float pos = static_cast<float>(pos3[axis]);
+    const float inv_freq = powf(rope_theta, -static_cast<float>(2 * pair) / 64.0f);
+    float s, c;
+    sincosf(pos * inv_freq, &s, &c);
+    const float x0 = s_vec[pair];
+    const float x1 = s_vec[pair + 32];
+    return (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+}
+
+// Single-block (128 threads) fused QSA Indexer Q norm+RoPE + K group-4 mean-pool/norm/RoPE/INT8 append.
+__global__ __launch_bounds__(128)
+void qsa_indexer_prep_qk_update_k_kernel(
+    const __half* __restrict__ idx_qk,
+    const __half* __restrict__ q_norm_w,
+    const __half* __restrict__ k_norm_w,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ page_table,
+    const QsaStepMeta* __restrict__ step_meta,
+    int host_start_pos,
+    int M,
+    QsaIndexerTailState* __restrict__ tail,
+    Int8Vec128* __restrict__ idx_k_cache,
+    __half* __restrict__ idx_q_out,
+    int page_tokens,
+    float eps,
+    float rope_theta)
+{
+    const int d = threadIdx.x;  // 0..127
+    const int lane = d & 31;
+    const int warp = d >> 5;    // 0..3
+    const int start_pos = (step_meta != nullptr) ? step_meta->start_pos : host_start_pos;
+
+    __shared__ float s_vec[128];
+    __shared__ float s_warp[4];
+
+    // 1. Prepare idx_q [4, 128] for token m_q = M - 1: centered RMSNorm (1+w) + partial M-RoPE(64)
+    const int m_q = M - 1;
+    const int32_t q_pos[3] = {
+        pos_ids[m_q * 3 + 0],
+        pos_ids[m_q * 3 + 1],
+        pos_ids[m_q * 3 + 2]
+    };
+    const float wq = 1.0f + __half2float(q_norm_w[d]);
+    const __half* q_src_base = idx_qk + static_cast<size_t>(m_q) * 640;
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float x = __half2float(q_src_base[h * 128 + d]);
+        float wsum = warp_sum(x * x);
+        if (lane == 0) s_warp[warp] = wsum;
+        __syncthreads();
+        const float inv_rms = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) * (1.0f / 128.0f) + eps);
+        s_vec[d] = x * inv_rms * wq;
+        __syncthreads();
+        const float q_rot = apply_idx_mrope_128(s_vec, d, q_pos, rope_theta);
+        idx_q_out[h * 128 + d] = __float2half_rn(q_rot);
+        __syncthreads();
+    }
+
+    // 2. Update K group-4 compression tail for m = 0..M-1; commit completed groups to idx_k_cache
+    const float wk = 1.0f + __half2float(k_norm_w[d]);
+    for (int m = 0; m < M; ++m) {
+        const int p = start_pos + m;
+        const int slot = p & 3;
+        const __half raw_kh = idx_qk[static_cast<size_t>(m) * 640 + 512 + d];
+        tail->raw_k[slot * 128 + d] = raw_kh;
+        if (slot == 0 && d < 3) {
+            tail->group_start_pos[d] = pos_ids[m * 3 + d];
+        }
+        __syncthreads();
+
+        if (slot == 3) {
+            const float mean_k = 0.25f * (
+                __half2float(tail->raw_k[0 * 128 + d]) +
+                __half2float(tail->raw_k[1 * 128 + d]) +
+                __half2float(tail->raw_k[2 * 128 + d]) +
+                __half2float(raw_kh));
+            float wsum = warp_sum(mean_k * mean_k);
+            if (lane == 0) s_warp[warp] = wsum;
+            __syncthreads();
+            const float inv_rms = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) * (1.0f / 128.0f) + eps);
+            s_vec[d] = mean_k * inv_rms * wk;
+            __syncthreads();
+
+            const int32_t g_pos[3] = {
+                tail->group_start_pos[0],
+                tail->group_start_pos[1],
+                tail->group_start_pos[2]
+            };
+            const float k_rot = apply_idx_mrope_128(s_vec, d, g_pos, rope_theta);
+            float wmax = warp_max(fabsf(k_rot));
+            if (lane == 0) s_warp[warp] = wmax;
+            __syncthreads();
+            const float gmax = fmaxf(fmaxf(s_warp[0], s_warp[1]), fmaxf(s_warp[2], s_warp[3]));
+            const float scale = (gmax > 1e-8f) ? (gmax / 127.0f) : 1.0f;
+            const float inv_scale = (gmax > 1e-8f) ? (127.0f / gmax) : 0.0f;
+            int qv = max(-127, min(127, __float2int_rn(k_rot * inv_scale)));
+
+            const int logical_g = p >> 2;
+            int phys_g = logical_g;
+            if (page_table != nullptr && page_tokens == 16) {
+                phys_g = (page_table[logical_g >> 2] << 2) | (logical_g & 3);
+            }
+            idx_k_cache[phys_g].q[d] = static_cast<int8_t>(qv);
+            if (d == 0) idx_k_cache[phys_g].scale = __float2half_rn(scale);
+            __syncthreads();
+        }
+    }
+}
+
+// Fixed-grid (HIP Graph safe!) grid-stride QSA indexer scorer reading complete_groups from step_meta.
+__global__ __launch_bounds__(256)
+void qsa_indexer_score_devpos_kernel(
+    const __half* __restrict__ idx_q,        // [4, 128]
+    const Int8Vec128* __restrict__ idx_k,    // [max_compressed]
+    const int32_t* __restrict__ page_table,  // [max_pages] (nullable)
+    const QsaStepMeta* __restrict__ step_meta,
+    int host_complete_groups,
+    int block_budget,
+    int page_tokens,
+    float* __restrict__ scores)
+{
+    const int complete_groups = (step_meta != nullptr) ? step_meta->complete_groups : host_complete_groups;
+    if (complete_groups <= block_budget) return;  // Fast early exit when all blocks fit in budget!
+
+    __shared__ float s_q[4][128];
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+        s_q[i >> 7][i & 127] = __half2float(idx_q[i]);
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int base = lane << 2;
+    const int warp_start = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int warp_stride = gridDim.x * (blockDim.x >> 5);
+
+    const float4 q0v = *reinterpret_cast<const float4*>(&s_q[0][base]);
+    const float4 q1v = *reinterpret_cast<const float4*>(&s_q[1][base]);
+    const float4 q2v = *reinterpret_cast<const float4*>(&s_q[2][base]);
+    const float4 q3v = *reinterpret_cast<const float4*>(&s_q[3][base]);
+
+    for (int g = warp_start; g < complete_groups; g += warp_stride) {
+        int phys_g = g;
+        if (page_table != nullptr && page_tokens == 16) {
+            phys_g = (page_table[g >> 2] << 2) | (g & 3);
+        }
+        const Int8Vec128* kb = &idx_k[phys_g];
+        const float k_scale = __half2float(kb->scale);
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(kb->q + base);
+        const uint16_t p0 = q16[0];
+        const uint16_t p1 = q16[1];
+        const float k0 = static_cast<float>(static_cast<int8_t>(p0 & 0xFFu)) * k_scale;
+        const float k1 = static_cast<float>(static_cast<int8_t>(p0 >> 8))    * k_scale;
+        const float k2 = static_cast<float>(static_cast<int8_t>(p1 & 0xFFu)) * k_scale;
+        const float k3 = static_cast<float>(static_cast<int8_t>(p1 >> 8))    * k_scale;
+
+        float d0 = fmaf(q0v.x, k0, fmaf(q0v.y, k1, fmaf(q0v.z, k2, q0v.w * k3)));
+        float d1 = fmaf(q1v.x, k0, fmaf(q1v.y, k1, fmaf(q1v.z, k2, q1v.w * k3)));
+        float d2 = fmaf(q2v.x, k0, fmaf(q2v.y, k1, fmaf(q2v.z, k2, q2v.w * k3)));
+        float d3 = fmaf(q3v.x, k0, fmaf(q3v.y, k1, fmaf(q3v.z, k2, q3v.w * k3)));
+        d0 = warp_sum(d0) * 0.08838834764831845f;
+        d1 = warp_sum(d1) * 0.08838834764831845f;
+        d2 = warp_sum(d2) * 0.08838834764831845f;
+        d3 = warp_sum(d3) * 0.08838834764831845f;
+        if (lane == 0) {
+            scores[g] = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+        }
+    }
+}
+
+// Device-pos exact top-K selector with automatic iota fast path + unfinished tail block inclusion!
+__global__ __launch_bounds__(512)
+void qsa_indexer_select_devpos_kernel(
+    const float* __restrict__ scores,
+    const QsaStepMeta* __restrict__ step_meta,
+    int host_complete_groups,
+    int host_max_seq,
+    int block_budget,
+    int M,
+    int32_t* __restrict__ selected_blocks)
+{
+    constexpr int kThreads = 512;
+    constexpr int kWarps = kThreads >> 5;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int max_seq = (step_meta != nullptr) ? (step_meta->start_pos + M) : host_max_seq;
+    const int complete_groups = (step_meta != nullptr) ? step_meta->complete_groups : host_complete_groups;
+    const bool has_tail = ((max_seq & 3) != 0);
+
+    // Fast path: all blocks fit within budget -> select [0, 1, ..., complete_groups (+ tail)]
+    if (complete_groups <= block_budget) {
+        const int total_blks = complete_groups + (has_tail ? 1 : 0);
+        for (int i = tid; i < total_blks; i += kThreads) {
+            selected_blocks[i] = i;
+        }
+        return;
+    }
+
+    const int k_sel = block_budget;
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int s_rem_k;
+    __shared__ uint32_t s_warp_sums[kWarps];
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_prefix_mask = 0u;
+        s_rem_k = k_sel;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+        if (tid < 256) s_hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t pmask = s_prefix_mask;
+        for (int i = tid; i < complete_groups; i += kThreads) {
+            const uint32_t key = float_to_ordered_u32(scores[i]);
+            if ((key & pmask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rem_k;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                int c = static_cast<int>(s_hist[b]);
+                if (c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= c;
+            }
+            s_rem_k = rem;
+            s_prefix = prefix | (chosen << shift);
+            s_prefix_mask = pmask | (0xFFu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int eq_allowed = s_rem_k;
+    int eq_emitted = 0;
+    int out_emitted = 0;
+
+    for (int base = 0; base < complete_groups && out_emitted < k_sel; base += kThreads) {
+        const int idx = base + tid;
+        uint32_t is_gt = 0u;
+        uint32_t is_eq = 0u;
+        if (idx < complete_groups) {
+            const uint32_t key = float_to_ordered_u32(scores[idx]);
+            is_gt = (key > threshold) ? 1u : 0u;
+            is_eq = (key == threshold) ? 1u : 0u;
+        }
+
+        uint32_t eq_inc = warp_prefix_sum_u32(is_eq, lane);
+        if (lane == 31) s_warp_sums[warp_id] = eq_inc;
+        __syncthreads();
+        if (warp_id == 0) {
+            uint32_t wv = (lane < kWarps) ? s_warp_sums[lane] : 0u;
+            wv = warp_prefix_sum_u32(wv, lane);
+            if (lane < kWarps) s_warp_sums[lane] = wv;
+        }
+        __syncthreads();
+        const uint32_t eq_warp_off = (warp_id > 0) ? s_warp_sums[warp_id - 1] : 0u;
+        const uint32_t eq_rank = eq_warp_off + eq_inc - is_eq;
+        const int tile_eq_total = static_cast<int>(s_warp_sums[kWarps - 1]);
+
+        const uint32_t take =
+            (is_gt || (is_eq && (eq_emitted + static_cast<int>(eq_rank) < eq_allowed))) ? 1u : 0u;
+        __syncthreads();
+
+        uint32_t sel_inc = warp_prefix_sum_u32(take, lane);
+        if (lane == 31) s_warp_sums[warp_id] = sel_inc;
+        __syncthreads();
+        if (warp_id == 0) {
+            uint32_t wv = (lane < kWarps) ? s_warp_sums[lane] : 0u;
+            wv = warp_prefix_sum_u32(wv, lane);
+            if (lane < kWarps) s_warp_sums[lane] = wv;
+        }
+        __syncthreads();
+        const uint32_t sel_warp_off = (warp_id > 0) ? s_warp_sums[warp_id - 1] : 0u;
+        const uint32_t sel_rank = sel_warp_off + sel_inc - take;
+        const int tile_sel_total = static_cast<int>(s_warp_sums[kWarps - 1]);
+
+        if (take) {
+            const int dst = out_emitted + static_cast<int>(sel_rank);
+            if (dst < k_sel) selected_blocks[dst] = idx;
+        }
+        eq_emitted += tile_eq_total;
+        out_emitted += tile_sel_total;
+        __syncthreads();
+    }
+
+    // Always append unfinished tail group so current token attends to itself & recent group tokens!
+    if (tid == 0 && has_tail) {
+        selected_blocks[k_sel] = complete_groups;
+    }
+}
+
 // Score every compressed indexer block in parallel (1 Wave32 per compressed block).
 // Stages idx_q into LDS once per workgroup and uses vectorized uint16 loads for Int8Vec128.
 __global__ __launch_bounds__(256)
@@ -1205,6 +1521,43 @@ void qsa_sparse_flash_decode_int4_batch_devpos(
     launch_qsa_sparse_flash_impl(d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
                                  0, 0, d_meta, M, d_split_o, d_split_ml,
                                  d_out, cfg, num_splits, stream);
+}
+
+void qsa_indexer_step_devpos(
+    const __half* d_idx_qk,
+    const __half* d_q_norm_w,
+    const __half* d_k_norm_w,
+    const int32_t* d_pos_ids,
+    const int32_t* d_page_table,
+    const QsaStepMeta* d_meta,
+    int host_start_pos,
+    int M,
+    QsaIndexerTailState* d_tail,
+    Int8Vec128* d_idx_k_cache,
+    __half* d_idx_q_scratch,
+    float* d_scores_scratch,
+    int32_t* d_selected_blocks,
+    const QsaConfig& cfg,
+    float eps,
+    float rope_theta,
+    hipStream_t stream)
+{
+    if (M <= 0) return;
+    qsa_indexer_prep_qk_update_k_kernel<<<dim3(1), dim3(128), 0, stream>>>(
+        d_idx_qk, d_q_norm_w, d_k_norm_w, d_pos_ids, d_page_table,
+        d_meta, host_start_pos, M, d_tail, d_idx_k_cache, d_idx_q_scratch,
+        cfg.page_tokens, eps, rope_theta);
+
+    const int host_max_seq = host_start_pos + M;
+    const int host_complete = host_max_seq >> 2;
+    qsa_indexer_score_devpos_kernel<<<dim3(64), dim3(256), 0, stream>>>(
+        d_idx_q_scratch, d_idx_k_cache, d_page_table, d_meta,
+        host_complete, cfg.indexer_block_budget, cfg.page_tokens, d_scores_scratch);
+
+    qsa_indexer_select_devpos_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+        d_scores_scratch, d_meta, host_complete, host_max_seq,
+        cfg.indexer_block_budget, M, d_selected_blocks);
+    HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace qwen4

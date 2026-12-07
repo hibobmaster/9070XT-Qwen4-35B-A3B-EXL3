@@ -243,7 +243,7 @@ bool parse_completion_json(const std::string& body, ParsedCompletionReq& req) {
         } else if (key == "max_tokens" || key == "max_completion_tokens") {
             int64_t v = 256;
             if (js.parse_int(v)) {
-                req.max_tokens = static_cast<int>(std::clamp<int64_t>(v, 1, 16384));
+                req.max_tokens = static_cast<int>(std::clamp<int64_t>(v, 1, 32768));
             } else {
                 js.skip_value();
             }
