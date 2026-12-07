@@ -1,10 +1,15 @@
 #pragma once
 
 #include "model/qwen4_model.hpp"
+#include "server/conversation_store.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
+#include "vision/qwen4_vision.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -19,8 +24,15 @@ struct HttpServerConfig {
     bool use_batched_prefill = true;
     bool use_speculative_decode = true;
     int max_concurrent_conns = 32;
-    int socket_timeout_sec = 30;
-    size_t max_body_bytes = 16ULL << 20; // 16 MiB max external API request body
+    int socket_timeout_sec = 300;
+    size_t max_body_bytes = 64ULL << 20; // 64 MiB max external API request body
+    int max_context_tokens = 0;          // 0 = fall back to engine_.config().max_seq_len
+    int max_output_tokens = 65536;
+    std::string default_thinking_effort = "high";
+    bool vision_enabled = true;
+    bool synthetic_mode = false;
+    size_t max_conversations = 1024;
+    size_t max_responses = 4096;
 };
 
 struct ApiTelemetry {
@@ -31,17 +43,18 @@ struct ApiTelemetry {
     double total_decode_ms = 0.0;
 };
 
-// High-performance OpenAI-compatible HTTP/1.1 server for external API calls:
-//   - Persistent Connection: keep-alive + TCP_NODELAY + full Content-Length framing (up to 16 MiB)
-//   - Concurrent HTTP/JSON/BPE parsing offloaded across CPU threads; GPU engine serialized cleanly
-//   - Automatic multi-turn ChatML semantic boundary checkpointing -> Hybrid Prefix Cache
-//   - Native SSE streaming (stream: true) with low TTFT + standard OpenAI usage.prompt_tokens_details.cached_tokens
-//   - Live telemetry on GET /health and GET /v1/metrics
+// High-performance multi-protocol HTTP/1.1 server:
+//   - OpenAI Chat Completions (/v1/chat/completions, /v1/completions)
+//   - OpenAI Responses API (/v1/responses, /input_tokens, /compact, /{id}, /{id}/input_items)
+//   - OpenAI Conversations API (/v1/conversations, /{id}, /{id}/items, /{id}/compact)
+//   - Anthropic Messages API (/v1/messages, /v1/messages/count_tokens)
+//   - Model Discovery (/v1/models, /models, /v1/models/{id}) & Telemetry (/health, /v1/metrics)
 class HttpApiServer {
 public:
     HttpApiServer(Qwen4DecodeEngine& engine,
                   const BpeTokenizer& tokenizer,
-                  const HttpServerConfig& cfg = {});
+                  const HttpServerConfig& cfg = {},
+                  Qwen4VisionEncoder* vision_encoder = nullptr);
     ~HttpApiServer();
 
     HttpApiServer(const HttpApiServer&) = delete;
@@ -53,20 +66,28 @@ public:
     // Blocking accept loop (call stop() from another thread or signal handler to exit cleanly).
     void serve_forever();
 
-    // Stop accept loop and close listen socket.
+    // Stop accept loop and close listen socket (async-signal-safe).
     void stop();
 
     int bound_port() const { return bound_port_; }
     ApiTelemetry telemetry() const;
+    ConversationStore& conversation_store() { return conv_store_; }
+    const ConversationStore& conversation_store() const { return conv_store_; }
 
 private:
     void handle_connection(int client_fd);
+    int effective_max_context_tokens() const;
+    int effective_max_output_tokens() const;
+    Qwen4VisionEncoder* active_vision_encoder();
 
     Qwen4DecodeEngine& engine_;
     const BpeTokenizer& tokenizer_;
     HttpServerConfig cfg_;
+    Qwen4VisionEncoder* vision_encoder_ = nullptr;
+    std::unique_ptr<Qwen4VisionEncoder> fallback_vision_encoder_;
+    ConversationStore conv_store_;
 
-    int listen_fd_ = -1;
+    std::atomic<int> listen_fd_{-1};
     int bound_port_ = 0;
     std::atomic<bool> running_{false};
     std::atomic<int> active_conns_{0};
@@ -74,7 +95,12 @@ private:
 
     std::mutex engine_mu_;
     mutable std::mutex stats_mu_;
+    std::mutex conn_mu_;
+    std::condition_variable conn_cv_;
     ApiTelemetry telemetry_{};
+
+    struct VisionCacheImpl;
+    std::unique_ptr<VisionCacheImpl> vis_cache_;
 };
 
 }  // namespace qwen4

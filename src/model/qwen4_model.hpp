@@ -112,6 +112,22 @@ struct MtpBenchmarkResult {
     double eff_tok_s_max = 0.0;    // Ceiling @ 100% accept (4.00 tok/step)
 };
 
+struct VisualEmbedSpan {
+    size_t start_pos = 0;
+    int grid_t = 1;
+    int grid_h_merged = 0;
+    int grid_w_merged = 0;
+    uint64_t content_hash = 0;
+    std::vector<uint16_t> embeds_fp16;
+
+    size_t num_tokens() const {
+        if (grid_t <= 0 || grid_h_merged <= 0 || grid_w_merged <= 0) return 0;
+        return static_cast<size_t>(grid_t) *
+               static_cast<size_t>(grid_h_merged) *
+               static_cast<size_t>(grid_w_merged);
+    }
+};
+
 struct GenerateOptions {
     int max_new_tokens = 128;
     int32_t eos_id = 248044;
@@ -122,6 +138,8 @@ struct GenerateOptions {
     bool use_speculative_decode = true;
     SamplingParams sampling{};
     std::vector<size_t> checkpoint_positions;  // Semantic boundaries (system prompt / turns)
+    std::vector<VisualEmbedSpan> visual_spans; // Pre-encoded ViT embedding spans for visual tokens
+    std::function<bool()> should_abort;        // Optional cooperative abort predicate
 };
 
 struct GenerateResult {
@@ -200,6 +218,17 @@ public:
     void reset_ngram_draft_cache();
     const Qwen4ModelConfig& config() const { return cfg_; }
 
+    // Compute exact Qwen4 3D mRoPE (T, H, W) positions [prompt_ids.size(), 3] and trailing rope_delta.
+    static void compute_mrope_positions(
+        const std::vector<int32_t>& prompt_ids,
+        const std::vector<VisualEmbedSpan>& visual_spans,
+        std::vector<int32_t>& out_pos_ids_3d,
+        int32_t& out_rope_delta,
+        const std::vector<size_t>* span_start_overrides = nullptr);
+
+    const std::vector<int32_t>& last_pos_ids_3d() const { return active_pos_ids_3d_; }
+    int32_t last_rope_delta() const { return active_rope_delta_; }
+
 private:
     struct NgramDraftEntry {
         int32_t k2 = -1;
@@ -222,6 +251,12 @@ private:
 
     void load_embed_row_to_pinned(int32_t token_id);
     void load_embed_rows_to_pinned(const int32_t* token_ids, int M);
+    void load_prefill_embed_rows_to_pinned(
+        const int32_t* token_ids,
+        size_t start_seq_idx,
+        int M,
+        const std::vector<VisualEmbedSpan>& visual_spans,
+        const std::vector<size_t>& exec_span_starts);
     void stage_step_meta_and_pos(int start_pos, int M, hipStream_t stream);
     void restore_identity_page_table();
     void ensure_persistent_graphs_captured();
@@ -350,6 +385,8 @@ private:
     __half* h_pinned_embed_ = nullptr;      // [kMaxPrefillM, 2048]
     int32_t* h_pinned_pos_ids_ = nullptr;   // [kMaxPrefillM, 3]
     QsaStepMeta* h_pinned_step_meta_ = nullptr;
+    std::vector<int32_t> active_pos_ids_3d_;  // [prompt_len * 3] mRoPE (T, H, W)
+    int32_t active_rope_delta_ = 0;
 
     // Per-layer recurrent states (sub-pointers inside d_recurrent_slab_)
     std::vector<float*> d_dn_states_;

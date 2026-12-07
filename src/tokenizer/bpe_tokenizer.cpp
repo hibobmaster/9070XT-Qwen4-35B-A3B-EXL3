@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace qwen4 {
 
@@ -168,7 +170,7 @@ private:
 
 // Lightweight pre-tokenizer splitting roughly like Qwen/GPT-4 regex:
 // groups contractions/words, numbers (1-3 digits), whitespace, and punctuation.
-void pretokenize_qwen(const std::string& s, std::vector<std::string>& pieces) {
+void pretokenize_qwen(std::string_view s, std::vector<std::string>& pieces) {
     size_t i = 0, n = s.size();
     while (i < n) {
         unsigned char c = static_cast<unsigned char>(s[i]);
@@ -371,11 +373,17 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
                  st.content == "<tool_response>" || st.content == "</tool_response>");
             is_control_skip_id_[static_cast<size_t>(st.id)] = (st.is_special && !is_semantic_xml) ? 1 : 0;
         }
-        if (st.content == "<|endoftext|>") eos_id_ = st.id;
-        if (st.content == "<|im_start|>")  im_start_id_ = st.id;
-        if (st.content == "<|im_end|>")    im_end_id_ = st.id;
-        if (st.content == "<think>")       think_start_id_ = st.id;
-        if (st.content == "</think>")      think_end_id_ = st.id;
+        if (st.content == "<|endoftext|>")  eos_id_ = st.id;
+        if (st.content == "<|im_start|>")   im_start_id_ = st.id;
+        if (st.content == "<|im_end|>")     im_end_id_ = st.id;
+        if (st.content == "<|vision_start|>") vision_start_id_ = st.id;
+        if (st.content == "<|vision_end|>")   vision_end_id_ = st.id;
+        if (st.content == "<|image_pad|>")    image_pad_id_ = st.id;
+        if (st.content == "<|video_pad|>")    video_pad_id_ = st.id;
+        if (st.content == "<tool_call>")      tool_call_start_id_ = st.id;
+        if (st.content == "</tool_call>")     tool_call_end_id_ = st.id;
+        if (st.content == "<think>")        think_start_id_ = st.id;
+        if (st.content == "</think>")       think_end_id_ = st.id;
     }
 
     // Sort special tokens longest-first for greedy matching
@@ -478,11 +486,22 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text) const {
         size_t next_lt = text.find('<', pos + 1);
         size_t chunk_end = (next_lt == std::string::npos) ? n : next_lt;
         std::vector<std::string> pieces;
-        pretokenize_qwen(text.substr(pos, chunk_end - pos), pieces);
+        pretokenize_qwen(std::string_view(text).substr(pos, chunk_end - pos), pieces);
         for (const auto& p : pieces) {
             encode_bpe_piece(p, ids);
         }
         pos = chunk_end;
+    }
+    return ids;
+}
+
+std::vector<int32_t> BpeTokenizer::encode_plain(std::string_view text) const {
+    std::vector<int32_t> ids;
+    if (text.empty()) return ids;
+    std::vector<std::string> pieces;
+    pretokenize_qwen(text, pieces);
+    for (const auto& p : pieces) {
+        encode_bpe_piece(p, ids);
     }
     return ids;
 }
@@ -620,6 +639,440 @@ std::string format_qwen4_assistant_turn(const ChatMessage& m) {
     return "<|im_start|>assistant\n" + body + "<|im_end|>\n";
 }
 
+std::string trim_ascii_ws(std::string_view sv) {
+    size_t b = 0;
+    while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    size_t e = sv.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+    return std::string(sv.substr(b, e - b));
+}
+
+void mini_json_escape(std::string_view s, std::string& out) {
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+}
+
+// Self-contained ordered JSON value for tool schemas & tool call arguments
+// (avoids linking json_utils.cpp into bpe_tokenizer so existing CMake targets stay unchanged).
+struct MiniVal {
+    enum class Kind { Null, Bool, RawLit, String, Array, Object };
+    Kind kind = Kind::Null;
+    bool bool_val = false;
+    std::string str;
+    std::vector<MiniVal> arr;
+    std::vector<std::pair<std::string, MiniVal>> obj;
+
+    const MiniVal* find(std::string_view k) const {
+        if (kind != Kind::Object) return nullptr;
+        for (const auto& kv : obj) {
+            if (kv.first == k) return &kv.second;
+        }
+        return nullptr;
+    }
+
+    std::string dump() const {
+        std::string out;
+        dump_into(out);
+        return out;
+    }
+
+    void dump_into(std::string& out) const {
+        switch (kind) {
+            case Kind::Null:   out += "null"; break;
+            case Kind::Bool:   out += (bool_val ? "true" : "false"); break;
+            case Kind::RawLit: out += str; break;
+            case Kind::String:
+                out.push_back('"');
+                mini_json_escape(str, out);
+                out.push_back('"');
+                break;
+            case Kind::Array:
+                out.push_back('[');
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (i > 0) out.push_back(',');
+                    arr[i].dump_into(out);
+                }
+                out.push_back(']');
+                break;
+            case Kind::Object:
+                out.push_back('{');
+                for (size_t i = 0; i < obj.size(); ++i) {
+                    if (i > 0) out.push_back(',');
+                    out.push_back('"');
+                    mini_json_escape(obj[i].first, out);
+                    out += "\":";
+                    obj[i].second.dump_into(out);
+                }
+                out.push_back('}');
+                break;
+        }
+    }
+};
+
+class MiniParser {
+public:
+    explicit MiniParser(std::string_view sv) : s_(sv.data()), n_(sv.size()) {}
+
+    bool parse(MiniVal& out) {
+        skip_ws();
+        if (!parse_val(out, 0)) return false;
+        skip_ws();
+        return p_ == n_;
+    }
+
+private:
+    void skip_ws() {
+        while (p_ < n_ && (s_[p_] == ' ' || s_[p_] == '\t' || s_[p_] == '\n' || s_[p_] == '\r')) {
+            ++p_;
+        }
+    }
+
+    static int hex(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    bool parse_str(std::string& out) {
+        if (p_ >= n_ || s_[p_] != '"') return false;
+        ++p_;
+        out.clear();
+        while (p_ < n_) {
+            char c = s_[p_++];
+            if (c == '"') return true;
+            if (static_cast<unsigned char>(c) < 0x20) return false;
+            if (c == '\\') {
+                if (p_ >= n_) return false;
+                char e = s_[p_++];
+                switch (e) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        if (p_ + 4 > n_) return false;
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            int h = hex(s_[p_++]);
+                            if (h < 0) return false;
+                            cp = (cp << 4) | static_cast<uint32_t>(h);
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p_ + 6 <= n_ &&
+                            s_[p_] == '\\' && s_[p_ + 1] == 'u') {
+                            uint32_t lo = 0;
+                            bool ok = true;
+                            for (int i = 0; i < 4; ++i) {
+                                int h = hex(s_[p_ + 2 + i]);
+                                if (h < 0) { ok = false; break; }
+                                lo = (lo << 4) | static_cast<uint32_t>(h);
+                            }
+                            if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                p_ += 6;
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            }
+                        }
+                        out += cp_to_utf8(cp);
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_num(MiniVal& out) {
+        size_t start = p_;
+        if (s_[p_] == '-') ++p_;
+        if (p_ >= n_) return false;
+        if (s_[p_] == '0') {
+            ++p_;
+            if (p_ < n_ && s_[p_] >= '0' && s_[p_] <= '9') return false;
+        } else if (s_[p_] >= '1' && s_[p_] <= '9') {
+            while (p_ < n_ && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+        } else {
+            return false;
+        }
+        if (p_ < n_ && s_[p_] == '.') {
+            ++p_;
+            if (p_ >= n_ || s_[p_] < '0' || s_[p_] > '9') return false;
+            while (p_ < n_ && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+        }
+        if (p_ < n_ && (s_[p_] == 'e' || s_[p_] == 'E')) {
+            ++p_;
+            if (p_ < n_ && (s_[p_] == '+' || s_[p_] == '-')) ++p_;
+            if (p_ >= n_ || s_[p_] < '0' || s_[p_] > '9') return false;
+            while (p_ < n_ && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+        }
+        out.kind = MiniVal::Kind::RawLit;
+        out.str.assign(s_ + start, p_ - start);
+        return true;
+    }
+
+    bool parse_val(MiniVal& out, int depth) {
+        if (depth > 256) return false;
+        skip_ws();
+        if (p_ >= n_) return false;
+        char c = s_[p_];
+        if (c == '"') {
+            out.kind = MiniVal::Kind::String;
+            return parse_str(out.str);
+        }
+        if (c == '{') {
+            ++p_;
+            out.kind = MiniVal::Kind::Object;
+            skip_ws();
+            if (p_ < n_ && s_[p_] == '}') { ++p_; return true; }
+            while (true) {
+                skip_ws();
+                std::string k;
+                if (!parse_str(k)) return false;
+                skip_ws();
+                if (p_ >= n_ || s_[p_] != ':') return false;
+                ++p_;
+                MiniVal v;
+                if (!parse_val(v, depth + 1)) return false;
+                bool updated = false;
+                for (auto& kv : out.obj) {
+                    if (kv.first == k) { kv.second = std::move(v); updated = true; break; }
+                }
+                if (!updated) out.obj.emplace_back(std::move(k), std::move(v));
+                skip_ws();
+                if (p_ < n_ && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < n_ && s_[p_] == '}') { ++p_; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++p_;
+            out.kind = MiniVal::Kind::Array;
+            skip_ws();
+            if (p_ < n_ && s_[p_] == ']') { ++p_; return true; }
+            while (true) {
+                MiniVal v;
+                if (!parse_val(v, depth + 1)) return false;
+                out.arr.push_back(std::move(v));
+                skip_ws();
+                if (p_ < n_ && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < n_ && s_[p_] == ']') { ++p_; return true; }
+                return false;
+            }
+        }
+        if (c == 't' && p_ + 4 <= n_ && std::memcmp(s_ + p_, "true", 4) == 0) {
+            p_ += 4; out.kind = MiniVal::Kind::Bool; out.bool_val = true; return true;
+        }
+        if (c == 'f' && p_ + 5 <= n_ && std::memcmp(s_ + p_, "false", 5) == 0) {
+            p_ += 5; out.kind = MiniVal::Kind::Bool; out.bool_val = false; return true;
+        }
+        if (c == 'n' && p_ + 4 <= n_ && std::memcmp(s_ + p_, "null", 4) == 0) {
+            p_ += 4; out.kind = MiniVal::Kind::Null; return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return parse_num(out);
+        }
+        return false;
+    }
+
+    const char* s_;
+    size_t n_;
+    size_t p_ = 0;
+};
+
+std::string serialize_tool_definition(const ToolDefinition& tool) {
+    if (!tool.raw_openai_json.empty()) {
+        MiniVal parsed;
+        MiniParser mp(tool.raw_openai_json);
+        if (mp.parse(parsed) && parsed.kind == MiniVal::Kind::Object) {
+            const MiniVal* tp = parsed.find("type");
+            const MiniVal* fn = parsed.find("function");
+            if (tp && tp->kind == MiniVal::Kind::String && tp->str == "function" && fn) {
+                return parsed.dump();
+            }
+            MiniVal fn_inner;
+            if (fn) {
+                fn_inner = *fn;
+            } else {
+                fn_inner.kind = MiniVal::Kind::Object;
+                for (auto& kv : parsed.obj) {
+                    if (kv.first == "type" && kv.second.kind == MiniVal::Kind::String &&
+                        kv.second.str == "function") {
+                        continue;
+                    }
+                    fn_inner.obj.push_back(std::move(kv));
+                }
+            }
+            MiniVal wrapped;
+            wrapped.kind = MiniVal::Kind::Object;
+            MiniVal type_v;
+            type_v.kind = MiniVal::Kind::String;
+            type_v.str = "function";
+            wrapped.obj.emplace_back("type", std::move(type_v));
+            wrapped.obj.emplace_back("function", std::move(fn_inner));
+            return wrapped.dump();
+        }
+    }
+
+    MiniVal fn_obj;
+    fn_obj.kind = MiniVal::Kind::Object;
+    {
+        MiniVal nv; nv.kind = MiniVal::Kind::String; nv.str = tool.name;
+        fn_obj.obj.emplace_back("name", std::move(nv));
+    }
+    if (!tool.description.empty()) {
+        MiniVal dv; dv.kind = MiniVal::Kind::String; dv.str = tool.description;
+        fn_obj.obj.emplace_back("description", std::move(dv));
+    }
+    if (!tool.parameters_json.empty()) {
+        MiniVal pv;
+        MiniParser mp(tool.parameters_json);
+        if (!mp.parse(pv)) {
+            pv.kind = MiniVal::Kind::Object;
+            pv.obj.clear();
+        }
+        fn_obj.obj.emplace_back("parameters", std::move(pv));
+    }
+
+    MiniVal root;
+    root.kind = MiniVal::Kind::Object;
+    MiniVal tv; tv.kind = MiniVal::Kind::String; tv.str = "function";
+    root.obj.emplace_back("type", std::move(tv));
+    root.obj.emplace_back("function", std::move(fn_obj));
+    return root.dump();
+}
+
+std::pair<std::string, std::string> render_tools_prefix_and_suffix(
+    const std::vector<ToolDefinition>& tools)
+{
+    std::string prefix =
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const auto& t : tools) {
+        prefix += serialize_tool_definition(t);
+        prefix.push_back('\n');
+    }
+    prefix += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+    std::string suffix =
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    return {std::move(prefix), std::move(suffix)};
+}
+
+std::string render_tool_call_xml_body(const ToolCallRecord& tc) {
+    std::string xml = "\n<function=" + tc.name + ">\n";
+    std::string trimmed_args = trim_ascii_ws(tc.arguments_json);
+    if (!trimmed_args.empty()) {
+        MiniVal parsed;
+        MiniParser mp(trimmed_args);
+        if (mp.parse(parsed) && parsed.kind == MiniVal::Kind::Object) {
+            for (const auto& [arg_name, arg_val] : parsed.obj) {
+                xml += "<parameter=" + arg_name + ">\n";
+                if (arg_val.kind == MiniVal::Kind::String) {
+                    xml += arg_val.str;
+                } else {
+                    xml += arg_val.dump();
+                }
+                xml += "\n</parameter>\n";
+            }
+        }
+    }
+    xml += "</function>\n";
+    return xml;
+}
+
+// Reorder contiguous text-only tool-result runs to match the preceding assistant tool_calls[].id
+// order, matching /home/bobmaster/.local/share/models/qwen4/chat_template.jinja lines 127-174.
+std::vector<const ChatMessage*> reorder_qwen4_messages(const std::vector<ChatMessage>& messages) {
+    struct PendingTool {
+        size_t position = 0;
+        const ChatMessage* msg = nullptr;
+    };
+
+    std::vector<const ChatMessage*> out;
+    out.reserve(messages.size());
+    std::vector<std::string> call_ids;
+    std::vector<PendingTool> pending;
+    bool unresolved = false;
+
+    auto flush_pending = [&]() {
+        if (!pending.empty()) {
+            if (!unresolved) {
+                std::stable_sort(pending.begin(), pending.end(),
+                                 [](const PendingTool& a, const PendingTool& b) {
+                                     return a.position < b.position;
+                                 });
+            }
+            for (const auto& item : pending) {
+                out.push_back(item.msg);
+            }
+            pending.clear();
+        }
+        unresolved = false;
+    };
+
+    for (const auto& m : messages) {
+        if (m.role != "tool") {
+            flush_pending();
+            if (m.role == "assistant") {
+                call_ids.clear();
+                for (const auto& tc : m.tool_calls) {
+                    if (!tc.id.empty()) {
+                        call_ids.push_back(tc.id);
+                    }
+                }
+            }
+            out.push_back(&m);
+        } else {
+            // Do not reorder media runs
+            for (const auto& part : m.parts) {
+                if (part.type != ContentPart::Type::Text) {
+                    unresolved = true;
+                    break;
+                }
+            }
+            size_t match_pos = SIZE_MAX;
+            if (!m.tool_call_id.empty()) {
+                for (size_t idx = 0; idx < call_ids.size(); ++idx) {
+                    if (call_ids[idx] == m.tool_call_id) {
+                        match_pos = idx;
+                        break;
+                    }
+                }
+            }
+            if (match_pos == SIZE_MAX) {
+                unresolved = true;
+            }
+            pending.push_back(PendingTool{match_pos, &m});
+        }
+    }
+    flush_pending();
+    return out;
+}
+
 }  // namespace
 
 std::vector<int32_t> BpeTokenizer::encode_cached_chunk(const std::string& chunk) const {
@@ -650,6 +1103,40 @@ std::vector<int32_t> BpeTokenizer::encode_cached_chunk(const std::string& chunk)
         return ids;
     }
     return encode(chunk);
+}
+
+std::vector<int32_t> BpeTokenizer::encode_cached_plain(std::string_view chunk) const {
+    if (chunk.empty()) return {};
+    if (chunk.size() <= 65536) {
+        std::string key;
+        key.reserve(chunk.size() + 1);
+        key.push_back('\x01');
+        key.append(chunk);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            auto it = chunk_cache_.find(key);
+            if (it != chunk_cache_.end()) {
+                const uint64_t weight = std::max<uint64_t>(1, it->second.size());
+                cache_lookups_.fetch_add(weight, std::memory_order_relaxed);
+                cache_hits_.fetch_add(weight, std::memory_order_relaxed);
+                return it->second;
+            }
+        }
+        auto ids = encode_plain(chunk);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            if (chunk_cache_.find(key) == chunk_cache_.end()) {
+                if (chunk_cache_.size() >= kChunkCacheMaxEntries && !chunk_cache_fifo_.empty()) {
+                    chunk_cache_.erase(chunk_cache_fifo_.front());
+                    chunk_cache_fifo_.pop_front();
+                }
+                chunk_cache_fifo_.push_back(key);
+                chunk_cache_.emplace(std::move(key), ids);
+            }
+        }
+        return ids;
+    }
+    return encode_plain(chunk);
 }
 
 std::vector<int32_t> BpeTokenizer::encode_chat_messages(
@@ -803,6 +1290,313 @@ std::vector<int32_t> BpeTokenizer::encode_qwen4_messages(
         ids.insert(ids.end(), gen_ids.begin(), gen_ids.end());
     }
     return ids;
+}
+
+std::string BpeTokenizer::format_qwen4_prompt(
+    const std::vector<ChatMessage>& messages,
+    const std::vector<ToolDefinition>& tools,
+    const std::string& thinking_effort,
+    bool add_generation_prompt,
+    bool preserve_thinking) const
+{
+    const std::string eff = normalize_thinking_effort(thinking_effort);
+    const std::string active_eff = eff.empty() ? "high" : eff;
+
+    const auto ordered = reorder_qwen4_messages(messages);
+
+    ssize_t last_user_idx = -1;
+    ssize_t last_user_role_idx = -1;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (ordered[i]->role == "user" || ordered[i]->role == "tool") {
+            last_user_idx = static_cast<ssize_t>(i);
+        }
+        if (ordered[i]->role == "user") {
+            last_user_role_idx = static_cast<ssize_t>(i);
+        }
+    }
+
+    auto render_parts = [&](const ChatMessage& m, bool trim_ends) {
+        std::string s;
+        if (m.parts.empty()) {
+            s = trim_ends ? trim_ascii_ws(m.content) : m.content;
+            return s;
+        }
+        for (size_t pi = 0; pi < m.parts.size(); ++pi) {
+            const auto& part = m.parts[pi];
+            if (part.type == ContentPart::Type::Text) {
+                std::string t = part.text;
+                if (trim_ends) {
+                    if (pi == 0) {
+                        size_t b = 0;
+                        while (b < t.size() && std::isspace(static_cast<unsigned char>(t[b]))) ++b;
+                        t.erase(0, b);
+                    }
+                    if (pi + 1 == m.parts.size()) {
+                        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
+                    }
+                }
+                s += t;
+            } else {
+                s += "<|vision_start|>";
+                for (size_t k = 0; k < part.num_visual_tokens; ++k) {
+                    s += "<|image_pad|>";
+                }
+                s += "<|vision_end|>";
+            }
+        }
+        return s;
+    };
+
+    std::string out;
+    if (!tools.empty()) {
+        auto [pfx, sfx] = render_tools_prefix_and_suffix(tools);
+        out += "<|im_start|>system\n" + pfx + sfx + "<|im_end|>\n";
+    }
+
+    bool injected_effort = false;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (static_cast<ssize_t>(i) == last_user_idx && !injected_effort) {
+            out += "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
+            injected_effort = true;
+        }
+        const ChatMessage& m = *ordered[i];
+        const std::string role = (m.role == "developer") ? "system" : m.role;
+        if (role == "system") {
+            if (m.parts.empty()) {
+                std::string clean_sys = strip_leading_effort_directive(m.content);
+                if (!clean_sys.empty()) {
+                    out += "<|im_start|>system\n" + clean_sys + "<|im_end|>\n";
+                }
+            } else {
+                out += "<|im_start|>system\n" + render_parts(m, false) + "<|im_end|>\n";
+            }
+        } else if (role == "user") {
+            out += "<|im_start|>user\n" + render_parts(m, false) + "<|im_end|>\n";
+        } else if (role == "tool") {
+            out += "<|im_start|>tool\n" + render_parts(m, false) + "\n<|im_end|>\n";
+        } else if (role == "assistant") {
+            std::string reas = trim_ascii_ws(m.reasoning);
+            std::string content_str;
+            if (m.parts.empty()) {
+                content_str = trim_ascii_ws(m.content);
+                if (reas.empty() && content_str.compare(0, 7, "<think>") == 0) {
+                    size_t close_pos = content_str.find("</think>", 7);
+                    if (close_pos != std::string::npos) {
+                        reas = trim_ascii_ws(content_str.substr(7, close_pos - 7));
+                        content_str = trim_ascii_ws(content_str.substr(close_pos + 8));
+                    }
+                }
+            } else {
+                content_str = render_parts(m, true);
+            }
+            if (!preserve_thinking && static_cast<ssize_t>(i) < last_user_role_idx) {
+                reas.clear();
+            }
+            out += "<|im_start|>assistant\n<think>" + reas + "</think>" + content_str;
+            for (const auto& tc : m.tool_calls) {
+                out += "<tool_call>" + render_tool_call_xml_body(tc) + "</tool_call>";
+            }
+            out += "<|im_end|>\n";
+        } else {
+            throw std::invalid_argument("Unexpected message role: " + m.role);
+        }
+    }
+
+    if (!injected_effort) {
+        out += "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
+    }
+    if (add_generation_prompt) {
+        out += "<|im_start|>assistant\n<think>";
+        if (active_eff == "off") {
+            out += "</think>";
+        }
+    }
+    return out;
+}
+
+EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
+    const std::vector<ChatMessage>& messages,
+    const std::vector<ToolDefinition>& tools,
+    const std::string& thinking_effort,
+    bool add_generation_prompt,
+    bool preserve_thinking) const
+{
+    const std::string eff = normalize_thinking_effort(thinking_effort);
+    const std::string active_eff = eff.empty() ? "high" : eff;
+
+    EncodedPrompt res;
+    const auto ordered = reorder_qwen4_messages(messages);
+
+    ssize_t last_user_idx = -1;
+    ssize_t last_user_role_idx = -1;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (ordered[i]->role == "user" || ordered[i]->role == "tool") {
+            last_user_idx = static_cast<ssize_t>(i);
+        }
+        if (ordered[i]->role == "user") {
+            last_user_role_idx = static_cast<ssize_t>(i);
+        }
+    }
+
+    auto append_vec = [&](const std::vector<int32_t>& v) {
+        res.token_ids.insert(res.token_ids.end(), v.begin(), v.end());
+    };
+    auto append_role_start = [&](std::string_view role_name) {
+        res.token_ids.push_back(im_start_id_);
+        append_vec(encode_cached_plain(role_name));
+        res.token_ids.push_back(newline_id_);
+    };
+    auto emit_parts = [&](const ChatMessage& m, bool trim_ends) {
+        if (m.parts.empty()) {
+            std::string txt = trim_ends ? trim_ascii_ws(m.content) : m.content;
+            if (!txt.empty()) {
+                append_vec(encode_cached_plain(txt));
+            }
+            return;
+        }
+        for (size_t pi = 0; pi < m.parts.size(); ++pi) {
+            const auto& part = m.parts[pi];
+            if (part.type == ContentPart::Type::Text) {
+                std::string_view tv = part.text;
+                if (trim_ends) {
+                    if (pi == 0) {
+                        while (!tv.empty() && std::isspace(static_cast<unsigned char>(tv.front()))) {
+                            tv.remove_prefix(1);
+                        }
+                    }
+                    if (pi + 1 == m.parts.size()) {
+                        while (!tv.empty() && std::isspace(static_cast<unsigned char>(tv.back()))) {
+                            tv.remove_suffix(1);
+                        }
+                    }
+                }
+                if (!tv.empty()) {
+                    append_vec(encode_cached_plain(tv));
+                }
+            } else {
+                res.token_ids.push_back(vision_start_id_);
+                const size_t start_pos = res.token_ids.size();
+                if (part.num_visual_tokens > 0) {
+                    res.token_ids.insert(res.token_ids.end(), part.num_visual_tokens, image_pad_id_);
+                }
+                res.image_spans.push_back(
+                    ImageSpan{part.image_index, start_pos, part.num_visual_tokens});
+                res.token_ids.push_back(vision_end_id_);
+            }
+        }
+    };
+
+    // Root system block with <tools> (no mutable effort directive so prefix cache stays effort-invariant!)
+    if (!tools.empty()) {
+        auto [pfx, sfx] = render_tools_prefix_and_suffix(tools);
+        append_role_start("system");
+        append_vec(encode_cached_plain(pfx));
+        append_vec(encode_cached_chunk(sfx));
+        res.token_ids.push_back(im_end_id_);
+        res.token_ids.push_back(newline_id_);
+        res.boundaries.push_back(res.token_ids.size());
+    }
+
+    bool injected_effort = false;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (static_cast<ssize_t>(i) == last_user_idx && !injected_effort) {
+            std::string eff_chunk =
+                "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
+            append_vec(encode_cached_chunk(eff_chunk));
+            injected_effort = true;
+        }
+        const ChatMessage& m = *ordered[i];
+        const std::string role = (m.role == "developer") ? "system" : m.role;
+        if (role == "system") {
+            if (m.parts.empty()) {
+                std::string clean_sys = strip_leading_effort_directive(m.content);
+                if (!clean_sys.empty()) {
+                    append_role_start("system");
+                    append_vec(encode_cached_plain(clean_sys));
+                    res.token_ids.push_back(im_end_id_);
+                    res.token_ids.push_back(newline_id_);
+                    res.boundaries.push_back(res.token_ids.size());
+                }
+            } else {
+                append_role_start("system");
+                emit_parts(m, false);
+                res.token_ids.push_back(im_end_id_);
+                res.token_ids.push_back(newline_id_);
+                res.boundaries.push_back(res.token_ids.size());
+            }
+        } else if (role == "user") {
+            append_role_start("user");
+            emit_parts(m, false);
+            res.token_ids.push_back(im_end_id_);
+            res.token_ids.push_back(newline_id_);
+            res.boundaries.push_back(res.token_ids.size());
+        } else if (role == "tool") {
+            append_role_start("tool");
+            emit_parts(m, false);
+            res.token_ids.push_back(newline_id_);
+            res.token_ids.push_back(im_end_id_);
+            res.token_ids.push_back(newline_id_);
+            res.boundaries.push_back(res.token_ids.size());
+        } else if (role == "assistant") {
+            std::string reas = trim_ascii_ws(m.reasoning);
+            std::string content_str;
+            bool use_extracted_content = false;
+            if (m.parts.empty()) {
+                content_str = trim_ascii_ws(m.content);
+                use_extracted_content = true;
+                if (reas.empty() && content_str.compare(0, 7, "<think>") == 0) {
+                    size_t close_pos = content_str.find("</think>", 7);
+                    if (close_pos != std::string::npos) {
+                        reas = trim_ascii_ws(content_str.substr(7, close_pos - 7));
+                        content_str = trim_ascii_ws(content_str.substr(close_pos + 8));
+                    }
+                }
+            }
+            if (!preserve_thinking && static_cast<ssize_t>(i) < last_user_role_idx) {
+                reas.clear();
+            }
+
+            append_role_start("assistant");
+            res.token_ids.push_back(think_start_id_);
+            if (!reas.empty()) {
+                append_vec(encode_cached_plain(reas));
+            }
+            res.token_ids.push_back(think_end_id_);
+            if (use_extracted_content) {
+                if (!content_str.empty()) {
+                    append_vec(encode_cached_plain(content_str));
+                }
+            } else {
+                emit_parts(m, true);
+            }
+            for (const auto& tc : m.tool_calls) {
+                res.token_ids.push_back(tool_call_start_id_);
+                std::string xml_body = render_tool_call_xml_body(tc);
+                append_vec(encode_cached_plain(xml_body));
+                res.token_ids.push_back(tool_call_end_id_);
+            }
+            res.token_ids.push_back(im_end_id_);
+            res.token_ids.push_back(newline_id_);
+            res.boundaries.push_back(res.token_ids.size());
+        } else {
+            throw std::invalid_argument("Unexpected message role: " + m.role);
+        }
+    }
+
+    if (!injected_effort) {
+        std::string eff_chunk =
+            "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
+        append_vec(encode_cached_chunk(eff_chunk));
+    }
+
+    if (add_generation_prompt) {
+        const char* gen_pfx = (active_eff == "off")
+            ? "<|im_start|>assistant\n<think></think>"
+            : "<|im_start|>assistant\n<think>";
+        append_vec(encode_cached_chunk(gen_pfx));
+    }
+
+    return res;
 }
 
 TokenizerCacheStats BpeTokenizer::cache_stats() const {

@@ -5,7 +5,11 @@
 #include "model/qwen4_model.hpp"
 #include "server/http_api.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
+#include "vision/qwen4_vision.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -16,6 +20,30 @@ namespace fs = std::filesystem;
 using namespace qwen4;
 
 namespace {
+
+std::atomic<HttpApiServer*> g_active_server{nullptr};
+
+void handle_shutdown_signal(int /*sig*/) {
+    HttpApiServer* srv = g_active_server.load(std::memory_order_acquire);
+    if (srv) {
+        srv->stop();
+    }
+}
+
+struct SignalServerGuard {
+    explicit SignalServerGuard(HttpApiServer* srv) {
+        g_active_server.store(srv, std::memory_order_release);
+        struct sigaction sa{};
+        sa.sa_handler = handle_shutdown_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;  // Do not set SA_RESTART so accept() wakes immediately
+        (void)sigaction(SIGINT, &sa, nullptr);
+        (void)sigaction(SIGTERM, &sa, nullptr);
+    }
+    ~SignalServerGuard() {
+        g_active_server.store(nullptr, std::memory_order_release);
+    }
+};
 
 std::string format_qwen4_chat(const std::string& user_prompt,
                               const std::string& effort = "off",
@@ -34,15 +62,19 @@ std::string format_qwen4_chat(const std::string& user_prompt,
 }  // namespace
 
 int main(int argc, char** argv) {
+    (void)std::signal(SIGPIPE, SIG_IGN);
+
     HttpServerConfig srv_cfg;
-    int ctx_len = 393216;  // 384K default for text serving
+    int ctx_len = 327680;  // 320K default (safest max context with layer-streamed Vision on 16 GiB VRAM)
+    int max_output_tokens = 65536;
+    bool no_vision = false;
     bool benchmark_only = false;
     bool multimodal_bench = false;
     bool run_eval = false;
     bool load_weights = false;
     int max_tokens = 256;
     std::string prompt_text;
-    std::string effort = "off";
+    std::string effort = "high";
     size_t prefix_cache_slots = 32;
     std::string model_dir;
 
@@ -50,7 +82,11 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--host" && i + 1 < argc) srv_cfg.host = argv[++i];
         else if (arg == "--port" && i + 1 < argc) srv_cfg.port = std::atoi(argv[++i]);
-        else if (arg == "--ctx" && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
+        else if (arg == "--ctx" && i + 1 < argc) ctx_len = std::max(64, std::atoi(argv[++i]));
+        else if (arg == "--max-output-tokens" && i + 1 < argc) {
+            max_output_tokens = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--no-vision") no_vision = true;
+        else if (arg == "--model-name" && i + 1 < argc) srv_cfg.model_name = argv[++i];
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
@@ -75,8 +111,18 @@ int main(int argc, char** argv) {
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;
 
+    srv_cfg.max_context_tokens = ctx_len;
+    srv_cfg.max_output_tokens = std::min(max_output_tokens, ctx_len);
+    {
+        std::string norm_def = normalize_thinking_effort(effort);
+        srv_cfg.default_thinking_effort = norm_def.empty() ? "high" : norm_def;
+    }
+    srv_cfg.vision_enabled = !no_vision;
+    srv_cfg.synthetic_mode = !load_weights;
+
     Qwen4DecodeEngine engine;
     OnDemandVisionStreamer vision_streamer;
+    Qwen4VisionEncoder vision_encoder;
 
     if (!model_dir.empty()) {
         std::string tok_path = (fs::path(model_dir) / "tokenizer.json").string();
@@ -86,12 +132,21 @@ int main(int argc, char** argv) {
                         tokenizer.vocab_size(), tok_path.c_str());
         }
         if (load_weights) {
-            if (multimodal_bench) {
+            if (!no_vision || multimodal_bench) {
                 SafetensorsRepo vis_repo;
                 vis_repo.open(model_dir);
-                vision_streamer.load_from_repo(vis_repo);
-                std::printf("[VISION] Loaded %.2f GiB BF16 Vision tower into pinned host RAM\n",
-                            vision_streamer.bytes() / 1073741824.0);
+                auto vis_inv = inspect_qwen4_checkpoint(vis_repo);
+                if (vis_inv.vision_tensor_count > 0) {
+                    vision_streamer.load_from_repo(vis_repo);
+                    vision_encoder.init_from_streamer(&vision_streamer);
+                    std::printf("[VISION] Loaded %.2f GiB BF16 Vision tower (%zu tensors) into pinned host RAM\n",
+                                vision_streamer.bytes() / 1073741824.0,
+                                vision_streamer.num_tensors());
+                } else {
+                    std::printf("[VISION] No model.visual.* tensors found in %s; disabling vision\n",
+                                model_dir.c_str());
+                    srv_cfg.vision_enabled = false;
+                }
             }
             engine.load_from_checkpoint(model_dir, cfg);
         } else {
@@ -107,6 +162,9 @@ int main(int argc, char** argv) {
                         inv.host_embed_bytes / 1073741824.0,
                         inv.host_engram_bytes / 1073741824.0);
             engine.init_synthetic_40layer(cfg, nullptr);
+            if (!no_vision) {
+                vision_encoder.init_synthetic();
+            }
         }
     } else {
         if (fs::exists("build/tokenizer.json")) {
@@ -115,6 +173,9 @@ int main(int argc, char** argv) {
                         tokenizer.vocab_size());
         }
         engine.init_synthetic_40layer(cfg, nullptr);
+        if (!no_vision) {
+            vision_encoder.init_synthetic();
+        }
     }
 
     if (multimodal_bench) {
@@ -210,6 +271,21 @@ int main(int argc, char** argv) {
             gopts.use_hip_graph = srv_cfg.use_hip_graph;
             gopts.use_prefix_cache = false;  // fresh exact state per eval case
             gopts.use_batched_prefill = srv_cfg.use_batched_prefill;
+            if (tc.case_effort == "off" || tc.case_effort == "none") {
+                gopts.sampling.temperature = 0.7f;
+                gopts.sampling.top_p = 0.80f;
+                gopts.sampling.top_k = 20;
+                gopts.sampling.min_p = 0.0f;
+                gopts.sampling.presence_penalty = 1.5f;
+                gopts.sampling.repetition_penalty = 1.0f;
+            } else {
+                gopts.sampling.temperature = 1.0f;
+                gopts.sampling.top_p = 0.95f;
+                gopts.sampling.top_k = 20;
+                gopts.sampling.min_p = 0.0f;
+                gopts.sampling.presence_penalty = 0.0f;
+                gopts.sampling.repetition_penalty = 1.0f;
+            }
 
             std::printf("\n--- [%s] (prompt=%zu tok, effort=%s) ---\n",
                         tc.name, ids.size(), tc.case_effort.c_str());
@@ -256,21 +332,37 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    HttpApiServer server(engine, tokenizer, srv_cfg);
+    HttpApiServer server(engine, tokenizer, srv_cfg,
+                         srv_cfg.vision_enabled ? &vision_encoder : nullptr);
+    SignalServerGuard sig_guard(&server);
     int bound = server.start_listening();
     if (bound < 0) return 1;
 
-    std::printf("Qwen4-HIP OpenAI-compatible server listening on http://%s:%d\n",
-                srv_cfg.host.c_str(), bound);
-    std::printf("Features: PrefixCache=%s (%zu slots, EffortInvariant) | HIPGraph=%s | WMMA+SpecDecode=%s/%s | KeepAlive+SSE\n",
+    std::printf("Qwen4-HIP multi-protocol server listening on http://%s:%d (model=%s)\n",
+                srv_cfg.host.c_str(), bound, srv_cfg.model_name.c_str());
+    std::printf("Config: Context=%d | MaxOutput=%d | DefaultEffort=%s | Vision=%s (%s) | Mode=%s\n",
+                srv_cfg.max_context_tokens, srv_cfg.max_output_tokens,
+                srv_cfg.default_thinking_effort.c_str(),
+                srv_cfg.vision_enabled ? "ON" : "OFF",
+                vision_encoder.has_real_weights() ? "RealViT-LayerStream" : "Synthetic",
+                load_weights ? "RealWeights" : "Synthetic");
+    std::printf("Features: PrefixCache=%s (%zu slots, EffortInvariant) | HIPGraph=%s | WMMA+SpecDecode=%s/%s | KeepAlive+Chunked+SSE\n",
                 srv_cfg.use_prefix_cache ? "ON" : "OFF", prefix_cache_slots,
                 srv_cfg.use_hip_graph ? "ON" : "OFF",
                 srv_cfg.use_batched_prefill ? "ON" : "OFF",
                 srv_cfg.use_speculative_decode ? "ON" : "OFF");
-    std::printf("Endpoints: GET /health | GET /v1/models | GET /v1/metrics | "
-                "POST /v1/chat/completions | POST /v1/completions\n");
+    std::printf("Endpoints:\n"
+                "  System:        GET /health | GET /v1/metrics | GET /v1/models | GET /models | GET /v1/models/{id}\n"
+                "  OpenAI Chat:   POST /v1/chat/completions | POST /v1/completions\n"
+                "  Responses:     POST /v1/responses | GET/DELETE /v1/responses/{id} | GET /v1/responses/{id}/input_items\n"
+                "                 POST /v1/responses/input_tokens | POST /v1/responses/compact\n"
+                "  Conversations: POST/GET /v1/conversations | GET/POST/DELETE /v1/conversations/{id}\n"
+                "                 GET/POST /v1/conversations/{id}/items | GET/PATCH/DELETE /v1/conversations/{id}/items/{item_id}\n"
+                "                 POST /v1/conversations/{id}/compact\n"
+                "  Anthropic:     POST /v1/messages | POST /v1/messages/count_tokens\n");
     std::fflush(stdout);
 
     server.serve_forever();
+    std::printf("Qwen4-HIP server shut down cleanly.\n");
     return 0;
 }

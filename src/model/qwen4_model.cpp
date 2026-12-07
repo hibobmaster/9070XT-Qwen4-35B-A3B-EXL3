@@ -55,6 +55,32 @@ inline size_t trigram_slot(int32_t k2, int32_t k1, int32_t k0) {
     return static_cast<size_t>(h & (kNgramTableSize - 1));
 }
 
+constexpr int32_t kImagePadTokenId = 248056;
+
+inline uint64_t effective_span_hash(const VisualEmbedSpan& sp) {
+    if (sp.content_hash != 0) return sp.content_hash;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (uint16_t v : sp.embeds_fp16) {
+        h ^= static_cast<uint64_t>(v);
+        h *= 0x100000001b3ULL;
+    }
+    h ^= static_cast<uint64_t>(sp.grid_t) << 16;
+    h ^= static_cast<uint64_t>(sp.grid_h_merged) << 32;
+    h ^= static_cast<uint64_t>(sp.grid_w_merged) << 48;
+    return h ? h : 1ULL;
+}
+
+inline int32_t make_visual_cache_key_tok(uint64_t eff_hash, const VisualEmbedSpan& sp, size_t k) {
+    uint64_t x = eff_hash ^ (static_cast<uint64_t>(k) * 0x9e3779b97f4a7c15ULL);
+    x ^= (static_cast<uint64_t>(sp.grid_t) * 0x517cc1b727220a95ULL);
+    x ^= (static_cast<uint64_t>(sp.grid_h_merged) << 24) ^ static_cast<uint64_t>(sp.grid_w_merged);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= (x >> 31);
+    // Negative sentinel key outside [0, vocab_size) so HybridPrefixCache isolates distinct images
+    return static_cast<int32_t>(0x80000000u | (static_cast<uint32_t>(x) & 0x7FFFFFFFu));
+}
+
 }  // namespace
 
 Qwen4DecodeEngine::~Qwen4DecodeEngine() {
@@ -138,6 +164,8 @@ void Qwen4DecodeEngine::free_all() {
     owned_engram_.reset();
     owned_repo_.reset();
     host_embed_bf16_ = nullptr;
+    active_pos_ids_3d_.clear();
+    active_rope_delta_ = 0;
     moe_scratch_ = {};
     moe_prefill_scratch_ = {};
 }
@@ -686,12 +714,132 @@ void Qwen4DecodeEngine::load_embed_row_to_pinned(int32_t token_id) {
     load_embed_rows_to_pinned(&token_id, 1);
 }
 
+void Qwen4DecodeEngine::load_prefill_embed_rows_to_pinned(
+    const int32_t* token_ids,
+    size_t start_seq_idx,
+    int M,
+    const std::vector<VisualEmbedSpan>& visual_spans,
+    const std::vector<size_t>& exec_span_starts)
+{
+    load_embed_rows_to_pinned(token_ids, M);
+    if (visual_spans.empty()) return;
+
+    const int D = cfg_.hidden_size;
+    uint16_t* dst_base = reinterpret_cast<uint16_t*>(h_pinned_embed_);
+    const size_t num_spans = std::min(visual_spans.size(), exec_span_starts.size());
+
+    for (int m = 0; m < M; ++m) {
+        const size_t seq_idx = start_seq_idx + static_cast<size_t>(m);
+        for (size_t s = 0; s < num_spans; ++s) {
+            const auto& sp = visual_spans[s];
+            const size_t s_start = exec_span_starts[s];
+            const size_t n_toks = sp.num_tokens();
+            if (seq_idx >= s_start && seq_idx < s_start + n_toks) {
+                const size_t vis_off = seq_idx - s_start;
+                if ((vis_off + 1) * static_cast<size_t>(D) <= sp.embeds_fp16.size()) {
+                    std::memcpy(dst_base + static_cast<size_t>(m) * D,
+                                sp.embeds_fp16.data() + vis_off * D,
+                                static_cast<size_t>(D) * sizeof(uint16_t));
+                }
+                break;
+            }
+        }
+    }
+}
+
+void Qwen4DecodeEngine::compute_mrope_positions(
+    const std::vector<int32_t>& prompt_ids,
+    const std::vector<VisualEmbedSpan>& visual_spans,
+    std::vector<int32_t>& out_pos_ids_3d,
+    int32_t& out_rope_delta,
+    const std::vector<size_t>* span_start_overrides)
+{
+    const size_t L = prompt_ids.size();
+    out_pos_ids_3d.resize(L * 3);
+    if (visual_spans.empty()) {
+        for (size_t i = 0; i < L; ++i) {
+            const int32_t p = static_cast<int32_t>(i);
+            out_pos_ids_3d[i * 3 + 0] = p;
+            out_pos_ids_3d[i * 3 + 1] = p;
+            out_pos_ids_3d[i * 3 + 2] = p;
+        }
+        out_rope_delta = 0;
+        return;
+    }
+
+    struct SpanRef {
+        size_t start;
+        const VisualEmbedSpan* span;
+    };
+    std::vector<SpanRef> sorted;
+    sorted.reserve(visual_spans.size());
+    for (size_t s = 0; s < visual_spans.size(); ++s) {
+        size_t st = (span_start_overrides && s < span_start_overrides->size())
+                        ? (*span_start_overrides)[s]
+                        : visual_spans[s].start_pos;
+        if (st < L && visual_spans[s].num_tokens() > 0) {
+            sorted.push_back({st, &visual_spans[s]});
+        }
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const SpanRef& a, const SpanRef& b) {
+        return a.start < b.start;
+    });
+
+    size_t i = 0;
+    int32_t cur_rope = 0;
+    for (const auto& entry : sorted) {
+        const size_t s_start = entry.start;
+        const VisualEmbedSpan& sp = *entry.span;
+        if (s_start < i) continue;  // skip overlapping span if any
+
+        while (i < s_start) {
+            out_pos_ids_3d[i * 3 + 0] = cur_rope;
+            out_pos_ids_3d[i * 3 + 1] = cur_rope;
+            out_pos_ids_3d[i * 3 + 2] = cur_rope;
+            ++cur_rope;
+            ++i;
+        }
+
+        const int32_t base = cur_rope;
+        const size_t limit = std::min(L, s_start + sp.num_tokens());
+        for (int t = 0; t < sp.grid_t && i < limit; ++t) {
+            for (int h = 0; h < sp.grid_h_merged && i < limit; ++h) {
+                for (int w = 0; w < sp.grid_w_merged && i < limit; ++w) {
+                    out_pos_ids_3d[i * 3 + 0] = base + t;
+                    out_pos_ids_3d[i * 3 + 1] = base + h;
+                    out_pos_ids_3d[i * 3 + 2] = base + w;
+                    ++i;
+                }
+            }
+        }
+        const int32_t span_advance = std::max({sp.grid_t, sp.grid_h_merged, sp.grid_w_merged});
+        cur_rope = base + span_advance;
+    }
+
+    while (i < L) {
+        out_pos_ids_3d[i * 3 + 0] = cur_rope;
+        out_pos_ids_3d[i * 3 + 1] = cur_rope;
+        out_pos_ids_3d[i * 3 + 2] = cur_rope;
+        ++cur_rope;
+        ++i;
+    }
+    out_rope_delta = cur_rope - static_cast<int32_t>(L);
+}
+
 void Qwen4DecodeEngine::stage_step_meta_and_pos(int start_pos, int M, hipStream_t stream) {
     for (int m = 0; m < M; ++m) {
         const int p = start_pos + m;
-        h_pinned_pos_ids_[m * 3 + 0] = p;
-        h_pinned_pos_ids_[m * 3 + 1] = p;
-        h_pinned_pos_ids_[m * 3 + 2] = p;
+        const size_t idx3 = static_cast<size_t>(p) * 3;
+        if (p >= 0 && idx3 + 2 < active_pos_ids_3d_.size()) {
+            h_pinned_pos_ids_[m * 3 + 0] = active_pos_ids_3d_[idx3 + 0];
+            h_pinned_pos_ids_[m * 3 + 1] = active_pos_ids_3d_[idx3 + 1];
+            h_pinned_pos_ids_[m * 3 + 2] = active_pos_ids_3d_[idx3 + 2];
+        } else {
+            const int32_t rp = p + active_rope_delta_;
+            h_pinned_pos_ids_[m * 3 + 0] = rp;
+            h_pinned_pos_ids_[m * 3 + 1] = rp;
+            h_pinned_pos_ids_[m * 3 + 2] = rp;
+        }
     }
     const int seq_len = start_pos + 1;
     const int max_seq = start_pos + M;
@@ -1579,6 +1727,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     GenerateResult res;
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
+    if (opts.should_abort && opts.should_abort()) return res;
 
     auto t_start = std::chrono::steady_clock::now();
 
@@ -1592,16 +1741,83 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         ensure_persistent_graphs_captured();
     }
 
+    // Build prefix-cache key sequence: replace visual token positions with unique negative sentinel keys
+    // derived from each VisualEmbedSpan's content_hash so different images never falsely share KV/DeltaNet
+    // prefix cache entries, while keeping real prompt_ids (248056) for PLE/Engram and embeddings!
+    std::vector<int32_t> cache_prompt_buf;
+    std::vector<uint64_t> span_eff_hashes;
+    const std::vector<int32_t>* cache_prompt_ptr = &prompt_ids;
+    if (!opts.visual_spans.empty()) {
+        cache_prompt_buf = prompt_ids;
+        span_eff_hashes.resize(opts.visual_spans.size());
+        for (size_t s = 0; s < opts.visual_spans.size(); ++s) {
+            const auto& sp = opts.visual_spans[s];
+            const uint64_t eh = effective_span_hash(sp);
+            span_eff_hashes[s] = eh;
+            const size_t n_toks = sp.num_tokens();
+            const size_t end_pos = std::min(prompt_ids.size(), sp.start_pos + n_toks);
+            for (size_t k = sp.start_pos; k < end_pos; ++k) {
+                cache_prompt_buf[k] = make_visual_cache_key_tok(eh, sp, k - sp.start_pos);
+            }
+        }
+        cache_prompt_ptr = &cache_prompt_buf;
+    }
+
     const bool use_pc = opts.use_prefix_cache && prefix_cache_.is_enabled();
     ReconciledPrompt reconciled;
     if (use_pc) {
-        reconciled = prefix_cache_.reconcile_thinking_effort(prompt_ids);
+        reconciled = prefix_cache_.reconcile_thinking_effort(*cache_prompt_ptr);
     } else {
-        reconciled.effective_ids = prompt_ids;
+        reconciled.effective_ids = *cache_prompt_ptr;
     }
 
-    const std::vector<int32_t>& exec_ids = reconciled.effective_ids;
+    const std::vector<int32_t>& cache_exec_ids = reconciled.effective_ids;
     res.effort_spliced = reconciled.effort_spliced;
+
+    // Reconstruct real token sequence exec_ids (with 248056 at visual positions) and locate spans
+    std::vector<int32_t> real_exec_buf;
+    const std::vector<int32_t>* exec_ptr = nullptr;
+    if (!reconciled.effort_spliced) {
+        exec_ptr = &prompt_ids;
+    } else {
+        real_exec_buf = cache_exec_ids;
+        for (int32_t& tid : real_exec_buf) {
+            if (tid < 0) tid = kImagePadTokenId;
+        }
+        exec_ptr = &real_exec_buf;
+    }
+    const std::vector<int32_t>& exec_ids = *exec_ptr;
+
+    std::vector<size_t> exec_span_starts(opts.visual_spans.size(), 0);
+    if (!opts.visual_spans.empty()) {
+        if (!reconciled.effort_spliced) {
+            for (size_t s = 0; s < opts.visual_spans.size(); ++s) {
+                exec_span_starts[s] = opts.visual_spans[s].start_pos;
+            }
+        } else {
+            size_t search_from = 0;
+            for (size_t s = 0; s < opts.visual_spans.size(); ++s) {
+                const auto& sp = opts.visual_spans[s];
+                const size_t n_toks = sp.num_tokens();
+                exec_span_starts[s] = sp.start_pos;
+                if (n_toks > 0) {
+                    const int32_t first_key = make_visual_cache_key_tok(span_eff_hashes[s], sp, 0);
+                    for (size_t p = search_from; p < cache_exec_ids.size(); ++p) {
+                        if (cache_exec_ids[p] == first_key) {
+                            exec_span_starts[s] = p;
+                            search_from = p + n_toks;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        compute_mrope_positions(exec_ids, opts.visual_spans,
+                                active_pos_ids_3d_, active_rope_delta_, &exec_span_starts);
+    } else {
+        active_pos_ids_3d_.clear();
+        active_rope_delta_ = 0;
+    }
 
     const int max_total_tokens = static_cast<int>(exec_ids.size()) + std::max(0, opts.max_new_tokens) + 4;
     if (max_total_tokens > cfg_.max_seq_len) {
@@ -1619,7 +1835,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
 
     if (use_pc) {
         page_table_is_identity_ = false;
-        match = prefix_cache_.lookup(exec_ids,
+        match = prefix_cache_.lookup(cache_exec_ids,
                                      /*allow_exact_match=*/(is_deterministic && step0_suppress_tok < 0),
                                      /*allow_continuation_replay=*/(is_deterministic && step0_suppress_tok < 0));
         if (reconciled.effort_spliced) {
@@ -1645,6 +1861,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                                            static_cast<size_t>(std::max(0, opts.max_new_tokens)));
             res.tokens.reserve(emit_n);
             for (size_t k = 0; k < emit_n; ++k) {
+                if (opts.should_abort && opts.should_abort()) break;
                 int32_t tok = match.replay_tokens[k];
                 if (tok == opts.eos_id || tok == opts.im_end_id) break;
                 res.tokens.push_back(tok);
@@ -1794,24 +2011,32 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     cp_priority = cps[cp_idx].is_priority;
                 }
                 while (i < seg_end) {
+                    if (opts.should_abort && opts.should_abort()) {
+                        prefix_cache_.invalidate_live_state();
+                        return res;
+                    }
                     int32_t t2 = (i >= 2) ? exec_ids[i - 2] : cfg_.eos_token_id;
                     int32_t t1 = (i >= 1) ? exec_ids[i - 1] : cfg_.eos_token_id;
                     int32_t t0 = exec_ids[i];
-                    load_embed_row_to_pinned(t0);
+                    load_prefill_embed_rows_to_pinned(&t0, i, 1, opts.visual_spans, exec_span_starts);
                     prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
                     ++i;
                 }
                 if (hit_cp && i == cps[cp_idx].pos) {
-                    prefix_cache_.save_snapshot(exec_ids.data(), i, d_recurrent_slab_,
+                    prefix_cache_.save_snapshot(cache_exec_ids.data(), i, d_recurrent_slab_,
                                                 cp_priority, /*has_next_tok=*/false, -1,
                                                 compute_stream_, is_deterministic);
                     ++cp_idx;
                 }
             }
+            if (opts.should_abort && opts.should_abort()) {
+                prefix_cache_.invalidate_live_state();
+                return res;
+            }
             int32_t t2 = (last_idx >= 2) ? exec_ids[last_idx - 2] : cfg_.eos_token_id;
             int32_t t1 = (last_idx >= 1) ? exec_ids[last_idx - 1] : cfg_.eos_token_id;
             int32_t t0 = exec_ids[last_idx];
-            load_embed_row_to_pinned(t0);
+            load_prefill_embed_rows_to_pinned(&t0, last_idx, 1, opts.visual_spans, exec_span_starts);
             next_tok = decode_step(t2, t1, t0, pos++, opts.use_hip_graph,
                                    samp_ptr, rng_step++, step0_suppress_tok);
         } else {
@@ -1831,6 +2056,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
 
                 while (seg_end - i >= 56) {
+                    if (opts.should_abort && opts.should_abort()) {
+                        prefix_cache_.invalidate_live_state();
+                        return res;
+                    }
                     const size_t rem = seg_end - i;
                     const int cap_rem = static_cast<int>(std::min<size_t>(kMaxPrefillM, rem));
                     const bool can_wmma_graph =
@@ -1852,7 +2081,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                         chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
                         chunk_t0[m] = exec_ids[idx];
                     }
-                    load_embed_rows_to_pinned(chunk_t0, chunk_m);
+                    load_prefill_embed_rows_to_pinned(chunk_t0, i, chunk_m, opts.visual_spans, exec_span_starts);
                     prefill_chunk_wmma(chunk_t2, chunk_t1, chunk_t0, pos, chunk_m, opts.use_hip_graph);
                     pos += chunk_m;
                     i += static_cast<size_t>(chunk_m);
@@ -1860,6 +2089,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
 
                 while (seg_end - i >= 2) {
+                    if (opts.should_abort && opts.should_abort()) {
+                        prefix_cache_.invalidate_live_state();
+                        return res;
+                    }
                     const int step_m = static_cast<int>(std::min<size_t>(4, seg_end - i));
                     for (int m = 0; m < step_m; ++m) {
                         const size_t idx = i + static_cast<size_t>(m);
@@ -1867,7 +2100,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                         chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
                         chunk_t0[m] = exec_ids[idx];
                     }
-                    load_embed_rows_to_pinned(chunk_t0, step_m);
+                    load_prefill_embed_rows_to_pinned(chunk_t0, i, step_m, opts.visual_spans, exec_span_starts);
                     const bool fuse_final_head =
                         !hit_cp && (i + static_cast<size_t>(step_m) == full_len) &&
                         (samp_ptr == nullptr) && (step0_suppress_tok < 0);
@@ -1884,10 +2117,14 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
 
                 while (i < seg_end) {
+                    if (opts.should_abort && opts.should_abort()) {
+                        prefix_cache_.invalidate_live_state();
+                        return res;
+                    }
                     int32_t t2 = (i >= 2) ? exec_ids[i - 2] : cfg_.eos_token_id;
                     int32_t t1 = (i >= 1) ? exec_ids[i - 1] : cfg_.eos_token_id;
                     int32_t t0 = exec_ids[i];
-                    load_embed_row_to_pinned(t0);
+                    load_prefill_embed_rows_to_pinned(&t0, i, 1, opts.visual_spans, exec_span_starts);
                     if (!hit_cp && (i + 1 == full_len)) {
                         next_tok = decode_step(t2, t1, t0, pos++, opts.use_hip_graph,
                                                samp_ptr, rng_step++, step0_suppress_tok);
@@ -1900,13 +2137,17 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
 
                 if (hit_cp && i == cps[cp_idx].pos) {
-                    prefix_cache_.save_snapshot(exec_ids.data(), i, d_recurrent_slab_,
+                    prefix_cache_.save_snapshot(cache_exec_ids.data(), i, d_recurrent_slab_,
                                                 cp_priority, /*has_next_tok=*/false, -1,
                                                 compute_stream_, is_deterministic);
                     ++cp_idx;
                 }
             }
 
+            if (opts.should_abort && opts.should_abort()) {
+                prefix_cache_.invalidate_live_state();
+                return res;
+            }
             if (!sampled_final_tok) {
                 next_tok = sample_from_stream_row(std::max(0, last_batch_m - 1),
                                                   samp_ptr, rng_step++, step0_suppress_tok);
@@ -1915,7 +2156,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         res.prefilled_tokens = exec_ids.size() - start_pos;
 
         if (use_pc) {
-            prefix_cache_.save_snapshot(exec_ids.data(), exec_ids.size(), d_recurrent_slab_,
+            prefix_cache_.save_snapshot(cache_exec_ids.data(), cache_exec_ids.size(), d_recurrent_slab_,
                                         /*is_priority_boundary=*/false,
                                         /*has_next_tok=*/is_deterministic, next_tok,
                                         compute_stream_, is_deterministic);
@@ -1932,6 +2173,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     bool hit_stop_token = false;
     bool live_has_next = true;
     int32_t live_next = next_tok;
+    bool aborted = false;
 
     const bool use_spec = opts.use_speculative_decode && is_deterministic && opts.use_hip_graph;
 
@@ -1942,6 +2184,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         int32_t t0 = next_tok;
 
         for (int step = 0; step < opts.max_new_tokens; ++step) {
+            if (opts.should_abort && opts.should_abort()) {
+                aborted = true;
+                break;
+            }
             if (t0 == opts.eos_id || t0 == opts.im_end_id) {
                 hit_stop_token = true;
                 live_has_next = true;
@@ -1981,6 +2227,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             hit_stop_token = true;
             live_has_next = true;
             live_next = next_tok;
+        } else if (opts.should_abort && opts.should_abort()) {
+            aborted = true;
+            live_has_next = true;
+            live_next = next_tok;
         } else {
             res.tokens.push_back(next_tok);
             if (on_token) on_token(next_tok);
@@ -2011,6 +2261,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         while (!pending_valid.empty() &&
                static_cast<int>(res.tokens.size()) < opts.max_new_tokens)
         {
+            if (opts.should_abort && opts.should_abort()) {
+                aborted = true;
+                break;
+            }
             const int rem = opts.max_new_tokens - static_cast<int>(res.tokens.size());
             const int V = static_cast<int>(pending_valid.size());
 
@@ -2031,6 +2285,12 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 if (pending_valid.empty()) {
                     if (v_new == opts.eos_id || v_new == opts.im_end_id) {
                         hit_stop_token = true;
+                        live_has_next = true;
+                        live_next = v_new;
+                        break;
+                    }
+                    if (opts.should_abort && opts.should_abort()) {
+                        aborted = true;
                         live_has_next = true;
                         live_next = v_new;
                         break;
@@ -2063,6 +2323,12 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
 
                 if (v_new == opts.eos_id || v_new == opts.im_end_id) {
                     hit_stop_token = true;
+                    live_has_next = true;
+                    live_next = v_new;
+                    break;
+                }
+                if (opts.should_abort && opts.should_abort()) {
+                    aborted = true;
                     live_has_next = true;
                     live_next = v_new;
                     break;
@@ -2111,13 +2377,28 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 pending_valid.clear();
 
                 for (int j = 0; j < K; ++j) {
+                    if (opts.should_abort && opts.should_abort()) {
+                        aborted = true;
+                        break;
+                    }
                     res.tokens.push_back(drafts[j]);
                     if (on_token) on_token(drafts[j]);
+                }
+                if (aborted) {
+                    live_has_next = false;
+                    live_next = -1;
+                    break;
                 }
 
                 const int32_t bonus = verified_preds[K];
                 if (bonus == opts.eos_id || bonus == opts.im_end_id) {
                     hit_stop_token = true;
+                    live_has_next = true;
+                    live_next = bonus;
+                    break;
+                }
+                if (opts.should_abort && opts.should_abort()) {
+                    aborted = true;
                     live_has_next = true;
                     live_next = bonus;
                     break;
@@ -2137,10 +2418,15 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                                          recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
 
                 for (int j = 0; j < accepted; ++j) {
+                    if (opts.should_abort && opts.should_abort()) {
+                        aborted = true;
+                        break;
+                    }
                     res.tokens.push_back(drafts[j]);
                     if (on_token) on_token(drafts[j]);
                     pending_valid.push_back(drafts[j]);
                 }
+                if (aborted) break;
 
                 const int32_t corr = verified_preds[accepted];
                 if (corr == opts.eos_id || corr == opts.im_end_id) {
@@ -2158,6 +2444,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     hit_stop_token = true;
                     live_has_next = true;
                     live_next = corr;
+                    break;
+                }
+                if (opts.should_abort && opts.should_abort()) {
+                    aborted = true;
                     break;
                 }
 
@@ -2200,16 +2490,26 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     }
 
     if (use_pc) {
-        if (is_deterministic && !res.tokens.empty()) {
-            prefix_cache_.record_deterministic_continuation(
-                exec_ids.data(), exec_ids.size(), res.tokens, hit_stop_token);
+        if (aborted && !live_has_next) {
+            prefix_cache_.invalidate_live_state();
+        } else {
+            std::vector<int32_t> cache_live_seq = cache_exec_ids;
+            if (live_seq.size() > exec_ids.size()) {
+                cache_live_seq.insert(cache_live_seq.end(),
+                                      live_seq.begin() + static_cast<std::ptrdiff_t>(exec_ids.size()),
+                                      live_seq.end());
+            }
+            if (!aborted && is_deterministic && !res.tokens.empty()) {
+                prefix_cache_.record_deterministic_continuation(
+                    cache_exec_ids.data(), cache_exec_ids.size(), res.tokens, hit_stop_token);
+            }
+            if (!aborted && cache_live_seq.size() > cache_exec_ids.size() + 2) {
+                prefix_cache_.save_snapshot(cache_live_seq.data(), cache_live_seq.size(), d_recurrent_slab_,
+                                            /*is_priority_boundary=*/hit_stop_token,
+                                            live_has_next, live_next, compute_stream_, is_deterministic);
+            }
+            prefix_cache_.set_live_state(std::move(cache_live_seq), live_has_next, live_next, is_deterministic);
         }
-        if (live_seq.size() > exec_ids.size() + 2) {
-            prefix_cache_.save_snapshot(live_seq.data(), live_seq.size(), d_recurrent_slab_,
-                                        /*is_priority_boundary=*/hit_stop_token,
-                                        live_has_next, live_next, compute_stream_, is_deterministic);
-        }
-        prefix_cache_.set_live_state(std::move(live_seq), live_has_next, live_next, is_deterministic);
     }
 
     return res;
@@ -2237,6 +2537,8 @@ std::vector<int32_t> Qwen4DecodeEngine::generate(
 DecodeTimings Qwen4DecodeEngine::benchmark_decode(
     int warmup_steps, int bench_steps, bool use_hip_graph, int bench_pos)
 {
+    active_pos_ids_3d_.clear();
+    active_rope_delta_ = 0;
     prefix_cache_.invalidate_live_state();
     if (!page_table_is_identity_) {
         restore_identity_page_table();

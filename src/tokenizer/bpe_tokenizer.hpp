@@ -5,15 +5,53 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace qwen4 {
 
+struct ToolCallRecord {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+struct ContentPart {
+    enum class Type { Text, Image };
+    Type type = Type::Text;
+    std::string text;
+    size_t image_index = 0;
+    size_t num_visual_tokens = 0;
+};
+
+struct ToolDefinition {
+    std::string name;
+    std::string description;
+    std::string parameters_json;
+    std::string raw_openai_json;
+};
+
+struct ImageSpan {
+    size_t image_index = 0;
+    size_t start_token_pos = 0;
+    size_t num_tokens = 0;
+};
+
+struct EncodedPrompt {
+    std::vector<int32_t> token_ids;
+    std::vector<size_t> boundaries;
+    std::vector<ImageSpan> image_spans;
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
     std::string reasoning;  // Optional reasoning_content / reasoning for Qwen4 <think>...</think>
+    std::string name;
+    std::string tool_call_id;
+    std::vector<ToolCallRecord> tool_calls;
+    std::vector<ContentPart> parts;
 
     ChatMessage() = default;
     ChatMessage(std::string r, std::string c, std::string reas = {})
@@ -52,6 +90,9 @@ public:
     // Encode UTF-8 text (including special tokens) into token IDs
     std::vector<int32_t> encode(const std::string& text) const;
 
+    // Encode UTF-8 text treating special token strings literally (anti-injection, allow_special=false)
+    std::vector<int32_t> encode_plain(std::string_view text) const;
+
     // Decode token IDs back into UTF-8 text
     std::string decode(const std::vector<int32_t>& ids, bool skip_special_tokens = false) const;
     std::string decode_token(int32_t id) const;
@@ -87,6 +128,23 @@ public:
         std::vector<size_t>* out_boundary_positions = nullptr,
         bool add_generation_prompt = true) const;
 
+    // Full Qwen4 chat-template prompt formatter & encoder supporting tools, developer role,
+    // mid-conversation system/user messages, XML tool calls, tool-result reordering, multimodal
+    // image pad spans, preserve_thinking, and effort-invariant prefix caching.
+    std::string format_qwen4_prompt(
+        const std::vector<ChatMessage>& messages,
+        const std::vector<ToolDefinition>& tools = {},
+        const std::string& thinking_effort = "high",
+        bool add_generation_prompt = true,
+        bool preserve_thinking = true) const;
+
+    EncodedPrompt encode_qwen4_prompt(
+        const std::vector<ChatMessage>& messages,
+        const std::vector<ToolDefinition>& tools = {},
+        const std::string& thinking_effort = "high",
+        bool add_generation_prompt = true,
+        bool preserve_thinking = true) const;
+
     TokenizerCacheStats cache_stats() const;
     void clear_cache() const;
 
@@ -95,6 +153,12 @@ public:
     int32_t im_end_token_id() const { return im_end_id_; }
     int32_t think_start_token_id() const { return think_start_id_; }
     int32_t think_end_token_id() const { return think_end_id_; }
+    int32_t vision_start_token_id() const { return vision_start_id_; }
+    int32_t vision_end_token_id() const { return vision_end_id_; }
+    int32_t image_pad_token_id() const { return image_pad_id_; }
+    int32_t video_pad_token_id() const { return video_pad_id_; }
+    int32_t tool_call_start_token_id() const { return tool_call_start_id_; }
+    int32_t tool_call_end_token_id() const { return tool_call_end_id_; }
     int32_t newline_token_id() const { return newline_id_; }
     size_t vocab_size() const { return id_to_token_.size(); }
     bool is_loaded() const { return !id_to_token_.empty(); }
@@ -106,6 +170,7 @@ private:
     void init_byte_tables();
     void encode_bpe_piece(const std::string& piece, std::vector<int32_t>& out) const;
     std::vector<int32_t> encode_cached_chunk(const std::string& chunk) const;
+    std::vector<int32_t> encode_cached_plain(std::string_view chunk) const;
 
     // Vocab & merges
     std::unordered_map<std::string, int32_t> token_to_id_;
@@ -138,6 +203,12 @@ private:
     int32_t eos_id_ = 248044;
     int32_t im_start_id_ = 248045;
     int32_t im_end_id_ = 248046;
+    int32_t vision_start_id_ = 248053;
+    int32_t vision_end_id_ = 248054;
+    int32_t image_pad_id_ = 248056;
+    int32_t video_pad_id_ = 248057;
+    int32_t tool_call_start_id_ = 248058;
+    int32_t tool_call_end_id_ = 248059;
     int32_t think_start_id_ = 248068;
     int32_t think_end_id_ = 248069;
     int32_t newline_id_ = 198;
