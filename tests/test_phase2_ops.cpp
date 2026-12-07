@@ -231,7 +231,7 @@ bool test_deltanet() {
         float oinv = float(1.0 / std::sqrt(osq / 128.0 + 1e-6));
         for (int i = 0; i < 128; ++i) {
             float zv = fp16_bits_to_f32(h_z[hv * 128 + i]);
-            float sg = zv / (1.0f + std::exp(-zv));
+            float sg = cfg.output_gate_sigmoid ? (1.0f / (1.0f + std::exp(-zv))) : (zv / (1.0f + std::exp(-zv)));
             ref_out[hv * 128 + i] = o_tmp[i] * oinv * fp16_bits_to_f32(h_nw[i]) * sg;
         }
     }
@@ -707,7 +707,7 @@ bool test_deltanet_proj_ab_and_batch() {
             float oinv = float(1.0 / std::sqrt(osq / 128.0 + 1e-6));
             for (int i = 0; i < 128; ++i) {
                 float zv = fp16_bits_to_f32(h_z[m * 4096 + hv * 128 + i]);
-                float sg = zv / (1.0f + std::exp(-zv));
+                float sg = cfg.output_gate_sigmoid ? (1.0f / (1.0f + std::exp(-zv))) : (zv / (1.0f + std::exp(-zv)));
                 ref_out[m * 4096 + hv * 128 + i] = o_tmp[i] * oinv * fp16_bits_to_f32(h_nw[i]) * sg;
             }
         }
@@ -964,6 +964,165 @@ bool test_ple_gate_conv_fuse() {
     return all_ok;
 }
 
+bool test_qwen4_exact_ops() {
+    std::mt19937 rng(808);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const int M = 2, C = 4, D = 2048, hc_dim = C * D;
+    const float eps = 1e-6f;
+
+    // 1. Grouped centered RMSNorm + HC gated mix + block_inject_proj
+    std::vector<uint16_t> h_st(M * hc_dim), h_nw(hc_dim), h_ml(M * hc_dim), h_bw(C * hc_dim);
+    for (auto& v : h_st) v = f32_to_fp16_bits(dist(rng));
+    for (auto& v : h_nw) v = f32_to_fp16_bits(dist(rng) * 0.2f);
+    for (auto& v : h_ml) v = f32_to_fp16_bits(dist(rng));
+    for (auto& v : h_bw) v = f32_to_fp16_bits(dist(rng) * 0.1f);
+
+    std::vector<float> ref_hn(M * hc_dim), ref_mix(M * D, 0.0f), ref_inj(M * C, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < C; ++c) {
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) {
+                double x = fp16_bits_to_f32(h_st[(m * C + c) * D + d]);
+                ss += x * x;
+            }
+            double inv = 1.0 / std::sqrt(ss / D + eps);
+            for (int d = 0; d < D; ++d) {
+                float xn = static_cast<float>(fp16_bits_to_f32(h_st[(m * C + c) * D + d]) * inv *
+                                              (1.0 + fp16_bits_to_f32(h_nw[c * D + d])));
+                ref_hn[(m * C + c) * D + d] = xn;
+                float ml = fp16_bits_to_f32(h_ml[(m * C + c) * D + d]);
+                ref_mix[m * D + d] += 0.25f * (1.0f / (1.0f + std::exp(-ml))) * xn;
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            double dot = 0.0;
+            for (int k = 0; k < hc_dim; ++k)
+                dot += static_cast<double>(fp16_bits_to_f32(f32_to_fp16_bits(ref_hn[m * hc_dim + k]))) *
+                       fp16_bits_to_f32(h_bw[c * hc_dim + k]);
+            ref_inj[m * C + c] = static_cast<float>(2.0 / (1.0 + std::exp(-dot * 0.25)));
+        }
+    }
+
+    __half *d_st, *d_nw, *d_hn, *d_ml, *d_mix, *d_bw;
+    float* d_inj;
+    HIP_CHECK(hipMalloc(&d_st, M * hc_dim * 2));
+    HIP_CHECK(hipMalloc(&d_nw, hc_dim * 2));
+    HIP_CHECK(hipMalloc(&d_hn, M * hc_dim * 2));
+    HIP_CHECK(hipMalloc(&d_ml, M * hc_dim * 2));
+    HIP_CHECK(hipMalloc(&d_mix, M * D * 2));
+    HIP_CHECK(hipMalloc(&d_bw, C * hc_dim * 2));
+    HIP_CHECK(hipMalloc(&d_inj, M * C * 4));
+    HIP_CHECK(hipMemcpy(d_st, h_st.data(), M * hc_dim * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_nw, h_nw.data(), hc_dim * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_ml, h_ml.data(), M * hc_dim * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_bw, h_bw.data(), C * hc_dim * 2, hipMemcpyHostToDevice));
+
+    rmsnorm_centered_grouped_fp16(d_st, d_nw, d_hn, M, C, D, eps);
+    hc_gated_mix_mean_fp16(d_hn, d_ml, d_mix, M, D);
+    hc_block_inject_proj_fp16(d_hn, d_bw, d_inj, M, hc_dim);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<uint16_t> gpu_hn(M * hc_dim), gpu_mix(M * D);
+    std::vector<float> gpu_inj(M * C);
+    HIP_CHECK(hipMemcpy(gpu_hn.data(),  d_hn,  M * hc_dim * 2, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(gpu_mix.data(), d_mix, M * D * 2,      hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(gpu_inj.data(), d_inj, M * C * 4,      hipMemcpyDeviceToHost));
+    HIP_CHECK(hipFree(d_st)); HIP_CHECK(hipFree(d_nw)); HIP_CHECK(hipFree(d_hn));
+    HIP_CHECK(hipFree(d_ml)); HIP_CHECK(hipFree(d_mix)); HIP_CHECK(hipFree(d_bw)); HIP_CHECK(hipFree(d_inj));
+
+    double err_hn  = rel_l2_err(ref_hn,  gpu_hn);
+    double err_mix = rel_l2_err(ref_mix, gpu_mix);
+    double err_inj = rel_l2_f32(ref_inj, gpu_inj);
+
+    // 2. Exact Qwen4 PLE dilated-3 conv1d + signed-sqrt gate + residual
+    std::vector<uint16_t> p_st = h_st, p_k(M * hc_dim), p_v(M * D), p_nq(hc_dim), p_nk(hc_dim), p_nc(hc_dim);
+    std::vector<uint16_t> p_cw(hc_dim * 4), p_cst(hc_dim * 9);
+    for (auto& v : p_k)   v = f32_to_fp16_bits(dist(rng));
+    for (auto& v : p_v)   v = f32_to_fp16_bits(dist(rng));
+    for (auto& v : p_nq)  v = f32_to_fp16_bits(dist(rng) * 0.2f);
+    for (auto& v : p_nk)  v = f32_to_fp16_bits(dist(rng) * 0.2f);
+    for (auto& v : p_nc)  v = f32_to_fp16_bits(dist(rng) * 0.2f);
+    for (auto& v : p_cw)  v = f32_to_fp16_bits(dist(rng) * 0.3f);
+    for (auto& v : p_cst) v = f32_to_fp16_bits(dist(rng) * 0.2f);
+
+    std::vector<float> ref_pst(M * hc_dim), ref_pcst(hc_dim * 9);
+    for (size_t i = 0; i < ref_pcst.size(); ++i) ref_pcst[i] = fp16_bits_to_f32(p_cst[i]);
+    for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < C; ++c) {
+            double qsq = 0, ksq = 0, dot = 0;
+            for (int d = 0; d < D; ++d) {
+                double q = fp16_bits_to_f32(p_st[(m * C + c) * D + d]);
+                double k = fp16_bits_to_f32(p_k[(m * C + c) * D + d]);
+                qsq += q * q; ksq += k * k;
+                dot += (q * (1.0 + fp16_bits_to_f32(p_nq[c * D + d]))) *
+                       (k * (1.0 + fp16_bits_to_f32(p_nk[c * D + d])));
+            }
+            double g = (dot / std::sqrt(qsq / D + eps) / std::sqrt(ksq / D + eps)) / std::sqrt(double(D));
+            double sgn = (g > 0.0) ? 1.0 : ((g < 0.0) ? -1.0 : 0.0);
+            g = std::sqrt(std::max(std::abs(g), 1e-6)) * sgn;
+            double sig = 1.0 / (1.0 + std::exp(-g));
+
+            std::vector<double> gv(D);
+            double gvsq = 0;
+            for (int d = 0; d < D; ++d) {
+                gv[d] = sig * fp16_bits_to_f32(p_v[m * D + d]);
+                gvsq += gv[d] * gv[d];
+            }
+            double inv_gv = 1.0 / std::sqrt(gvsq / D + eps);
+            for (int d = 0; d < D; ++d) {
+                size_t ch = static_cast<size_t>(c) * D + d;
+                double xc = gv[d] * inv_gv * (1.0 + fp16_bits_to_f32(p_nc[ch]));
+                double cv = ref_pcst[ch * 9 + 0] * fp16_bits_to_f32(p_cw[ch * 4 + 0]) +
+                            ref_pcst[ch * 9 + 3] * fp16_bits_to_f32(p_cw[ch * 4 + 1]) +
+                            ref_pcst[ch * 9 + 6] * fp16_bits_to_f32(p_cw[ch * 4 + 2]) +
+                            xc                   * fp16_bits_to_f32(p_cw[ch * 4 + 3]);
+                for (int t = 0; t < 8; ++t) ref_pcst[ch * 9 + t] = ref_pcst[ch * 9 + t + 1];
+                ref_pcst[ch * 9 + 8] = static_cast<float>(xc);
+                double silu_cv = cv / (1.0 + std::exp(-cv));
+                ref_pst[(m * C + c) * D + d] = static_cast<float>(
+                    fp16_bits_to_f32(p_st[(m * C + c) * D + d]) + gv[d] + silu_cv);
+            }
+        }
+    }
+
+    __half *dp_st, *dp_k, *dp_v, *dp_nq, *dp_nk, *dp_nc, *dp_cw, *dp_cst;
+    HIP_CHECK(hipMalloc(&dp_st,  M * hc_dim * 2));
+    HIP_CHECK(hipMalloc(&dp_k,   M * hc_dim * 2));
+    HIP_CHECK(hipMalloc(&dp_v,   M * D * 2));
+    HIP_CHECK(hipMalloc(&dp_nq,  hc_dim * 2));
+    HIP_CHECK(hipMalloc(&dp_nk,  hc_dim * 2));
+    HIP_CHECK(hipMalloc(&dp_nc,  hc_dim * 2));
+    HIP_CHECK(hipMalloc(&dp_cw,  hc_dim * 4 * 2));
+    HIP_CHECK(hipMalloc(&dp_cst, hc_dim * 9 * 2));
+    HIP_CHECK(hipMemcpy(dp_st,  p_st.data(),  M * hc_dim * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_k,   p_k.data(),   M * hc_dim * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_v,   p_v.data(),   M * D * 2,      hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_nq,  p_nq.data(),  hc_dim * 2,     hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_nk,  p_nk.data(),  hc_dim * 2,     hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_nc,  p_nc.data(),  hc_dim * 2,     hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_cw,  p_cw.data(),  hc_dim * 4 * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dp_cst, p_cst.data(), hc_dim * 9 * 2, hipMemcpyHostToDevice));
+
+    ple_qwen4_fuse_fp16(dp_st, dp_k, dp_v, dp_nq, dp_nk, dp_nc, dp_cw, dp_cst, M, C, D, eps);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<uint16_t> gpu_pst(M * hc_dim), gpu_pcst(hc_dim * 9);
+    HIP_CHECK(hipMemcpy(gpu_pst.data(),  dp_st,  M * hc_dim * 2, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(gpu_pcst.data(), dp_cst, hc_dim * 9 * 2, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipFree(dp_st)); HIP_CHECK(hipFree(dp_k)); HIP_CHECK(hipFree(dp_v));
+    HIP_CHECK(hipFree(dp_nq)); HIP_CHECK(hipFree(dp_nk)); HIP_CHECK(hipFree(dp_nc));
+    HIP_CHECK(hipFree(dp_cw)); HIP_CHECK(hipFree(dp_cst));
+
+    double err_ple_out = rel_l2_err(ref_pst,  gpu_pst);
+    double err_ple_st  = rel_l2_err(ref_pcst, gpu_pcst);
+
+    bool ok = (err_hn < 1e-3) && (err_mix < 1e-3) && (err_inj < 1e-3) &&
+              (err_ple_out < 1e-3) && (err_ple_st < 1e-3);
+    std::printf("[QWEN4_EXACT]   hc_norm=%.3e mix=%.3e inj=%.3e ple_out=%.3e ple_st=%.3e %s\n",
+                err_hn, err_mix, err_inj, err_ple_out, err_ple_st, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -977,6 +1136,7 @@ int main() {
     ok &= test_deltanet_proj_ab_and_batch();
     ok &= test_hyper_conn_dynamic_mix();
     ok &= test_ple_gate_conv_fuse();
+    ok &= test_qwen4_exact_ops();
     std::printf("--------------------------------------------------------------------------------\n");
     std::printf("PHASE 2 SUITE: %s\n", ok ? "ALL PASSED" : "FAILED");
     return ok ? 0 : 1;

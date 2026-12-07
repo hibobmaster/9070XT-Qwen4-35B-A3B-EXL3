@@ -17,10 +17,25 @@ namespace qwen4 {
 struct EngramConfig {
     int ngram_size = 3;
     int heads_per_ngram = 8;
-    int embed_dim = 2048;                       // 4096 bytes per row (exact 4 KiB NVMe page!)
+    int embed_dim = 2048;                       // output embedding dim (2048 FP16 = 4096 B)
     size_t lru_cache_bytes = 8ULL << 30;        // 8 GiB Zipfian S3-FIFO cache on 22 GiB RAM host
     int uring_queue_depth = 64;
     bool use_o_direct = true;
+
+    // Exact Qwen4MoeTextNGramEmbedding mode (16 heads x 128 BF16 concatenated -> 2048 FP16,
+    // reading 4 KiB-aligned pages from flat [total_rows, 128] BF16 engram.bin with zero SSD writes).
+    bool qwen4_concat_mode = false;
+    int head_dim = 128;
+    int32_t eos_token_id = 248044;
+    int64_t layer_multipliers[3] = {23703573157769LL, 20109073645365LL, 8052911324071LL};
+    int64_t head_vocab_sizes[16] = {
+        10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+        10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339
+    };
+    int64_t head_offsets[16] = {
+        0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
+        80000960, 90001183, 100001412, 100001659, 120001912, 130002173, 140002444, 150002747
+    };
 };
 
 struct EngramStats {
@@ -195,10 +210,12 @@ private:
     void evict_main();
     uint32_t allocate_slot_s3fifo(uint64_t key);
     void sum_rows_avx2_f16c(const uint16_t* const* row_ptrs, int count, __half* dst_fp16) const;
+    void concat_heads_avx2_f16c(const uint16_t* const* row_ptrs, int count, __half* dst_fp16) const;
 
     EngramConfig cfg_{};
     uint64_t total_rows_ = 0;
-    size_t row_bytes_ = 4096;
+    size_t row_bytes_ = 4096;        // S3-FIFO slot size (always 4096 B NVMe page!)
+    size_t out_vec_bytes_ = 4096;    // output FP16 vector size (embed_dim * 2 = 4096 B)
 
     UringBatchReader reader_;
 

@@ -284,7 +284,8 @@ void TieredEngramStore::init(
 {
     cfg_ = cfg;
     total_rows_ = total_rows;
-    row_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);  // 4096 B
+    out_vec_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);  // 4096 B
+    row_bytes_ = cfg_.qwen4_concat_mode ? 4096u : out_vec_bytes_;             // Always 4 KiB NVMe page!
 
     reader_.open(packed_engram_path, cfg_.uring_queue_depth, cfg_.use_o_direct);
 
@@ -317,7 +318,7 @@ void TieredEngramStore::init(
         free_slots_[i] = static_cast<uint32_t>(cache_capacity_rows_ - 1 - i);
     }
 
-    HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * row_bytes_,
+    HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * out_vec_bytes_,
                             hipHostMallocDefault));
 
     stop_ = false;
@@ -444,16 +445,71 @@ void TieredEngramStore::hash_ngrams(
 {
     const int H = cfg_.heads_per_ngram;
     out_count = 0;
-    // Bigram (tok_m1, tok_cur) across H heads
+
+    if (cfg_.qwen4_concat_mode) {
+        // Exact Qwen4MoeTextNGramEmbedding (modeling_qwen4_moe.py:830-902):
+        // Respect EOS segment boundaries: if tok_m1 == eos, both shift-1 and shift-2 pad to eos;
+        // if tok_m2 == eos, shift-2 pads to eos.
+        const int64_t eos = static_cast<int64_t>(cfg_.eos_token_id);
+        const int64_t s0 = static_cast<int64_t>(tok_cur);
+        const int64_t s1 = (tok_m1 == cfg_.eos_token_id || tok_m1 < 0) ? eos : static_cast<int64_t>(tok_m1);
+        const int64_t s2 = (s1 == eos || tok_m2 == cfg_.eos_token_id || tok_m2 < 0)
+                               ? eos
+                               : static_cast<int64_t>(tok_m2);
+
+        const int64_t m0 = s0 * cfg_.layer_multipliers[0];
+        const int64_t m1 = s1 * cfg_.layer_multipliers[1];
+        const int64_t m2 = s2 * cfg_.layer_multipliers[2];
+
+        const uint64_t mixed_bi  = static_cast<uint64_t>(m0 ^ m1);
+        const uint64_t mixed_tri = static_cast<uint64_t>(m0 ^ m1 ^ m2);
+
+        for (int h = 0; h < H; ++h) {
+            const uint64_t vs = static_cast<uint64_t>(cfg_.head_vocab_sizes[h]);
+            const uint64_t off = static_cast<uint64_t>(cfg_.head_offsets[h]);
+            out_rows[out_count++] = (mixed_bi % vs) + off;
+        }
+        for (int h = 0; h < H; ++h) {
+            const uint64_t vs = static_cast<uint64_t>(cfg_.head_vocab_sizes[H + h]);
+            const uint64_t off = static_cast<uint64_t>(cfg_.head_offsets[H + h]);
+            out_rows[out_count++] = (mixed_tri % vs) + off;
+        }
+        return;
+    }
+
+    // Legacy synthetic/test mode
     uint64_t bi_base = (static_cast<uint64_t>(static_cast<uint32_t>(tok_m1)) << 32) |
                         static_cast<uint32_t>(tok_cur);
     for (int h = 0; h < H; ++h) {
         out_rows[out_count++] = mix64(bi_base ^ (static_cast<uint64_t>(h + 1) * 0x517cc1b727220a95ULL)) % total_rows_;
     }
-    // Trigram (tok_m2, tok_m1, tok_cur) across H heads
     uint64_t tri_base = mix64(static_cast<uint64_t>(static_cast<uint32_t>(tok_m2))) ^ bi_base;
     for (int h = 0; h < H; ++h) {
         out_rows[out_count++] = mix64(tri_base ^ (static_cast<uint64_t>(h + 17) * 0x2545f4914f6cdd1dULL)) % total_rows_;
+    }
+}
+
+void TieredEngramStore::concat_heads_avx2_f16c(
+    const uint16_t* const* row_ptrs, int count, __half* dst_fp16) const
+{
+    const int hd = cfg_.head_dim;  // 128
+    uint16_t* out_u16 = reinterpret_cast<uint16_t*>(dst_fp16);
+    for (int h = 0; h < count; ++h) {
+        const uint16_t* src = row_ptrs[h];
+        uint16_t* dst = out_u16 + static_cast<size_t>(h) * hd;
+        for (int d = 0; d < hd; d += 8) {
+            __m256 v = bf16x8_to_f32x8(src + d);
+#ifdef __F16C__
+            __m128i fp16x8 = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + d), fp16x8);
+#else
+            alignas(32) float tmp[8];
+            _mm256_store_ps(tmp, v);
+            for (int j = 0; j < 8; ++j) {
+                dst[d + j] = f32_to_fp16_bits(tmp[j]);
+            }
+#endif
+        }
     }
 }
 
@@ -494,20 +550,28 @@ void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, 
         cur_epoch_ = 1;
     }
 
+    const size_t entry_bytes = cfg_.qwen4_concat_mode
+        ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
+        : row_bytes_;
+    const size_t entries_per_page = row_bytes_ / entry_bytes;  // 16 in concat mode, 1 in legacy mode
+
     for (int i = 0; i < count; ++i) {
         ++stats_.lookups;
-        uint64_t key = row_ids[i];
-        uint32_t slot = key_to_slot_.find(key);
+        const uint64_t row_id = row_ids[i];
+        const uint64_t page_key = row_id / entries_per_page;
+        const size_t byte_off = (row_id % entries_per_page) * entry_bytes;
+        uint32_t slot = key_to_slot_.find(page_key);
         if (slot != FlatKeyMap::kNotFound) {
             ++stats_.cache_hits;
             if (slot_freq_[slot] < 3) ++slot_freq_[slot];
             slot_epoch_[slot] = cur_epoch_;
-            row_ptrs[i] = reinterpret_cast<const uint16_t*>(cache_slab_ + static_cast<size_t>(slot) * row_bytes_);
+            row_ptrs[i] = reinterpret_cast<const uint16_t*>(
+                cache_slab_ + static_cast<size_t>(slot) * row_bytes_ + byte_off);
         } else {
-            uint32_t new_slot = allocate_slot_s3fifo(key);
+            uint32_t new_slot = allocate_slot_s3fifo(page_key);
             uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
-            row_ptrs[i] = reinterpret_cast<const uint16_t*>(dst_slot);
-            miss_reqs[n_miss++] = {key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
+            row_ptrs[i] = reinterpret_cast<const uint16_t*>(dst_slot + byte_off);
+            miss_reqs[n_miss++] = {page_key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
         }
     }
 
@@ -519,7 +583,11 @@ void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, 
         stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
 
-    sum_rows_avx2_f16c(row_ptrs, count, dst_fp16);
+    if (cfg_.qwen4_concat_mode) {
+        concat_heads_avx2_f16c(row_ptrs, count, dst_fp16);
+    } else {
+        sum_rows_avx2_f16c(row_ptrs, count, dst_fp16);
+    }
 }
 
 void TieredEngramStore::gather_batch_to_host(
@@ -541,25 +609,32 @@ void TieredEngramStore::gather_batch_to_host(
         cur_epoch_ = 1;
     }
 
+    const size_t entry_bytes = cfg_.qwen4_concat_mode
+        ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
+        : row_bytes_;
+    const size_t entries_per_page = row_bytes_ / entry_bytes;
+
     for (int m = 0; m < M; ++m) {
         hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], all_rows[m], counts[m]);
         for (int i = 0; i < counts[m]; ++i) {
             ++stats_.lookups;
-            uint64_t key = all_rows[m][i];
-            uint32_t slot = key_to_slot_.find(key);
+            const uint64_t row_id = all_rows[m][i];
+            const uint64_t page_key = row_id / entries_per_page;
+            const size_t byte_off = (row_id % entries_per_page) * entry_bytes;
+            uint32_t slot = key_to_slot_.find(page_key);
             if (slot != FlatKeyMap::kNotFound) {
                 ++stats_.cache_hits;
                 if (slot_freq_[slot] < 3) ++slot_freq_[slot];
                 slot_epoch_[slot] = cur_epoch_;
                 all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(
-                    cache_slab_ + static_cast<size_t>(slot) * row_bytes_);
+                    cache_slab_ + static_cast<size_t>(slot) * row_bytes_ + byte_off);
             } else {
                 // Inserting immediately into key_to_slot_ automatically deduplicates
-                // identical n-gram misses across all M tokens in the batch!
-                uint32_t new_slot = allocate_slot_s3fifo(key);
+                // identical 4 KiB page misses across all heads and all M tokens!
+                uint32_t new_slot = allocate_slot_s3fifo(page_key);
                 uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
-                all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(dst_slot);
-                miss_reqs[n_miss++] = {key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
+                all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(dst_slot + byte_off);
+                miss_reqs[n_miss++] = {page_key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
             }
         }
     }
@@ -573,8 +648,13 @@ void TieredEngramStore::gather_batch_to_host(
     }
 
     for (int m = 0; m < M; ++m) {
-        sum_rows_avx2_f16c(all_ptrs[m], counts[m],
-                           dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
+        if (cfg_.qwen4_concat_mode) {
+            concat_heads_avx2_f16c(all_ptrs[m], counts[m],
+                                   dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
+        } else {
+            sum_rows_avx2_f16c(all_ptrs[m], counts[m],
+                               dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
+        }
     }
 }
 
@@ -637,7 +717,7 @@ void TieredEngramStore::worker_loop() {
         gather_batch_to_host(t2, t1, t0, M, pinned_out_);
 
         // Async 4..16 KiB DMA over PCIe 5.0 x16 (<1 us) + signal Layer 1 PLE event
-        HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, static_cast<size_t>(M) * row_bytes_,
+        HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, static_cast<size_t>(M) * out_vec_bytes_,
                                  hipMemcpyHostToDevice, stream));
         if (ev) HIP_CHECK(hipEventRecord(ev, stream));
 

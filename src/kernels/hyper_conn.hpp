@@ -109,4 +109,117 @@ void residual_add_fp16(
     int N,
     hipStream_t stream = nullptr);
 
+// ============================================================================
+// Exact Qwen4-35B-A3B Forward Operators (matching modeling_qwen4_moe.py)
+// ============================================================================
+
+// Centered RMSNorm: out[m, d] = (in[m, d] / sqrt(mean(in[m]^2) + eps)) * (1.0 + weight[d])
+// Matches Qwen4MoeTextRMSNorm (shared weight across rows, e.g. q_norm/k_norm [256]).
+void rmsnorm_centered_fp16(
+    const __half* d_in,       // [M, D]
+    const __half* d_weight,   // [D]
+    __half* d_out,            // [M, D]
+    int M,
+    int D,
+    float eps = 1e-6f,
+    hipStream_t stream = nullptr);
+
+// Grouped Centered RMSNorm: normalizes each group of `group_size` independently with per-group weight:
+//   out[m, g, d] = (in[m, g, d] / sqrt(mean(in[m, g]^2) + eps)) * (1.0 + weight[g, d])
+// Matches Qwen4MoeTextRMSNorm(8192, group_size=2048) for hc_norm & ple.norm_{key,query,conv}.
+void rmsnorm_centered_grouped_fp16(
+    const __half* d_in,       // [M, num_groups * group_size]
+    const __half* d_weight,   // [num_groups * group_size]
+    __half* d_out,            // [M, num_groups * group_size]
+    int M,
+    int num_groups,
+    int group_size,
+    float eps = 1e-6f,
+    hipStream_t stream = nullptr);
+
+// In-place scaled SiLU: x[i] = silu(x[i] * scale) (used for F.silu(down(h_norm) / hc_count)).
+void silu_scale_inplace_fp16(
+    __half* d_x,              // [N] (updated in-place)
+    int N,
+    float scale,
+    hipStream_t stream = nullptr);
+
+// Qwen4MoeTextGatedResidual input mix:
+//   out[m, d] = (1/4) * sum_{c=0..3} (sigmoid(mix_logits[m, c, d]) * hc_normed[m, c, d])
+void hc_gated_mix_mean_fp16(
+    const __half* d_hc_normed,   // [M, 4, D]
+    const __half* d_mix_logits,  // [M, 4, D]
+    __half* d_out,               // [M, D]
+    int M,
+    int D,
+    hipStream_t stream = nullptr);
+
+// Qwen4MoeTextGatedResidual block_inject_weight projection:
+//   inject_w[m, c] = 2.0 * sigmoid(dot(hc_normed[m], block_inject_w[c]) / 4.0)
+void hc_block_inject_proj_fp16(
+    const __half* d_hc_normed,      // [M, hc_dim] (hc_dim = 8192)
+    const __half* d_block_inject_w, // [4, hc_dim]
+    float* d_inject_w,              // [M, 4] FP32
+    int M,
+    int hc_dim,
+    hipStream_t stream = nullptr);
+
+// Qwen4MoeTextGatedResidual stream injection with per-token dynamic weights [M, 4]:
+//   streams[m, c, d] += sub_out[m, d] * inject_w[m, c]
+void hc_inject_add_dynamic_fp16(
+    __half* d_streams,        // [M, 4, D] (updated in-place)
+    const __half* d_sub_out,  // [M, D]
+    const float* d_inject_w,  // [M, 4] FP32
+    int M,
+    int D,
+    hipStream_t stream = nullptr);
+
+// Dense FP16 GEMV/GEMM (M in 1..4): y[m, n] = dot(x[m], W[n]), W is [N, K] row-major.
+// Used for final BF16/FP16 model.language_model.hyper_connection_mixer.{down,up}.
+void dense_gemv_fp16(
+    const __half* d_x,        // [M, K]
+    const __half* d_w,        // [N, K]
+    __half* d_y,              // [M, N]
+    int M,
+    int K,
+    int N,
+    hipStream_t stream = nullptr);
+
+// Full Attention Q+Gate de-interleave: splits q_raw [M, num_heads, 2 * head_dim] into
+// q [M, num_heads, head_dim] and gate [M, num_heads, head_dim].
+void qsa_split_q_gate_fp16(
+    const __half* d_q_raw,    // [M, num_heads, 2 * head_dim]
+    __half* d_q,              // [M, num_heads, head_dim]
+    __half* d_gate,           // [M, num_heads, head_dim]
+    int M,
+    int num_heads,
+    int head_dim,
+    hipStream_t stream = nullptr);
+
+// Full Attention output gate: attn_out[i] *= sigmoid(gate[i]) in-place.
+void qsa_apply_sigmoid_gate_fp16(
+    __half* d_attn_out,       // [N] (updated in-place)
+    const __half* d_gate,     // [N]
+    int N,
+    hipStream_t stream = nullptr);
+
+// Exact Qwen4MoeTextPLELayer fusion (modeling_qwen4_moe.py:978-990):
+// Updates d_streams [M, hc_count, D] in-place (`streams += ple_out`) and dilated-3 conv_state
+// [hc_count * D, 9] in-place! Uses centered (1+w) grouped RMSNorms, signed-sqrt scalar gate per
+// stream, dilation=3 depthwise causal conv1d (kernel=4), SiLU, and gated_value residual.
+void ple_qwen4_fuse_fp16(
+    __half* d_streams,             // [M, hc_count, D] (read as query, updated in-place += ple_out)
+    const __half* d_key,           // [M, hc_count, D] key_proj(engram)
+    const __half* d_value,         // [M, D]           value_proj(engram) (shared across streams)
+    const __half* d_norm_query_w,  // [hc_count, D]
+    const __half* d_norm_key_w,    // [hc_count, D]
+    const __half* d_norm_conv_w,   // [hc_count, D]
+    const __half* d_conv_weight,   // [hc_count * D, 4]
+    __half* d_conv_state,          // [hc_count * D, 9] dilated-3 state (updated in-place)
+    int M,
+    int hc_count,
+    int D,
+    float eps = 1e-6f,
+    hipStream_t stream = nullptr);
+
 }  // namespace qwen4

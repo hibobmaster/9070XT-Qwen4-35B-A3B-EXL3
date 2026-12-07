@@ -8,6 +8,18 @@ namespace qwen4 {
 
 namespace {
 
+using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float hc_fdot2_h2(__half2 a, __half2 b, float acc) {
+    fp16x2_t va = *reinterpret_cast<const fp16x2_t*>(&a);
+    fp16x2_t vb = *reinterpret_cast<const fp16x2_t*>(&b);
+    return __builtin_amdgcn_fdot2(va, vb, acc, false);
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -817,6 +829,448 @@ void residual_add_scalar_kernel(
     dst[idx] = __float2half_rn(__half2float(dst[idx]) + __half2float(src[idx]));
 }
 
+// ============================================================================
+// Exact Qwen4-35B-A3B Forward Kernels
+// ============================================================================
+
+template <bool GROUPED>
+__global__ __launch_bounds__(256)
+void rmsnorm_centered_fp16_kernel(
+    const __half* __restrict__ in,
+    const __half* __restrict__ weight,
+    __half* __restrict__ out,
+    int num_groups,
+    int group_size,
+    float eps)
+{
+    const int g = GROUPED ? blockIdx.x : 0;
+    const int m = GROUPED ? blockIdx.y : blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int num_warps = blockDim.x >> 5;
+
+    const size_t row_off = (static_cast<size_t>(m) * (GROUPED ? num_groups : 1) + g) * group_size;
+    const __half* row_in = in + row_off;
+    __half* row_out = out + row_off;
+    const __half* row_w = GROUPED ? (weight + static_cast<size_t>(g) * group_size) : weight;
+
+    float sum_sq = 0.0f;
+    for (int i = tid * 2; i < group_size; i += blockDim.x * 2) {
+        __half2 v = *reinterpret_cast<const __half2*>(row_in + i);
+        float f0 = __half2float(__low2half(v));
+        float f1 = __half2float(__high2half(v));
+        sum_sq = fmaf(f0, f0, sum_sq);
+        sum_sq = fmaf(f1, f1, sum_sq);
+    }
+
+    sum_sq = warp_reduce_sum(sum_sq);
+    __shared__ float s_warp[8];
+    if (lane == 0) s_warp[warp] = sum_sq;
+    __syncthreads();
+
+    if (warp == 0) {
+        float total = (lane < num_warps) ? s_warp[lane] : 0.0f;
+        total = warp_reduce_sum(total);
+        if (lane == 0) s_warp[0] = rsqrtf(total / static_cast<float>(group_size) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+
+    for (int i = tid * 2; i < group_size; i += blockDim.x * 2) {
+        __half2 v = *reinterpret_cast<const __half2*>(row_in + i);
+        __half2 w = *reinterpret_cast<const __half2*>(row_w + i);
+        float f0 = __half2float(__low2half(v)) * inv_rms * (1.0f + __half2float(__low2half(w)));
+        float f1 = __half2float(__high2half(v)) * inv_rms * (1.0f + __half2float(__high2half(w)));
+        *reinterpret_cast<__half2*>(row_out + i) = __floats2half2_rn(f0, f1);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void silu_scale_inplace_kernel(__half* __restrict__ x, int N, float scale) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N) return;
+    float v = __half2float(x[idx]) * scale;
+    x[idx] = __float2half_rn(silu_f32(v));
+}
+
+__global__ __launch_bounds__(256)
+void hc_gated_mix_mean_kernel(
+    const __half* __restrict__ hc_normed,
+    const __half* __restrict__ mix_logits,
+    __half* __restrict__ out,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (idx >= D) return;
+
+    const size_t base = static_cast<size_t>(m) * 4 * D + idx;
+    float r0 = 0.0f, r1 = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const __half2 hn = *reinterpret_cast<const __half2*>(hc_normed + base + static_cast<size_t>(c) * D);
+        const __half2 ml = *reinterpret_cast<const __half2*>(mix_logits + base + static_cast<size_t>(c) * D);
+        r0 = fmaf(sigmoid_f32(__half2float(__low2half(ml))),  __half2float(__low2half(hn)),  r0);
+        r1 = fmaf(sigmoid_f32(__half2float(__high2half(ml))), __half2float(__high2half(hn)), r1);
+    }
+    *reinterpret_cast<__half2*>(out + static_cast<size_t>(m) * D + idx) =
+        __floats2half2_rn(r0 * 0.25f, r1 * 0.25f);
+}
+
+template <int TM>
+__global__ __launch_bounds__(256)
+void hc_block_inject_proj_kernel(
+    const __half* __restrict__ hc_normed,
+    const __half* __restrict__ block_inject_w,
+    float* __restrict__ inject_w,
+    int hc_dim)
+{
+    const int c = blockIdx.x;  // 0..3
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const __half* w_row = block_inject_w + static_cast<size_t>(c) * hc_dim;
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+
+    for (int k = tid * 8; k < hc_dim; k += 256 * 8) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(hc_normed + static_cast<size_t>(m) * hc_dim + k);
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+            acc[m] = hc_fdot2_h2(x2[0], w2[0], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[1], w2[1], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[2], w2[2], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[3], w2[3], acc[m]);
+        }
+    }
+
+    __shared__ float s_red[TM][8];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) s_red[m][warp] = s;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            float v = (lane < 8) ? s_red[m][lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) {
+                inject_w[static_cast<size_t>(m) * 4 + c] = 2.0f * sigmoid_f32(v * 0.25f);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hc_inject_add_dynamic_kernel(
+    __half* __restrict__ streams,
+    const __half* __restrict__ sub_out,
+    const float* __restrict__ inject_w,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (idx >= D) return;
+
+    const __half2 y = *reinterpret_cast<const __half2*>(sub_out + static_cast<size_t>(m) * D + idx);
+    const float y0 = __half2float(__low2half(y));
+    const float y1 = __half2float(__high2half(y));
+    const float* inj = inject_w + static_cast<size_t>(m) * 4;
+
+    __half* base = streams + static_cast<size_t>(m) * 4 * D + idx;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float b = inj[c];
+        __half2 h = *reinterpret_cast<const __half2*>(base + static_cast<size_t>(c) * D);
+        float r0 = fmaf(b, y0, __half2float(__low2half(h)));
+        float r1 = fmaf(b, y1, __half2float(__high2half(h)));
+        *reinterpret_cast<__half2*>(base + static_cast<size_t>(c) * D) = __floats2half2_rn(r0, r1);
+    }
+}
+
+template <int TM>
+__global__ __launch_bounds__(256)
+void dense_gemv_fp16_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ w,
+    __half* __restrict__ y,
+    int K,
+    int N)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+
+    const __half* w_row = w + static_cast<size_t>(n) * K;
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K + k);
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+            acc[m] = hc_fdot2_h2(x2[0], w2[0], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[1], w2[1], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[2], w2[2], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[3], w2[3], acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            y[static_cast<size_t>(m) * N + n] = __float2half_rn(s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_split_q_gate_kernel(
+    const __half* __restrict__ q_raw,
+    __half* __restrict__ q,
+    __half* __restrict__ gate,
+    int M,
+    int num_heads,
+    int head_dim)
+{
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    const int total = M * num_heads * head_dim;
+    if (idx >= total) return;
+
+    const int d = idx % head_dim;
+    const int mh = idx / head_dim;
+    const size_t raw_base = static_cast<size_t>(mh) * (2 * head_dim);
+
+    *reinterpret_cast<__half2*>(q + idx)    = *reinterpret_cast<const __half2*>(q_raw + raw_base + d);
+    *reinterpret_cast<__half2*>(gate + idx) = *reinterpret_cast<const __half2*>(q_raw + raw_base + head_dim + d);
+}
+
+__global__ __launch_bounds__(256)
+void qsa_apply_sigmoid_gate_kernel(
+    __half* __restrict__ attn_out,
+    const __half* __restrict__ gate,
+    int N)
+{
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (idx >= N) return;
+    const __half2 a = *reinterpret_cast<const __half2*>(attn_out + idx);
+    const __half2 g = *reinterpret_cast<const __half2*>(gate + idx);
+    float r0 = __half2float(__low2half(a))  * sigmoid_f32(__half2float(__low2half(g)));
+    float r1 = __half2float(__high2half(a)) * sigmoid_f32(__half2float(__high2half(g)));
+    *reinterpret_cast<__half2*>(attn_out + idx) = __floats2half2_rn(r0, r1);
+}
+
+// Exact Qwen4MoeTextPLELayer kernel: 1 block (512 threads) per HC stream c in [0..hc_count-1].
+// Supports D <= 2048 (4 channels/thread = 2 half2 pairs, all weights + 9-tap dilated-3 state in registers!).
+__global__ __launch_bounds__(512)
+void ple_qwen4_fuse_kernel(
+    __half* __restrict__ streams,
+    const __half* __restrict__ key,
+    const __half* __restrict__ value,
+    const __half* __restrict__ norm_query_w,
+    const __half* __restrict__ norm_key_w,
+    const __half* __restrict__ norm_conv_w,
+    const __half* __restrict__ conv_weight,
+    __half* __restrict__ conv_state,
+    int M,
+    int hc_count,
+    int D,
+    float eps)
+{
+    constexpr int MAX_PAIRS = 2;  // 512 * 2 * 2 = 2048 channels per stream
+    const int c = blockIdx.x;     // stream index 0..hc_count-1
+    const int tid = threadIdx.x;  // 0..511
+    const int lane = tid & 31;
+    const int warp = tid >> 5;    // 0..15
+
+    __shared__ float s_red[3][16];
+    __shared__ float s_gate;
+    __shared__ float s_inv_rms_gv;
+
+    const size_t stream_off = static_cast<size_t>(c) * D;
+    const size_t hc_stride  = static_cast<size_t>(hc_count) * D;
+
+    float nwq[4], nwk[4], nwc[4];
+    float cw[4][4];
+    float st[4][9];
+
+    #pragma unroll
+    for (int p = 0; p < MAX_PAIRS; ++p) {
+        const int d = (p * 512 + tid) * 2;
+        if (d < D) {
+            const __half2 hq = *reinterpret_cast<const __half2*>(norm_query_w + stream_off + d);
+            const __half2 hk = *reinterpret_cast<const __half2*>(norm_key_w + stream_off + d);
+            const __half2 hc = *reinterpret_cast<const __half2*>(norm_conv_w + stream_off + d);
+            // Centered Qwen4MoeTextRMSNorm: (1.0 + weight)
+            nwq[p * 2 + 0] = 1.0f + __half2float(__low2half(hq));
+            nwq[p * 2 + 1] = 1.0f + __half2float(__high2half(hq));
+            nwk[p * 2 + 0] = 1.0f + __half2float(__low2half(hk));
+            nwk[p * 2 + 1] = 1.0f + __half2float(__high2half(hk));
+            nwc[p * 2 + 0] = 1.0f + __half2float(__low2half(hc));
+            nwc[p * 2 + 1] = 1.0f + __half2float(__high2half(hc));
+
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int idx_l = p * 2 + j;
+                const size_t ch = stream_off + d + j;
+                const __half* wp = conv_weight + ch * 4;
+                cw[idx_l][0] = __half2float(wp[0]);
+                cw[idx_l][1] = __half2float(wp[1]);
+                cw[idx_l][2] = __half2float(wp[2]);
+                cw[idx_l][3] = __half2float(wp[3]);
+                const __half* sp = conv_state + ch * 9;
+                #pragma unroll
+                for (int t = 0; t < 9; ++t) st[idx_l][t] = __half2float(sp[t]);
+            }
+        }
+    }
+
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float inv_sqrt_D = rsqrtf(static_cast<float>(D));
+
+    for (int m = 0; m < M; ++m) {
+        __half* q_m       = streams + static_cast<size_t>(m) * hc_stride + stream_off;
+        const __half* k_m = key     + static_cast<size_t>(m) * hc_stride + stream_off;
+        const __half* v_m = value   + static_cast<size_t>(m) * D;
+
+        // Pass 1: centered RMSNorm on query[c] and key[c], plus dot(norm_q, norm_k)
+        float q_sq = 0.0f, k_sq = 0.0f, qk_dot = 0.0f;
+        float q_orig[4];
+        #pragma unroll
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int d = (p * 512 + tid) * 2;
+            if (d < D) {
+                const __half2 qh = *reinterpret_cast<const __half2*>(q_m + d);
+                const __half2 kh = *reinterpret_cast<const __half2*>(k_m + d);
+                const float q0 = __half2float(__low2half(qh));
+                const float q1 = __half2float(__high2half(qh));
+                const float k0 = __half2float(__low2half(kh));
+                const float k1 = __half2float(__high2half(kh));
+                q_orig[p * 2 + 0] = q0;
+                q_orig[p * 2 + 1] = q1;
+                q_sq = fmaf(q0, q0, fmaf(q1, q1, q_sq));
+                k_sq = fmaf(k0, k0, fmaf(k1, k1, k_sq));
+                qk_dot = fmaf(q0 * nwq[p * 2 + 0], k0 * nwk[p * 2 + 0], qk_dot);
+                qk_dot = fmaf(q1 * nwq[p * 2 + 1], k1 * nwk[p * 2 + 1], qk_dot);
+            }
+        }
+
+        q_sq   = warp_reduce_sum(q_sq);
+        k_sq   = warp_reduce_sum(k_sq);
+        qk_dot = warp_reduce_sum(qk_dot);
+        if (lane == 0) {
+            s_red[0][warp] = q_sq;
+            s_red[1][warp] = k_sq;
+            s_red[2][warp] = qk_dot;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float tq  = (lane < 16) ? s_red[0][lane] : 0.0f;
+            float tk  = (lane < 16) ? s_red[1][lane] : 0.0f;
+            float tqk = (lane < 16) ? s_red[2][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                tq  += __shfl_xor(tq, off, 32);
+                tk  += __shfl_xor(tk, off, 32);
+                tqk += __shfl_xor(tqk, off, 32);
+            }
+            if (lane == 0) {
+                const float inv_rms_q = rsqrtf(tq * inv_D + eps);
+                const float inv_rms_k = rsqrtf(tk * inv_D + eps);
+                float g = (tqk * inv_rms_q * inv_rms_k) * inv_sqrt_D;
+                float sgn = (g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f);
+                g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * sgn;
+                s_gate = sigmoid_f32(g);
+            }
+        }
+        __syncthreads();
+        const float gate = s_gate;
+
+        // Pass 2: gated_value = gate * value[m], compute RMS(gated_value) for norm_conv
+        float gv[4];
+        float gv_sq = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int d = (p * 512 + tid) * 2;
+            if (d < D) {
+                const __half2 vh = *reinterpret_cast<const __half2*>(v_m + d);
+                const float u0 = gate * __half2float(__low2half(vh));
+                const float u1 = gate * __half2float(__high2half(vh));
+                gv[p * 2 + 0] = u0;
+                gv[p * 2 + 1] = u1;
+                gv_sq = fmaf(u0, u0, fmaf(u1, u1, gv_sq));
+            }
+        }
+
+        gv_sq = warp_reduce_sum(gv_sq);
+        if (lane == 0) s_red[0][warp] = gv_sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tgv = (lane < 16) ? s_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) tgv += __shfl_xor(tgv, off, 32);
+            if (lane == 0) s_inv_rms_gv = rsqrtf(tgv * inv_D + eps);
+        }
+        __syncthreads();
+        const float inv_rms_gv = s_inv_rms_gv;
+
+        // Pass 3: norm_conv(gv) -> dilated-3 causal conv1d (t-9, t-6, t-3, t) + SiLU + gv residual -> add into streams!
+        #pragma unroll
+        for (int p = 0; p < MAX_PAIRS; ++p) {
+            const int d = (p * 512 + tid) * 2;
+            if (d < D) {
+                float out_pair[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int i = p * 2 + j;
+                    const float x_cur = gv[i] * inv_rms_gv * nwc[i];
+                    const float conv_val = fmaf(x_cur, cw[i][3],
+                                           fmaf(st[i][6], cw[i][2],
+                                           fmaf(st[i][3], cw[i][1], st[i][0] * cw[i][0])));
+                    // Shift 9-element state left by 1 and append x_cur
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) st[i][t] = st[i][t + 1];
+                    st[i][8] = x_cur;
+                    const float ple_out = gv[i] + silu_f32(conv_val);
+                    out_pair[j] = q_orig[i] + ple_out;
+                }
+                *reinterpret_cast<__half2*>(q_m + d) = __floats2half2_rn(out_pair[0], out_pair[1]);
+            }
+        }
+    }
+
+    // Store updated 9-element dilated-3 conv_state ONCE back to GDDR6
+    #pragma unroll
+    for (int p = 0; p < MAX_PAIRS; ++p) {
+        const int d = (p * 512 + tid) * 2;
+        if (d < D) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int i = p * 2 + j;
+                __half* sp = conv_state + (stream_off + d + j) * 9;
+                #pragma unroll
+                for (int t = 0; t < 9; ++t) sp[t] = __float2half_rn(st[i][t]);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void rmsnorm_fp16(
@@ -973,6 +1427,185 @@ void residual_add_fp16(
         dim3 grid((N + 255) / 256);
         residual_add_scalar_kernel<<<grid, block, 0, stream>>>(d_dst, d_src, N);
     }
+    HIP_CHECK(hipGetLastError());
+}
+
+void rmsnorm_centered_fp16(
+    const __half* d_in,
+    const __half* d_weight,
+    __half* d_out,
+    int M,
+    int D,
+    float eps,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    if ((D & 1) != 0) throw std::invalid_argument("rmsnorm_centered_fp16: D must be even");
+    int threads = (D / 2 >= 256) ? 256 : ((D / 2 >= 128) ? 128 : 64);
+    rmsnorm_centered_fp16_kernel<false><<<dim3(M), dim3(threads), 0, stream>>>(
+        d_in, d_weight, d_out, 1, D, eps);
+    HIP_CHECK(hipGetLastError());
+}
+
+void rmsnorm_centered_grouped_fp16(
+    const __half* d_in,
+    const __half* d_weight,
+    __half* d_out,
+    int M,
+    int num_groups,
+    int group_size,
+    float eps,
+    hipStream_t stream)
+{
+    if (M <= 0 || num_groups <= 0 || group_size <= 0) return;
+    if ((group_size & 1) != 0) throw std::invalid_argument("rmsnorm_centered_grouped_fp16: group_size must be even");
+    int threads = (group_size / 2 >= 256) ? 256 : ((group_size / 2 >= 128) ? 128 : 64);
+    rmsnorm_centered_fp16_kernel<true><<<dim3(num_groups, M), dim3(threads), 0, stream>>>(
+        d_in, d_weight, d_out, num_groups, group_size, eps);
+    HIP_CHECK(hipGetLastError());
+}
+
+void silu_scale_inplace_fp16(
+    __half* d_x,
+    int N,
+    float scale,
+    hipStream_t stream)
+{
+    if (N <= 0) return;
+    silu_scale_inplace_kernel<<<dim3((N + 255) / 256), dim3(256), 0, stream>>>(d_x, N, scale);
+    HIP_CHECK(hipGetLastError());
+}
+
+void hc_gated_mix_mean_fp16(
+    const __half* d_hc_normed,
+    const __half* d_mix_logits,
+    __half* d_out,
+    int M,
+    int D,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    dim3 block(256);
+    dim3 grid(((D / 2) + 255) / 256, M);
+    hc_gated_mix_mean_kernel<<<grid, block, 0, stream>>>(d_hc_normed, d_mix_logits, d_out, D);
+    HIP_CHECK(hipGetLastError());
+}
+
+void hc_block_inject_proj_fp16(
+    const __half* d_hc_normed,
+    const __half* d_block_inject_w,
+    float* d_inject_w,
+    int M,
+    int hc_dim,
+    hipStream_t stream)
+{
+    if (M <= 0 || hc_dim <= 0) return;
+    if (M == 1) {
+        hc_block_inject_proj_kernel<1><<<dim3(4), dim3(256), 0, stream>>>(d_hc_normed, d_block_inject_w, d_inject_w, hc_dim);
+    } else if (M == 2) {
+        hc_block_inject_proj_kernel<2><<<dim3(4), dim3(256), 0, stream>>>(d_hc_normed, d_block_inject_w, d_inject_w, hc_dim);
+    } else if (M == 3) {
+        hc_block_inject_proj_kernel<3><<<dim3(4), dim3(256), 0, stream>>>(d_hc_normed, d_block_inject_w, d_inject_w, hc_dim);
+    } else if (M == 4) {
+        hc_block_inject_proj_kernel<4><<<dim3(4), dim3(256), 0, stream>>>(d_hc_normed, d_block_inject_w, d_inject_w, hc_dim);
+    } else {
+        throw std::invalid_argument("hc_block_inject_proj_fp16: M must be in 1..4");
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void hc_inject_add_dynamic_fp16(
+    __half* d_streams,
+    const __half* d_sub_out,
+    const float* d_inject_w,
+    int M,
+    int D,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    dim3 block(256);
+    dim3 grid(((D / 2) + 255) / 256, M);
+    hc_inject_add_dynamic_kernel<<<grid, block, 0, stream>>>(d_streams, d_sub_out, d_inject_w, D);
+    HIP_CHECK(hipGetLastError());
+}
+
+void dense_gemv_fp16(
+    const __half* d_x,
+    const __half* d_w,
+    __half* d_y,
+    int M,
+    int K,
+    int N,
+    hipStream_t stream)
+{
+    if (M <= 0 || K <= 0 || N <= 0) return;
+    dim3 grid((N + 7) / 8);
+    dim3 block(256);
+    if (M == 1) {
+        dense_gemv_fp16_kernel<1><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M == 2) {
+        dense_gemv_fp16_kernel<2><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M == 3) {
+        dense_gemv_fp16_kernel<3><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M == 4) {
+        dense_gemv_fp16_kernel<4><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else {
+        throw std::invalid_argument("dense_gemv_fp16: M must be in 1..4");
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void qsa_split_q_gate_fp16(
+    const __half* d_q_raw,
+    __half* d_q,
+    __half* d_gate,
+    int M,
+    int num_heads,
+    int head_dim,
+    hipStream_t stream)
+{
+    const int total = M * num_heads * head_dim;
+    if (total <= 0) return;
+    qsa_split_q_gate_kernel<<<dim3(((total / 2) + 255) / 256), dim3(256), 0, stream>>>(
+        d_q_raw, d_q, d_gate, M, num_heads, head_dim);
+    HIP_CHECK(hipGetLastError());
+}
+
+void qsa_apply_sigmoid_gate_fp16(
+    __half* d_attn_out,
+    const __half* d_gate,
+    int N,
+    hipStream_t stream)
+{
+    if (N <= 0) return;
+    qsa_apply_sigmoid_gate_kernel<<<dim3(((N / 2) + 255) / 256), dim3(256), 0, stream>>>(
+        d_attn_out, d_gate, N);
+    HIP_CHECK(hipGetLastError());
+}
+
+void ple_qwen4_fuse_fp16(
+    __half* d_streams,
+    const __half* d_key,
+    const __half* d_value,
+    const __half* d_norm_query_w,
+    const __half* d_norm_key_w,
+    const __half* d_norm_conv_w,
+    const __half* d_conv_weight,
+    __half* d_conv_state,
+    int M,
+    int hc_count,
+    int D,
+    float eps,
+    hipStream_t stream)
+{
+    if (M <= 0 || hc_count <= 0 || D <= 0) return;
+    if (D > 2048 || (D & 1) != 0) {
+        throw std::invalid_argument("ple_qwen4_fuse_fp16: D must be even and <= 2048");
+    }
+    ple_qwen4_fuse_kernel<<<dim3(hc_count), dim3(512), 0, stream>>>(
+        d_streams, d_key, d_value, d_norm_query_w,
+        d_norm_key_w, d_norm_conv_w, d_conv_weight, d_conv_state,
+        M, hc_count, D, eps);
     HIP_CHECK(hipGetLastError());
 }
 

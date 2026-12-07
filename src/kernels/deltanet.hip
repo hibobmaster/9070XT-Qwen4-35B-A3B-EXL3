@@ -19,6 +19,10 @@ __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float sigmoid_f(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
 __device__ __forceinline__ float softplus_f(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
@@ -79,7 +83,8 @@ void deltanet_recurrent_decode_kernel(
     __half* __restrict__ out,
     int num_k_heads,
     int num_v_heads,
-    float rms_eps)
+    float rms_eps,
+    bool output_gate_sigmoid)
 {
     const int hv = blockIdx.x;
     if (hv >= num_v_heads) return;
@@ -153,12 +158,14 @@ void deltanet_recurrent_decode_kernel(
         o_val = fmaf(r[j].w, qj.w, o_val);
     }
 
-    // Fused per-head RMSNorm + SiLU(z) output gate
+    // Fused per-head RMSNorm + sigmoid/SiLU(z) output gate
     float o_sq = warp_sum(o_val * o_val);
     if (lane == 0) s_warp[warp] = o_sq;
     __syncthreads();
     const float inv_rms = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) / 128.0f + rms_eps);
-    const float gated = o_val * inv_rms * __half2float(norm_w[tid]) * silu_f(__half2float(z[hv * 128 + tid]));
+    const float zv = __half2float(z[hv * 128 + tid]);
+    const float z_gate = output_gate_sigmoid ? sigmoid_f(zv) : silu_f(zv);
+    const float gated = o_val * inv_rms * __half2float(norm_w[tid]) * z_gate;
     out[hv * 128 + tid] = __float2half_rn(gated);
 }
 
@@ -320,7 +327,8 @@ void deltanet_recurrent_decode_batch_kernel(
     int M,
     int num_k_heads,
     int num_v_heads,
-    float rms_eps)
+    float rms_eps,
+    bool output_gate_sigmoid)
 {
     const int hv = blockIdx.x;
     if (hv >= num_v_heads) return;
@@ -403,8 +411,9 @@ void deltanet_recurrent_decode_batch_kernel(
         __syncthreads();
         const float inv_rms = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) / 128.0f + rms_eps);
         const float zv = __half2float(z[static_cast<size_t>(m) * 4096 + hv * 128 + tid]);
+        const float z_gate = output_gate_sigmoid ? sigmoid_f(zv) : silu_f(zv);
         out[static_cast<size_t>(m) * 4096 + hv * 128 + tid] =
-            __float2half_rn(o_val * inv_rms * nw * silu_f(zv));
+            __float2half_rn(o_val * inv_rms * nw * z_gate);
         __syncthreads();
     }
 
@@ -479,7 +488,7 @@ void deltanet_recurrent_decode_batch(
 {
     deltanet_recurrent_decode_batch_kernel<<<dim3(cfg.num_v_heads), dim3(128), 0, stream>>>(
         d_qkv_conv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
-        d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps);
+        d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);
     HIP_CHECK(hipGetLastError());
 }
 
@@ -515,7 +524,7 @@ void deltanet_recurrent_decode_step(
 {
     deltanet_recurrent_decode_kernel<<<dim3(cfg.num_v_heads), dim3(128), 0, stream>>>(
         d_q, d_k, d_v, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
-        d_state, d_out, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps);
+        d_state, d_out, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);
     HIP_CHECK(hipGetLastError());
 }
 

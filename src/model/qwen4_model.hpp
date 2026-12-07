@@ -28,6 +28,7 @@ struct Qwen4ModelConfig {
     int vocab_size = 248320;
     int ple_layer_id = 1;             // 0-indexed Layer 1 (ple_layer_ids=[2] in 1-indexed config)
     int max_seq_len = 8192;           // configurable up to 393216 in INT4 KV cache
+    int32_t eos_token_id = 248044;    // <|endoftext|> (used for PLE n-gram boundary padding)
     float rms_eps = 1e-6f;
     float rope_theta = 10000000.0f;
 
@@ -59,20 +60,31 @@ struct PleWeightsGpu {
 };
 
 struct FullAttnWeightsGpu {
-    Exl3LinearGpu q_proj;        // 2048 -> 4096 @ 6 bpw
+    Exl3LinearGpu q_proj;        // 2048 -> 8192 @ 6 bpw (16 heads x [Q:256, Gate:256])
     Exl3LinearGpu k_proj;        // 2048 -> 512  @ 6 bpw
     Exl3LinearGpu v_proj;        // 2048 -> 512  @ 6 bpw
     Exl3LinearGpu o_proj;        // 4096 -> 2048 @ 6 bpw
-    const __half* q_norm = nullptr;     // [256]
-    const __half* k_norm = nullptr;     // [256]
+    const __half* q_norm = nullptr;     // [256] (centered 1+w)
+    const __half* k_norm = nullptr;     // [256] (centered 1+w)
+};
+
+struct HyperConnWeightsGpu {
+    const __half* hc_norm = nullptr;        // [8192] (centered 1+w, grouped 4x2048)
+    Exl3LinearGpu input_mix_down;           // 8192 -> 256 @ 8 bpw
+    Exl3LinearGpu input_mix_up;             // 256 -> 8192 @ 8 bpw
+    const __half* block_inject_w = nullptr; // [4, 8192] FP16
+};
+
+struct FinalHyperConnMixerGpu {
+    const __half* hc_norm = nullptr;        // [8192] (centered 1+w, grouped 4x2048)
+    const __half* input_mix_down = nullptr; // [256, 8192] FP16
+    const __half* input_mix_up = nullptr;   // [8192, 256] FP16
 };
 
 struct LayerWeightsGpu {
     bool is_full_attn = false;
-    const __half* attn_norm = nullptr;      // [2048]
-    const __half* mlp_norm = nullptr;       // [2048]
-    const __half* attn_hc_beta = nullptr;   // [4]
-    const __half* mlp_hc_beta = nullptr;    // [4]
+    HyperConnWeightsGpu attn_hc;
+    HyperConnWeightsGpu mlp_hc;
     LinearAttnWeightsGpu linear_attn;
     FullAttnWeightsGpu full_attn;
     MoeLayerExl3Gpu moe;
@@ -102,6 +114,7 @@ struct GenerateOptions {
     bool use_hip_graph = true;
     bool use_prefix_cache = true;
     bool use_batched_prefill = true;
+    SamplingParams sampling{};
     std::vector<size_t> checkpoint_positions;  // Semantic boundaries (system prompt / turns)
 };
 
@@ -144,7 +157,9 @@ public:
 
     // Execute one decode step (token_id -> next_token_id) at `pos`, using position-independent HIP Graphs.
     int32_t decode_step(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur, int pos,
-                        bool use_hip_graph = true);
+                        bool use_hip_graph = true,
+                        const SamplingParams* sampling = nullptr,
+                        uint64_t step_rng_salt = 0);
 
     // Autoregressive generation with hybrid prefix caching, batched M=4 prefill, and persistent HIP graphs.
     GenerateResult generate_with_stats(
@@ -189,6 +204,8 @@ private:
     void prefill_token_nohead(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
                               int pos, bool use_hip_graph);
 
+    void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream);
+    void run_final_hc_mixer(int M, hipStream_t stream);
     void run_layer_devpos(int l, hipStream_t stream);
     void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
                          float* dn_state, __half* conv_state,
@@ -231,10 +248,14 @@ private:
     Int4Group32* d_mtp_k_pages_ = nullptr;
     Int4Group32* d_mtp_v_pages_ = nullptr;
     Exl3LinearGpu lm_head_{};
-    const __half* final_norm_ = nullptr;
+    FinalHyperConnMixerGpu final_hc_mixer_{};
 
     // Runtime state & activations (static arena, zero malloc per token)
     __half* d_streams_ = nullptr;       // [MAX_M, 4, 2048]
+    __half* d_hc_normed_ = nullptr;     // [MAX_M, 8192]
+    __half* d_hc_mid_ = nullptr;        // [MAX_M, 256]
+    __half* d_hc_mix_logits_ = nullptr; // [MAX_M, 8192]
+    float*  d_hc_inject_w_ = nullptr;   // [MAX_M, 4] FP32
     __half* d_x_ = nullptr;             // [MAX_M, 2048]
     __half* d_x_norm_ = nullptr;        // [MAX_M, 2048]
     __half* d_x_rot_ = nullptr;         // [MAX_M, 8192]
@@ -245,19 +266,18 @@ private:
     __half* d_a_ = nullptr;             // [MAX_M, 32]
     __half* d_b_ = nullptr;             // [MAX_M, 32]
     __half* d_dn_out_ = nullptr;        // [MAX_M, 4096]
+    __half* d_q_raw_ = nullptr;         // [MAX_M, 8192] (16 heads x [Q:256, Gate:256])
     __half* d_q_ = nullptr;             // [MAX_M, 4096]
+    __half* d_attn_gate_ = nullptr;     // [MAX_M, 4096]
     __half* d_k_ = nullptr;             // [MAX_M, 512]
     __half* d_v_ = nullptr;             // [MAX_M, 512]
     __half* d_attn_out_ = nullptr;      // [MAX_M, 4096]
     __half* d_engram_vec_ = nullptr;    // [MAX_M, 2048]
     __half* d_ple_key_ = nullptr;       // [MAX_M, 8192]
     __half* d_ple_val_ = nullptr;       // [MAX_M, 2048]
-    __half* d_ple_val4_ = nullptr;      // [MAX_M, 8192]
-    __half* d_ple_delta_ = nullptr;     // [MAX_M, 8192]
-    __half* d_ple_conv_state_ = nullptr;// sub-pointer inside d_recurrent_slab_
+    __half* d_ple_conv_state_ = nullptr;// sub-pointer inside d_recurrent_slab_ ([8192, 9])
     __half* d_logits_ = nullptr;        // [MAX_M, 248320]
     float* d_partial_ = nullptr;        // [MAX_M, 16 * 8192]
-    float* d_hc_alpha_ = nullptr;       // [MAX_M, 4]
     int32_t* d_pos_ids_ = nullptr;      // [MAX_M, 3]
     QsaStepMeta* d_step_meta_ = nullptr;// [1] device-side position metadata
 
@@ -269,6 +289,7 @@ private:
     // Sampling scratch + pinned host staging buffers
     float* d_argmax_vals_ = nullptr;
     int32_t* d_argmax_ids_ = nullptr;
+    uint8_t* d_seen_mask_ = nullptr;        // [vocab_size] generated token mask for presence/rep penalty
     int32_t* h_pinned_out_tok_ = nullptr;
     __half* h_pinned_embed_ = nullptr;      // [MAX_M, 2048]
     int32_t* h_pinned_pos_ids_ = nullptr;   // [MAX_M, 3]

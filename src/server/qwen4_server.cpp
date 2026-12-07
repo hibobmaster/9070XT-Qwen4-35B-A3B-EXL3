@@ -10,16 +10,39 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace qwen4;
 
+namespace {
+
+std::string format_qwen4_chat(const std::string& user_prompt,
+                              const std::string& effort = "off",
+                              const std::string& extra_system = "") {
+    std::string s = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (!extra_system.empty()) {
+        s += "\n\n" + extra_system;
+    }
+    s += "<|im_end|>\n<|im_start|>user\n" + user_prompt + "<|im_end|>\n<|im_start|>assistant\n<think>";
+    if (effort == "off") {
+        s += "</think>";
+    }
+    return s;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     HttpServerConfig srv_cfg;
-    int ctx_len = 393216;  // 384K default: leaves 0.83 GiB VRAM free for on-demand 0.77 GiB Vision tower!
+    int ctx_len = 393216;  // 384K default for text serving
     bool benchmark_only = false;
     bool multimodal_bench = false;
+    bool run_eval = false;
     bool load_weights = false;
+    int max_tokens = 256;
+    std::string prompt_text;
+    std::string effort = "off";
     size_t prefix_cache_slots = 8;
     std::string model_dir;
 
@@ -35,6 +58,10 @@ int main(int argc, char** argv) {
         else if (arg == "--no-batched-prefill") srv_cfg.use_batched_prefill = false;
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
+        else if (arg == "--eval") run_eval = true;
+        else if (arg == "--prompt" && i + 1 < argc) prompt_text = argv[++i];
+        else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
+        else if (arg == "--effort" && i + 1 < argc) effort = argv[++i];
         else if (arg == "--load-weights") load_weights = true;
         else if (arg == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
     }
@@ -120,6 +147,92 @@ int main(int argc, char** argv) {
                         c / 1024, dma_ms, m.m1_tok_s, m.verify_m4_ms, m.eff_tok_s_80, m.eff_tok_s_max);
         }
         std::printf("========================================================================================\n");
+        return 0;
+    }
+
+    if (!prompt_text.empty() || run_eval) {
+        if (tokenizer.vocab_size() == 0) {
+            std::fprintf(stderr, "Error: tokenizer.json not loaded; pass --model-dir <dir>\n");
+            return 1;
+        }
+        struct EvalCase {
+            const char* name;
+            std::string user_prompt;
+            std::string extra_system;
+            std::string case_effort;
+            int case_max_tokens;
+        };
+        std::vector<EvalCase> cases;
+        if (!prompt_text.empty()) {
+            cases.push_back({"Prompt", prompt_text, "", effort, max_tokens});
+        } else {
+            cases.push_back({
+                "1. Factual QA (Engram / General Knowledge)",
+                "What is the capital of France, and what river flows through it? Answer in two concise sentences.",
+                "", "off", 128
+            });
+            cases.push_back({
+                "2. Multi-Step Math Reasoning",
+                "A train travels 180 km in 2 hours, then slows down and travels 150 km in 3 hours. What is its average speed for the entire trip? Show your calculation briefly.",
+                "", "off", 192
+            });
+            cases.push_back({
+                "3. Code Generation (Python)",
+                "Write a clean Python function `is_balanced(s: str) -> bool` that checks whether parentheses (), brackets [], and braces {} are balanced, plus 2 assert tests.",
+                "", "off", 256
+            });
+            cases.push_back({
+                "4. Tool Calling (Qwen4 XML Format)",
+                "What is the current weather in Tokyo in celsius?",
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+                "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"]}}}\n"
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+                "off", 128
+            });
+            cases.push_back({
+                "5. Thinking Mode Reasoning (effort=low)",
+                "Solve for x: 3(x - 4) + 2x = 23.",
+                "", "low", 256
+            });
+        }
+
+        std::printf("\n================================================================================\n");
+        std::printf("QWEN4-35B-A3B-EXL3-16GB LIVE ANSWER-QUALITY EVALUATION\n");
+        std::printf("================================================================================\n");
+        for (const auto& tc : cases) {
+            std::string formatted = format_qwen4_chat(tc.user_prompt, tc.case_effort, tc.extra_system);
+            std::vector<int32_t> ids = tokenizer.encode(formatted);
+            GenerateOptions gopts;
+            gopts.max_new_tokens = tc.case_max_tokens;
+            gopts.use_hip_graph = srv_cfg.use_hip_graph;
+            gopts.use_prefix_cache = false;  // fresh exact state per eval case
+            gopts.use_batched_prefill = srv_cfg.use_batched_prefill;
+
+            std::printf("\n--- [%s] (prompt=%zu tok, effort=%s) ---\n",
+                        tc.name, ids.size(), tc.case_effort.c_str());
+            std::fflush(stdout);
+
+            auto res = engine.generate_with_stats(ids, gopts, [&](int32_t tok) {
+                std::string piece = tokenizer.decode_token(tok);
+                std::fwrite(piece.data(), 1, piece.size(), stdout);
+                std::fflush(stdout);
+            });
+            double decode_tps = (res.tokens.size() > 1 && res.decode_ms > 0.0)
+                ? (1000.0 * static_cast<double>(res.tokens.size() - 1) / res.decode_ms)
+                : 0.0;
+            std::printf("\n[STATS] generated=%zu tok | TTFT=%.1f ms | decode=%.1f ms (%.1f tok/s) | total=%.1f ms\n",
+                        res.tokens.size(), res.ttft_ms, res.decode_ms, decode_tps, res.total_ms);
+        }
+        auto es = engine.engram_stats();
+        if (es.lookups > 0) {
+            std::printf("\n[ENGRAM] lookups=%llu | cache_hit=%.1f%% | nvme_reads=%llu (avg %.1f us/batch)\n",
+                        static_cast<unsigned long long>(es.lookups), es.hit_rate(),
+                        static_cast<unsigned long long>(es.nvme_reads),
+                        es.nvme_reads ? (es.total_nvme_us / static_cast<double>(es.nvme_reads)) : 0.0);
+        }
+        std::printf("================================================================================\n");
         return 0;
     }
 

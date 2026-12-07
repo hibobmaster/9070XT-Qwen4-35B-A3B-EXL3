@@ -153,6 +153,16 @@ public:
         return true;
     }
 
+    bool parse_double(double& out) {
+        skip_ws();
+        if (p_ >= n_) return false;
+        char* endp = nullptr;
+        out = std::strtod(s_ + p_, &endp);
+        if (endp == s_ + p_) return false;
+        p_ = static_cast<size_t>(endp - s_);
+        return true;
+    }
+
     bool parse_bool(bool& out) {
         skip_ws();
         if (p_ + 4 <= n_ && std::memcmp(s_ + p_, "true", 4) == 0) {
@@ -212,6 +222,7 @@ struct ParsedCompletionReq {
     bool stream = false;
     bool has_use_prefix_cache_override = false;
     bool use_prefix_cache_override = true;
+    SamplingParams sampling{};
     std::vector<std::string> stop_seqs;
 };
 
@@ -232,13 +243,41 @@ bool parse_completion_json(const std::string& body, ParsedCompletionReq& req) {
         } else if (key == "max_tokens" || key == "max_completion_tokens") {
             int64_t v = 256;
             if (js.parse_int(v)) {
-                req.max_tokens = static_cast<int>(std::clamp<int64_t>(v, 1, 4096));
+                req.max_tokens = static_cast<int>(std::clamp<int64_t>(v, 1, 16384));
             } else {
                 js.skip_value();
             }
         } else if (key == "stream") {
             bool b = false;
             if (js.parse_bool(b)) req.stream = b;
+            else js.skip_value();
+        } else if (key == "temperature") {
+            double v = 0.0;
+            if (js.parse_double(v)) req.sampling.temperature = static_cast<float>(std::clamp(v, 0.0, 5.0));
+            else js.skip_value();
+        } else if (key == "top_p") {
+            double v = 1.0;
+            if (js.parse_double(v)) req.sampling.top_p = static_cast<float>(std::clamp(v, 0.0, 1.0));
+            else js.skip_value();
+        } else if (key == "top_k") {
+            int64_t v = 0;
+            if (js.parse_int(v)) req.sampling.top_k = static_cast<int>(std::clamp<int64_t>(v, 0, 64));
+            else js.skip_value();
+        } else if (key == "min_p") {
+            double v = 0.0;
+            if (js.parse_double(v)) req.sampling.min_p = static_cast<float>(std::clamp(v, 0.0, 1.0));
+            else js.skip_value();
+        } else if (key == "presence_penalty") {
+            double v = 0.0;
+            if (js.parse_double(v)) req.sampling.presence_penalty = static_cast<float>(std::clamp(v, -2.0, 4.0));
+            else js.skip_value();
+        } else if (key == "repetition_penalty") {
+            double v = 1.0;
+            if (js.parse_double(v)) req.sampling.repetition_penalty = static_cast<float>(std::clamp(v, 0.5, 4.0));
+            else js.skip_value();
+        } else if (key == "seed") {
+            int64_t v = 42;
+            if (js.parse_int(v)) req.sampling.seed = static_cast<uint64_t>(v);
             else js.skip_value();
         } else if (key == "use_prefix_cache") {
             bool b = true;
@@ -762,6 +801,7 @@ void HttpApiServer::handle_connection(int cli) {
                                          ? creq.use_prefix_cache_override
                                          : cfg_.use_prefix_cache;
             gopts.use_batched_prefill = cfg_.use_batched_prefill;
+            gopts.sampling = creq.sampling;
             gopts.checkpoint_positions = std::move(boundaries);
 
             // 2. Execute inference under engine mutex (streaming tokens live over SSE when stream=true!)

@@ -17,6 +17,7 @@ struct DeltaNetConfig {
     int head_dim = 128;
     int conv_kernel = 4;
     float rms_eps = 1e-6f;
+    bool output_gate_sigmoid = true;  // Qwen4 config.json: "output_gate_type": "sigmoid"
 };
 
 // Causal depthwise conv1d (kernel=4) + SiLU on qkv [conv_dim], updating conv_state [conv_dim, 3].
