@@ -49,7 +49,9 @@ struct MoeLayerExl3Gpu {
     int I = 512;
     int num_experts = 256;
     int top_k = 8;
-    int down_bpw = 4;                            // 4 for main layers, 3 for MTP
+    int gate_bpw = 2;                            // 2, 3, or 4 (per-layer dynamic EXL3 bpw)
+    int up_bpw = 2;                              // 2, 3, or 4 (matches gate_bpw)
+    int down_bpw = 4;                            // 2, 3, or 4 (per-layer dynamic EXL3 bpw)
 };
 
 // Scratch workspace for decode MoE (tiny: ~80 KiB, stays 100% in L2 / Infinity Cache).

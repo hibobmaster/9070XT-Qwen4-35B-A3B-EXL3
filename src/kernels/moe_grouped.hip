@@ -547,6 +547,7 @@ void moe_router_and_shared_gu_kernel(
 //   - Exact 16,384 floats/token fit in down_partials -> ZERO atomicAdd, ZERO scratch zeroing!
 //   - Last WG for each (m, slot, half_n) runs 2 warps (256 cols) of WHT+svh+SiLU+d_suh+WHT inline!
 // ============================================================================
+template <int GU_BPW>
 __global__ __launch_bounds__(512)
 void moe_routed_gate_up_sk2_512t_kernel(
     MoeLayerExl3Gpu layer,
@@ -581,7 +582,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
     constexpr int k_per_split = K >> 1; // 1024
     const int k_start     = sk * k_per_split;
 
-    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * 16 * 2;
+    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * 16 * GU_BPW;
     const uint32_t* t_base = reinterpret_cast<const uint32_t*>(
         is_up ? (layer.up_trellis + eid * routed_gu_u16_stride)
               : (layer.gate_trellis + eid * routed_gu_u16_stride));
@@ -606,7 +607,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
     }
     moe_lds_barrier();
 
-    constexpr int kTileU32 = 2 * 8;
+    constexpr int kTileU32 = GU_BPW * 8;
     constexpr int tiles_n = 512 >> 4;             // 32
     constexpr int tiles_k_half = 1024 >> 5;       // 32 tiles per intra-block K-half!
     const int kb_begin = (k_start >> 4) + sub_k * tiles_k_half;
@@ -621,21 +622,21 @@ void moe_routed_gate_up_sk2_512t_kernel(
 
     float acc0_lo = 0.0f, acc0_hi = 0.0f, acc1_lo = 0.0f, acc1_hi = 0.0f;
 
-    TrellisRaw<2> raw0_cur = load_trellis_raw<2>(ptr0, lane_id);
-    TrellisRaw<2> raw1_cur = load_trellis_raw<2>(ptr1, lane_id);
+    TrellisRaw<GU_BPW> raw0_cur = load_trellis_raw<GU_BPW>(ptr0, lane_id);
+    TrellisRaw<GU_BPW> raw1_cur = load_trellis_raw<GU_BPW>(ptr1, lane_id);
     ptr0 += k_stride_u32;
     ptr1 += k_stride_u32;
 
     #pragma unroll 4
     for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
-        TrellisRaw<2> raw0_nxt = load_trellis_raw<2>(ptr0, lane_id);
-        TrellisRaw<2> raw1_nxt = load_trellis_raw<2>(ptr1, lane_id);
+        TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
+        TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
         ptr0 += k_stride_u32;
         ptr1 += k_stride_u32;
 
         __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<2>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<2>(raw1_cur, lane_id, g00, g01, g10, g11);
+        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
         raw0_cur = raw0_nxt;
         raw1_cur = raw1_nxt;
 
@@ -652,8 +653,8 @@ void moe_routed_gate_up_sk2_512t_kernel(
     }
     {
         __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<2>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<2>(raw1_cur, lane_id, g00, g01, g10, g11);
+        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
         const __half2 x0 = *reinterpret_cast<const __half2*>(s_x_half + ((tiles_k_half - 1) << 4));
         const __half2 x1 = *reinterpret_cast<const __half2*>(s_x_half + ((tiles_k_half - 1) << 4) + 8);
         acc0_lo = fdot2_h2(x0, f00, acc0_lo);
@@ -1385,8 +1386,11 @@ void moe_decode_exl3_batch(
     hipStream_t stream)
 {
     if (M <= 0) return;
-    if (layer.down_bpw != 4 && layer.down_bpw != 3) {
-        throw std::invalid_argument("moe_decode_exl3_batch: down_bpw must be 3 or 4");
+    if (layer.down_bpw < 2 || layer.down_bpw > 4) {
+        throw std::invalid_argument("moe_decode_exl3_batch: down_bpw must be 2, 3, or 4");
+    }
+    if (layer.gate_bpw < 2 || layer.gate_bpw > 4 || layer.up_bpw != layer.gate_bpw) {
+        throw std::invalid_argument("moe_decode_exl3_batch: gate_bpw/up_bpw must match in {2,3,4}");
     }
 
     const bool fast_qwen4 =
@@ -1408,19 +1412,30 @@ void moe_decode_exl3_batch(
                 layer, d_x, scratch.router_logits, scratch.topk_ids, scratch.topk_weights,
                 scratch.shared_gate, scratch.down_partials, scratch.inter_rot);
 
-            // K2: Pure Routed 2-bpw Gate+Up (512 threads = 2x intra-block SK x 2x inter-block SK = SK4,
-            //     256 cols/WG, ZERO atomicAdd!)
-            const int gu_wgs = MB * layer.top_k * 8;  // M=1: 64 WGs (1024 waves), M=4: 256 WGs (4096 waves)
-            moe_routed_gate_up_sk2_512t_kernel<<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+            // K2: Pure Routed {2,3,4}-bpw Gate+Up (512 threads = 2x intra-block SK x 2x inter-block SK = SK4)
+            const int gu_wgs = MB * layer.top_k * 8;
+            if (layer.gate_bpw == 2) {
+                moe_routed_gate_up_sk2_512t_kernel<2><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                    layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+            } else if (layer.gate_bpw == 3) {
+                moe_routed_gate_up_sk2_512t_kernel<3><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                    layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+            } else {
+                moe_routed_gate_up_sk2_512t_kernel<4><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                    layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+            }
 
             // K3: Unified Shared+Routed Down-Proj + Inline float2 L2 Reduction -> d_y
             if (layer.down_bpw == 4) {
                 moe_down_reduce_fused_kernel<4, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
                     layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
                     scratch.shared_gate, scratch.down_partials, d_y);
-            } else {
+            } else if (layer.down_bpw == 3) {
                 moe_down_reduce_fused_kernel<3, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                    layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
+                    scratch.shared_gate, scratch.down_partials, d_y);
+            } else {
+                moe_down_reduce_fused_kernel<2, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
                     layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
                     scratch.shared_gate, scratch.down_partials, d_y);
             }

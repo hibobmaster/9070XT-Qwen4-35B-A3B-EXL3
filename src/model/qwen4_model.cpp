@@ -589,8 +589,6 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     const int D = cfg_.hidden_size;
     const int I = 512;
     const int E = 256;
-    const size_t gu_u16 = static_cast<size_t>(D / 16) * (I / 16) * 16 * 2;
-    const size_t dn_u16 = static_cast<size_t>(I / 16) * (D / 16) * 16 * 4;
 
     layers_.resize(cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -626,21 +624,38 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
 
         auto& moe = lw.moe;
-        moe.K = D; moe.I = I; moe.num_experts = E; moe.top_k = 8; moe.down_bpw = 4;
+        // Dynamically inspect per-layer routed expert BPW (supports mixed 2,2,3 / 3,3,3 / 2,2,4 / etc.)
+        Exl3TensorGroup g0_gate, g0_up, g0_down;
+        if (!repo.get_exl3_group(lp + "mlp.experts.0.gate_proj", g0_gate) ||
+            !repo.get_exl3_group(lp + "mlp.experts.0.up_proj",   g0_up) ||
+            !repo.get_exl3_group(lp + "mlp.experts.0.down_proj", g0_down)) {
+            throw std::runtime_error("Missing expert 0 in layer " + std::to_string(l));
+        }
+        moe.K = D; moe.I = I; moe.num_experts = E; moe.top_k = 8;
+        moe.gate_bpw = g0_gate.bpw;
+        moe.up_bpw   = g0_up.bpw;
+        moe.down_bpw = g0_down.bpw;
         moe.router_weight      = upload_fp16_tensor(lp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(lp + "mlp.shared_expert_gate.weight", D);
 
-        uint16_t* gt = gpu_alloc<uint16_t>(E * gu_u16);
-        uint16_t* ut = gpu_alloc<uint16_t>(E * gu_u16);
-        uint16_t* dt = gpu_alloc<uint16_t>(E * dn_u16);
+        const size_t layer_gate_u16 = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.gate_bpw;
+        const size_t layer_up_u16   = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.up_bpw;
+        const size_t layer_dn_u16   = static_cast<size_t>(I / 16) * (D / 16) * 16 * moe.down_bpw;
+
+        uint16_t* gt = gpu_alloc<uint16_t>(E * layer_gate_u16);
+        uint16_t* ut = gpu_alloc<uint16_t>(E * layer_up_u16);
+        uint16_t* dt = gpu_alloc<uint16_t>(E * layer_dn_u16);
         __half* gsuh = gpu_alloc<__half>(E * D); __half* gsvh = gpu_alloc<__half>(E * I);
         __half* usuh = gpu_alloc<__half>(E * D); __half* usvh = gpu_alloc<__half>(E * I);
         __half* dsuh = gpu_alloc<__half>(E * I); __half* dsvh = gpu_alloc<__half>(E * D);
 
-        auto copy_exl3_into_slab = [&](const std::string& pfx, uint16_t* t_dst,
+        auto copy_exl3_into_slab = [&](const std::string& pfx, uint16_t* t_dst, size_t max_u16,
                                        __half* suh_dst, __half* svh_dst) {
             Exl3TensorGroup g;
             if (!repo.get_exl3_group(pfx, g)) throw std::runtime_error("Missing expert: " + pfx);
+            if (g.trellis->nbytes != max_u16 * 2) {
+                throw std::runtime_error("Unexpected trellis size for " + pfx);
+            }
             HIP_CHECK(hipMemcpy(t_dst, repo.data_ptr(*g.trellis), g.trellis->nbytes, hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(suh_dst, repo.data_ptr(*g.suh), g.suh->nbytes, hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(svh_dst, repo.data_ptr(*g.svh), g.svh->nbytes, hipMemcpyHostToDevice));
@@ -648,9 +663,9 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 
         for (int e = 0; e < E; ++e) {
             std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-            copy_exl3_into_slab(ep + "gate_proj", gt + e * gu_u16, gsuh + e * D, gsvh + e * I);
-            copy_exl3_into_slab(ep + "up_proj",   ut + e * gu_u16, usuh + e * D, usvh + e * I);
-            copy_exl3_into_slab(ep + "down_proj", dt + e * dn_u16, dsuh + e * I, dsvh + e * D);
+            copy_exl3_into_slab(ep + "gate_proj", gt + e * layer_gate_u16, layer_gate_u16, gsuh + e * D, gsvh + e * I);
+            copy_exl3_into_slab(ep + "up_proj",   ut + e * layer_up_u16,   layer_up_u16,   usuh + e * D, usvh + e * I);
+            copy_exl3_into_slab(ep + "down_proj", dt + e * layer_dn_u16,   layer_dn_u16,   dsuh + e * I, dsvh + e * D);
         }
 
         moe.gate_trellis = gt; moe.gate_suh = gsuh; moe.gate_svh = gsvh;
@@ -700,13 +715,24 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         mtp_layer_.full_attn.k_norm = upload_fp16_tensor(mp + "self_attn.k_norm.weight", 256);
 
         auto& moe = mtp_layer_.moe;
-        moe.K = D; moe.I = I; moe.num_experts = E; moe.top_k = 8; moe.down_bpw = 3;
+        Exl3TensorGroup m0_gate, m0_up, m0_down;
+        if (!repo.get_exl3_group(mp + "mlp.experts.0.gate_proj", m0_gate) ||
+            !repo.get_exl3_group(mp + "mlp.experts.0.up_proj",   m0_up) ||
+            !repo.get_exl3_group(mp + "mlp.experts.0.down_proj", m0_down)) {
+            throw std::runtime_error("Missing MTP expert 0");
+        }
+        moe.K = D; moe.I = I; moe.num_experts = E; moe.top_k = 8;
+        moe.gate_bpw = m0_gate.bpw;
+        moe.up_bpw   = m0_up.bpw;
+        moe.down_bpw = m0_down.bpw;
         moe.router_weight      = upload_fp16_tensor(mp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(mp + "mlp.shared_expert_gate.weight", D);
 
-        const size_t mtp_dn_u16 = static_cast<size_t>(I / 16) * (D / 16) * 16 * 3;
-        uint16_t* gt = gpu_alloc<uint16_t>(E * gu_u16);
-        uint16_t* ut = gpu_alloc<uint16_t>(E * gu_u16);
+        const size_t mtp_g_u16  = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.gate_bpw;
+        const size_t mtp_u_u16  = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.up_bpw;
+        const size_t mtp_dn_u16 = static_cast<size_t>(I / 16) * (D / 16) * 16 * moe.down_bpw;
+        uint16_t* gt = gpu_alloc<uint16_t>(E * mtp_g_u16);
+        uint16_t* ut = gpu_alloc<uint16_t>(E * mtp_u_u16);
         uint16_t* dt = gpu_alloc<uint16_t>(E * mtp_dn_u16);
         __half* gsuh = gpu_alloc<__half>(E * D); __half* gsvh = gpu_alloc<__half>(E * I);
         __half* usuh = gpu_alloc<__half>(E * D); __half* usvh = gpu_alloc<__half>(E * I);
@@ -721,8 +747,8 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         };
         for (int e = 0; e < E; ++e) {
             std::string ep = mp + "mlp.experts." + std::to_string(e) + ".";
-            copy_mtp_ex(ep + "gate_proj", gt + e * gu_u16, gsuh + e * D, gsvh + e * I);
-            copy_mtp_ex(ep + "up_proj",   ut + e * gu_u16, usuh + e * D, usvh + e * I);
+            copy_mtp_ex(ep + "gate_proj", gt + e * mtp_g_u16,  gsuh + e * D, gsvh + e * I);
+            copy_mtp_ex(ep + "up_proj",   ut + e * mtp_u_u16,  usuh + e * D, usvh + e * I);
             copy_mtp_ex(ep + "down_proj", dt + e * mtp_dn_u16, dsuh + e * I, dsvh + e * D);
         }
         moe.gate_trellis = gt; moe.gate_suh = gsuh; moe.gate_svh = gsvh;
