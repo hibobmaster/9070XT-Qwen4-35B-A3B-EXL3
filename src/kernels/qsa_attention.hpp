@@ -31,6 +31,15 @@ struct QsaConfig {
     int indexer_budget = 2048;        // max selected compressed blocks (<= 8192 tokens)
 };
 
+// Device-resident per-step position metadata for 100% position-independent HIP Graphs
+// (eliminates graph re-capture on every incrementing token position during generation!).
+struct alignas(16) QsaStepMeta {
+    int32_t start_pos = 0;      // logical token position of m=0 for KV append
+    int32_t start_seq_len = 1;  // seq_len for m=0; token m attends up to start_seq_len + m
+    int32_t num_selected = 1;   // number of compressed QSA blocks to attend
+    int32_t pad = 0;
+};
+
 // Append one token's K [2, 256] and V [2, 256] into the INT4 paged KV cache at token_pos.
 // k_pages / v_pages layout: [num_pages, page_tokens, num_kv_heads, head_dim / 32] of Int4Group32.
 void kv_cache_append_int4(
@@ -116,6 +125,33 @@ void qsa_sparse_flash_decode_int4_batch(
     float* d_split_o,                 // [M, num_q_heads, num_splits, head_dim]
     float* d_split_ml,                // [M, num_q_heads, num_splits, 2]
     __half* d_out,                    // [M, num_q_heads, head_dim]
+    const QsaConfig& cfg,
+    int num_splits = 32,
+    hipStream_t stream = nullptr);
+
+// Position-independent (HIP Graph safe!) variants reading start_pos/seq_len/num_selected from d_meta.
+void kv_cache_append_int4_batch_devpos(
+    const __half* d_k,
+    const __half* d_v,
+    const int32_t* d_page_table,
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    const QsaStepMeta* d_meta,
+    int M,
+    const QsaConfig& cfg,
+    hipStream_t stream = nullptr);
+
+void qsa_sparse_flash_decode_int4_batch_devpos(
+    const __half* d_q,
+    const int32_t* d_page_table,
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    const int32_t* d_selected_blocks,
+    const QsaStepMeta* d_meta,
+    int M,
+    float* d_split_o,
+    float* d_split_ml,
+    __half* d_out,
     const QsaConfig& cfg,
     int num_splits = 32,
     hipStream_t stream = nullptr);

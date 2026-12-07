@@ -19,8 +19,10 @@ add_library(qwen4_engine STATIC
     src/loader/checkpoint_loader.cpp
     src/tokenizer/bpe_tokenizer.cpp
     src/engram/engram_store.cpp
+    src/cache/prefix_cache.cpp
     src/model/qwen4_model.cpp
     src/model/mtp_speculative.cpp
+    src/server/http_api.cpp
     src/kernels/exl3_gemv.hip
     src/kernels/exl3_wmma.hip
     src/kernels/hyper_conn.hip
@@ -75,3 +77,8 @@ target_compile_options(qwen4_server PRIVATE -O3 -march=native -Wall -Wextra)
 add_executable(test_tokenizer_and_loader tests/test_tokenizer_and_loader.cpp)
 target_link_libraries(test_tokenizer_and_loader PRIVATE qwen4_engine)
 target_compile_options(test_tokenizer_and_loader PRIVATE -O3 -march=native -Wall -Wextra)
+
+# External API Cache Hit Rate & End-to-End Performance Suite
+add_executable(test_api_cache_perf tests/test_api_cache_perf.cpp)
+target_link_libraries(test_api_cache_perf PRIVATE qwen4_engine)
+target_compile_options(test_api_cache_perf PRIVATE -O3 -march=native -Wall -Wextra)

@@ -3,143 +3,36 @@
 #include "loader/safetensors.hpp"
 #include "model/mtp_speculative.hpp"
 #include "model/qwen4_model.hpp"
+#include "server/http_api.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
-#include <sstream>
 #include <string>
 
 namespace fs = std::filesystem;
 using namespace qwen4;
 
-namespace {
-
-void send_http(int fd, int status, const char* status_text,
-               const char* content_type, const std::string& body)
-{
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-        << "Content-Type: " << content_type << "\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    std::string resp = oss.str();
-    (void)::send(fd, resp.data(), resp.size(), 0);
-}
-
-int run_http_server(int port, Qwen4DecodeEngine& engine, const BpeTokenizer& tokenizer) {
-    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) {
-        std::perror("socket");
-        return 1;
-    }
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-
-    if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        std::perror("bind");
-        ::close(srv);
-        return 1;
-    }
-    if (::listen(srv, 16) < 0) {
-        std::perror("listen");
-        ::close(srv);
-        return 1;
-    }
-
-    std::printf("Qwen4-HIP OpenAI-compatible server listening on http://127.0.0.1:%d\n", port);
-    std::printf("Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions\n");
-    std::fflush(stdout);
-
-    while (true) {
-        int cli = ::accept(srv, nullptr, nullptr);
-        if (cli < 0) continue;
-
-        char buf[8192];
-        ssize_t n = ::recv(cli, buf, sizeof(buf) - 1, 0);
-        if (n <= 0) { ::close(cli); continue; }
-        buf[n] = '\0';
-        std::string req(buf, static_cast<size_t>(n));
-
-        if (req.rfind("GET /health", 0) == 0) {
-            size_t free_b = 0, total_b = 0;
-            (void)hipMemGetInfo(&free_b, &total_b);
-            char body[256];
-            std::snprintf(body, sizeof(body),
-                          "{\"status\":\"ok\",\"gpu\":\"gfx1201\",\"tokenizer\":%s,\"vram_free_gib\":%.2f,\"vram_total_gib\":%.2f}",
-                          tokenizer.is_loaded() ? "true" : "false",
-                          free_b / 1073741824.0, total_b / 1073741824.0);
-            send_http(cli, 200, "OK", "application/json", body);
-        } else if (req.rfind("GET /v1/models", 0) == 0) {
-            send_http(cli, 200, "OK", "application/json",
-                      "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-35B-A3B-EXL3-16GB\",\"object\":\"model\"}]}");
-        } else if (req.rfind("POST /v1/chat/completions", 0) == 0) {
-            std::string reply_text;
-            size_t comp_tokens = 8;
-            if (tokenizer.is_loaded()) {
-                std::string prompt = tokenizer.format_chat("You are a helpful assistant.", "Hello!");
-                auto prompt_ids = tokenizer.encode(prompt);
-                auto gen_ids = engine.generate(prompt_ids, 16, tokenizer.eos_token_id(),
-                                               tokenizer.im_end_token_id(), /*use_hip_graph=*/false);
-                comp_tokens = gen_ids.size();
-                reply_text = tokenizer.decode(gen_ids, true);
-            } else {
-                auto t = engine.benchmark_decode(0, 8, true);
-                char msg[128];
-                std::snprintf(msg, sizeof(msg), "[Qwen4-HIP gfx1201 synthetic mode: %.1f tok/s]", t.tok_per_sec);
-                reply_text = msg;
-            }
-            // Minimal JSON escaping for reply_text
-            std::string esc;
-            for (char c : reply_text) {
-                if (c == '"') esc += "\\\"";
-                else if (c == '\\') esc += "\\\\";
-                else if (c == '\n') esc += "\\n";
-                else if (static_cast<unsigned char>(c) >= 32) esc.push_back(c);
-            }
-            std::ostringstream oss;
-            oss << "{\"id\":\"chatcmpl-qwen4\",\"object\":\"chat.completion\","
-                << "\"model\":\"Qwen4-35B-A3B-EXL3-16GB\","
-                << "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-                << "\"content\":\"" << esc << "\"},\"finish_reason\":\"stop\"}],"
-                << "\"usage\":{\"completion_tokens\":" << comp_tokens << "}}";
-            send_http(cli, 200, "OK", "application/json", oss.str());
-        } else {
-            send_http(cli, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}");
-        }
-        ::close(cli);
-    }
-    ::close(srv);
-    return 0;
-}
-
-}  // namespace
-
 int main(int argc, char** argv) {
-    int port = 8080;
+    HttpServerConfig srv_cfg;
     int ctx_len = 393216;  // 384K default: leaves 0.83 GiB VRAM free for on-demand 0.77 GiB Vision tower!
     bool benchmark_only = false;
     bool multimodal_bench = false;
     bool load_weights = false;
+    size_t prefix_cache_slots = 8;
     std::string model_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        if (arg == "--host" && i + 1 < argc) srv_cfg.host = argv[++i];
+        else if (arg == "--port" && i + 1 < argc) srv_cfg.port = std::atoi(argv[++i]);
         else if (arg == "--ctx" && i + 1 < argc) ctx_len = std::atoi(argv[++i]);
+        else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
+            prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
+        else if (arg == "--no-hip-graph") srv_cfg.use_hip_graph = false;
+        else if (arg == "--no-batched-prefill") srv_cfg.use_batched_prefill = false;
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
         else if (arg == "--load-weights") load_weights = true;
@@ -151,6 +44,9 @@ int main(int argc, char** argv) {
     BpeTokenizer tokenizer;
     Qwen4ModelConfig cfg;
     cfg.max_seq_len = ctx_len;
+    cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
+    cfg.prefix_cache.max_snapshots = prefix_cache_slots;
+
     Qwen4DecodeEngine engine;
     OnDemandVisionStreamer vision_streamer;
 
@@ -185,11 +81,15 @@ int main(int argc, char** argv) {
             engine.init_synthetic_40layer(cfg, nullptr);
         }
     } else {
+        if (fs::exists("build/tokenizer.json")) {
+            tokenizer.load("build/tokenizer.json");
+            std::printf("[TOKENIZER] Loaded %zu tokens from build/tokenizer.json\n",
+                        tokenizer.vocab_size());
+        }
         engine.init_synthetic_40layer(cfg, nullptr);
     }
 
     if (multimodal_bench) {
-        // Test on-demand Vision staging right alongside the full 384K INT4 KV cache + 40L + MTP!
         float stage_ms = vision_streamer.stage_to_gpu();
         size_t free_peak = 0, total_v = 0;
         HIP_CHECK(hipMemGetInfo(&free_peak, &total_v));
@@ -206,7 +106,6 @@ int main(int argc, char** argv) {
         std::printf("  VRAM Free After Vision Release:       %.2f / %.2f GiB\n\n",
                     free_after / 1073741824.0, total_v / 1073741824.0);
 
-        // Benchmark multimodal prompt decode across 1K, 128K, 256K, 384K (e.g. image + long doc)
         const int test_ctxs[] = {1024, 131072, 262144, 393216};
         std::printf("========================================================================================\n");
         std::printf("%-10s | %-11s | %-11s | %-11s | %-12s | %-12s\n",
@@ -242,5 +141,21 @@ int main(int argc, char** argv) {
         std::printf("--------------------------------------------------------------------------------\n");
         return 0;
     }
-    return run_http_server(port, engine, tokenizer);
+
+    HttpApiServer server(engine, tokenizer, srv_cfg);
+    int bound = server.start_listening();
+    if (bound < 0) return 1;
+
+    std::printf("Qwen4-HIP OpenAI-compatible server listening on http://%s:%d\n",
+                srv_cfg.host.c_str(), bound);
+    std::printf("Features: PrefixCache=%s (%zu slots) | HIPGraph=%s | BatchedM4Prefill=%s | KeepAlive+SSE\n",
+                srv_cfg.use_prefix_cache ? "ON" : "OFF", prefix_cache_slots,
+                srv_cfg.use_hip_graph ? "ON" : "OFF",
+                srv_cfg.use_batched_prefill ? "ON" : "OFF");
+    std::printf("Endpoints: GET /health | GET /v1/models | GET /v1/metrics | "
+                "POST /v1/chat/completions | POST /v1/completions\n");
+    std::fflush(stdout);
+
+    server.serve_forever();
+    return 0;
 }

@@ -124,10 +124,14 @@ void kv_cache_append_int4_batch_kernel(
     Int4Group32* __restrict__ k_pages,
     Int4Group32* __restrict__ v_pages,
     int start_pos,
+    const QsaStepMeta* __restrict__ step_meta,
     int num_kv_heads,
     int head_dim,
     int page_tokens)
 {
+    if (step_meta != nullptr) {
+        start_pos = step_meta->start_pos;
+    }
     // 1 Wave32 per (kv_head, group32), grid.y = M.
     const int m = blockIdx.y;
     const int groups_per_head = head_dim >> 5;
@@ -426,6 +430,7 @@ void qsa_sparse_flash_split_gqa8_kernel(
     const int32_t* __restrict__ selected_blocks,
     int num_selected,
     int start_seq_len,
+    const QsaStepMeta* __restrict__ step_meta,
     float* __restrict__ split_o_batch,            // [M, num_q_heads, num_splits, 256]
     float* __restrict__ split_ml_batch,           // [M, num_q_heads, num_splits, 2]
     int num_q_heads,
@@ -433,6 +438,10 @@ void qsa_sparse_flash_split_gqa8_kernel(
     int page_tokens_rt,
     int num_splits)
 {
+    if (step_meta != nullptr) {
+        num_selected  = step_meta->num_selected;
+        start_seq_len = step_meta->start_seq_len;
+    }
     const int hkv = blockIdx.x;
     const int sp  = blockIdx.y;
     const int warp_id = threadIdx.x >> 5;  // 0..15
@@ -774,6 +783,7 @@ void qsa_sparse_flash_split_generic_kernel(
     const int32_t* __restrict__ selected_blocks,
     int num_selected,
     int start_seq_len,
+    const QsaStepMeta* __restrict__ step_meta,
     float* __restrict__ split_o_batch,
     float* __restrict__ split_ml_batch,
     int num_q_heads,
@@ -782,6 +792,10 @@ void qsa_sparse_flash_split_generic_kernel(
     int compress_ratio,
     int num_splits)
 {
+    if (step_meta != nullptr) {
+        num_selected  = step_meta->num_selected;
+        start_seq_len = step_meta->start_seq_len;
+    }
     const int m = blockIdx.z;
     const int hq = blockIdx.x;
     const int sp = blockIdx.y;
@@ -1026,13 +1040,16 @@ void qsa_sparse_flash_decode_int4(
         num_selected, seq_len, 1, d_split_o, d_split_ml, d_out, cfg, num_splits, stream);
 }
 
-void kv_cache_append_int4_batch(
+namespace {
+
+void launch_kv_cache_append_impl(
     const __half* d_k,
     const __half* d_v,
     const int32_t* d_page_table,
     Int4Group32* d_k_pages,
     Int4Group32* d_v_pages,
     int start_pos,
+    const QsaStepMeta* d_meta,
     int M,
     const QsaConfig& cfg,
     hipStream_t stream)
@@ -1041,12 +1058,12 @@ void kv_cache_append_int4_batch(
     const int total_waves = cfg.num_kv_heads * (cfg.head_dim >> 5);
     const int blocks = (total_waves + 7) >> 3;
     kv_cache_append_int4_batch_kernel<<<dim3(blocks, M), dim3(256), 0, stream>>>(
-        d_k, d_v, d_page_table, d_k_pages, d_v_pages, start_pos,
+        d_k, d_v, d_page_table, d_k_pages, d_v_pages, start_pos, d_meta,
         cfg.num_kv_heads, cfg.head_dim, cfg.page_tokens);
     HIP_CHECK(hipGetLastError());
 }
 
-void qsa_sparse_flash_decode_int4_batch(
+void launch_qsa_sparse_flash_impl(
     const __half* d_q,
     const int32_t* d_page_table,
     const Int4Group32* d_k_pages,
@@ -1054,6 +1071,7 @@ void qsa_sparse_flash_decode_int4_batch(
     const int32_t* d_selected_blocks,
     int num_selected,
     int start_seq_len,
+    const QsaStepMeta* d_meta,
     int M,
     float* d_split_o,
     float* d_split_ml,
@@ -1075,25 +1093,25 @@ void qsa_sparse_flash_decode_int4_batch(
                 case 1:
                     qsa_sparse_flash_split_gqa8_kernel<1, PT><<<grid, block, 0, stream>>>(
                         d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-                        num_selected, start_seq_len, d_split_o, d_split_ml,
+                        num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
                 case 2:
                     qsa_sparse_flash_split_gqa8_kernel<2, PT><<<grid, block, 0, stream>>>(
                         d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-                        num_selected, start_seq_len, d_split_o, d_split_ml,
+                        num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
                 case 3:
                     qsa_sparse_flash_split_gqa8_kernel<3, PT><<<grid, block, 0, stream>>>(
                         d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-                        num_selected, start_seq_len, d_split_o, d_split_ml,
+                        num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
                 case 4:
                     qsa_sparse_flash_split_gqa8_kernel<4, PT><<<grid, block, 0, stream>>>(
                         d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-                        num_selected, start_seq_len, d_split_o, d_split_ml,
+                        num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
                         cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits);
                     break;
             }
@@ -1106,7 +1124,7 @@ void qsa_sparse_flash_decode_int4_batch(
     } else {
         qsa_sparse_flash_split_generic_kernel<<<dim3(cfg.num_q_heads, num_splits, M), dim3(32), 0, stream>>>(
             d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
-            num_selected, start_seq_len, d_split_o, d_split_ml,
+            num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
             cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens,
             cfg.indexer_compress_ratio, num_splits);
     }
@@ -1114,6 +1132,79 @@ void qsa_sparse_flash_decode_int4_batch(
     qsa_sparse_flash_merge_kernel<<<dim3(cfg.num_q_heads, M), dim3(256), 0, stream>>>(
         d_split_o, d_split_ml, d_out, cfg.num_q_heads, num_splits);
     HIP_CHECK(hipGetLastError());
+}
+
+}  // namespace
+
+void kv_cache_append_int4_batch(
+    const __half* d_k,
+    const __half* d_v,
+    const int32_t* d_page_table,
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    int start_pos,
+    int M,
+    const QsaConfig& cfg,
+    hipStream_t stream)
+{
+    launch_kv_cache_append_impl(d_k, d_v, d_page_table, d_k_pages, d_v_pages,
+                                start_pos, nullptr, M, cfg, stream);
+}
+
+void kv_cache_append_int4_batch_devpos(
+    const __half* d_k,
+    const __half* d_v,
+    const int32_t* d_page_table,
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    const QsaStepMeta* d_meta,
+    int M,
+    const QsaConfig& cfg,
+    hipStream_t stream)
+{
+    launch_kv_cache_append_impl(d_k, d_v, d_page_table, d_k_pages, d_v_pages,
+                                0, d_meta, M, cfg, stream);
+}
+
+void qsa_sparse_flash_decode_int4_batch(
+    const __half* d_q,
+    const int32_t* d_page_table,
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    const int32_t* d_selected_blocks,
+    int num_selected,
+    int start_seq_len,
+    int M,
+    float* d_split_o,
+    float* d_split_ml,
+    __half* d_out,
+    const QsaConfig& cfg,
+    int num_splits,
+    hipStream_t stream)
+{
+    launch_qsa_sparse_flash_impl(d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                                 num_selected, start_seq_len, nullptr, M, d_split_o, d_split_ml,
+                                 d_out, cfg, num_splits, stream);
+}
+
+void qsa_sparse_flash_decode_int4_batch_devpos(
+    const __half* d_q,
+    const int32_t* d_page_table,
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    const int32_t* d_selected_blocks,
+    const QsaStepMeta* d_meta,
+    int M,
+    float* d_split_o,
+    float* d_split_ml,
+    __half* d_out,
+    const QsaConfig& cfg,
+    int num_splits,
+    hipStream_t stream)
+{
+    launch_qsa_sparse_flash_impl(d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                                 0, 0, d_meta, M, d_split_o, d_split_ml,
+                                 d_out, cfg, num_splits, stream);
 }
 
 }  // namespace qwen4

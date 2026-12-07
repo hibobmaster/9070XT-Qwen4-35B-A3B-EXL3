@@ -10,7 +10,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 namespace qwen4 {
@@ -19,7 +18,7 @@ struct EngramConfig {
     int ngram_size = 3;
     int heads_per_ngram = 8;
     int embed_dim = 2048;                       // 4096 bytes per row (exact 4 KiB NVMe page!)
-    size_t lru_cache_bytes = 8ULL << 30;        // 8 GiB Zipfian LRU cache on 22 GiB RAM host
+    size_t lru_cache_bytes = 8ULL << 30;        // 8 GiB Zipfian S3-FIFO cache on 22 GiB RAM host
     int uring_queue_depth = 64;
     bool use_o_direct = true;
 };
@@ -28,7 +27,77 @@ struct EngramStats {
     uint64_t lookups = 0;
     uint64_t cache_hits = 0;
     uint64_t nvme_reads = 0;
+    uint64_t ghost_hits = 0;
+    uint64_t small_promotions = 0;
     double total_nvme_us = 0.0;
+
+    double hit_rate() const {
+        return lookups ? (100.0 * static_cast<double>(cache_hits) / static_cast<double>(lookups)) : 0.0;
+    }
+};
+
+// Zero-allocation flat open-addressing hash map (uint64_t -> uint32_t) with backward-shift deletion.
+// Eliminates per-entry heap allocations and pointer chasing of std::unordered_map at 2M+ rows.
+class FlatKeyMap {
+public:
+    static constexpr uint64_t kEmptyKey = UINT64_MAX;
+    static constexpr uint32_t kNotFound = UINT32_MAX;
+
+    void init(size_t max_entries);
+    void clear();
+
+    uint32_t find(uint64_t key) const;
+    void insert(uint64_t key, uint32_t value);
+    bool erase(uint64_t key);
+    size_t size() const { return size_; }
+
+private:
+    static inline uint64_t hash_key(uint64_t x) {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        return x ^ (x >> 33);
+    }
+
+    std::vector<uint64_t> keys_;
+    std::vector<uint32_t> vals_;
+    size_t mask_ = 0;
+    size_t size_ = 0;
+};
+
+// Fixed-capacity circular FIFO queue (zero heap allocations on push/pop).
+template <typename T>
+class RingQueue {
+public:
+    void init(size_t capacity) {
+        cap_ = capacity;
+        buf_.resize(capacity + 1);
+        head_ = tail_ = count_ = 0;
+    }
+    void clear() { head_ = tail_ = count_ = 0; }
+    bool empty() const { return count_ == 0; }
+    size_t size() const { return count_; }
+    size_t capacity() const { return cap_; }
+
+    void push_back(T v) {
+        buf_[tail_] = v;
+        if (++tail_ == buf_.size()) tail_ = 0;
+        ++count_;
+    }
+    T pop_front() {
+        T v = buf_[head_];
+        if (++head_ == buf_.size()) head_ = 0;
+        --count_;
+        return v;
+    }
+
+private:
+    std::vector<T> buf_;
+    size_t cap_ = 0;
+    size_t head_ = 0;
+    size_t tail_ = 0;
+    size_t count_ = 0;
 };
 
 // Zero-dependency Linux io_uring batch reader for 4 KiB-aligned NVMe random reads.
@@ -76,11 +145,14 @@ private:
 };
 
 // Tiered Engram (PLE) store:
-//   Tier 1: Bounded 4 KiB-aligned Clock/LRU RAM cache (up to 8 GiB = 2M rows)
-//   Tier 2: Batched Linux io_uring O_DIRECT reads from NVMe
-//   Tier 3: AVX2 row gather -> HIP pinned host staging -> async PCIe 5.0 x16 DMA to GPU
+//   Tier 1: Bounded 4 KiB-aligned S3-FIFO scan-resistant RAM cache (up to 8 GiB = 2M rows)
+//           with zero-allocation open-addressing hash map (10% Small + 90% Main + Ghost queue)
+//   Tier 2: Batched Linux io_uring O_DIRECT reads from NVMe (deduplicated across M tokens)
+//   Tier 3: AVX2 + F16C row gather -> HIP pinned host staging -> async PCIe 5.0 x16 DMA to GPU
 class TieredEngramStore {
 public:
+    static constexpr int kMaxBatchM = 4;
+
     TieredEngramStore() = default;
     ~TieredEngramStore();
     TieredEngramStore(const TieredEngramStore&) = delete;
@@ -94,21 +166,35 @@ public:
     void hash_ngrams(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
                      uint64_t* out_rows, int& out_count) const;
 
-    // Synchronous gather + AVX2 sum into pinned host staging buffer [2048] FP16.
+    // Synchronous gather + AVX2/F16C sum into pinned host staging buffer [2048] FP16.
     void gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16);
 
-    // Kick off asynchronous prefetch + AVX2 gather + PCIe 5.0 DMA to d_gpu_dst [2048] FP16.
-    // Call at t=0 (before Layer 0) so data arrives before Layer 2!
+    // Synchronous batched gather for M in [1..4] tokens (single deduplicated io_uring batch!).
+    void gather_batch_to_host(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+                              int M, __half* dst_fp16);
+
+    // Kick off asynchronous single-token prefetch + AVX2/F16C gather + PCIe 5.0 DMA to d_gpu_dst [2048] FP16.
+    // Call at t=0 (before Layer 0) so data arrives before Layer 1 PLE!
     void prefetch_async(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
                         __half* d_gpu_dst, hipStream_t dma_stream, hipEvent_t ready_event);
+
+    // Kick off asynchronous batched M-token (M in [1..4]) prefetch + PCIe 5.0 DMA to d_gpu_dst [M, 2048] FP16.
+    void prefetch_batch_async(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+                              int M, __half* d_gpu_dst, hipStream_t dma_stream, hipEvent_t ready_event);
 
     // Wait for the CPU worker to finish submitting the async DMA (before hipStreamWaitEvent).
     void wait_prefetch_submitted();
 
     EngramStats stats() const { return stats_; }
+    void reset_stats() { stats_ = {}; }
 
 private:
     void worker_loop();
+    void push_ghost(uint64_t key);
+    void evict_small();
+    void evict_main();
+    uint32_t allocate_slot_s3fifo(uint64_t key);
+    void sum_rows_avx2_f16c(const uint16_t* const* row_ptrs, int count, __half* dst_fp16) const;
 
     EngramConfig cfg_{};
     uint64_t total_rows_ = 0;
@@ -116,17 +202,27 @@ private:
 
     UringBatchReader reader_;
 
-    // Pre-allocated 4 KiB-aligned LRU slab + clock-eviction table
+    // Pre-allocated 4 KiB-aligned S3-FIFO slab + zero-malloc open-addressing hash map
     size_t cache_capacity_rows_ = 0;
+    size_t small_cap_ = 0;
+    size_t main_cap_ = 0;
+    size_t ghost_cap_ = 0;
     uint8_t* cache_slab_ = nullptr;
-    std::vector<uint64_t> slot_key_;
-    std::vector<uint8_t> slot_ref_;
-    std::unordered_map<uint64_t, uint32_t> key_to_slot_;
-    size_t clock_hand_ = 0;
 
-    // Pinned host staging buffer for zero-copy PCIe 5.0 DMA
+    std::vector<uint64_t> slot_key_;
+    std::vector<uint8_t> slot_freq_;     // 2-bit saturating frequency counter (0..3)
+    std::vector<uint32_t> slot_epoch_;   // pins slots in-flight during current batch gather
+    uint32_t cur_epoch_ = 1;
+
+    FlatKeyMap key_to_slot_;
+    FlatKeyMap ghost_map_;
+    RingQueue<uint32_t> small_q_;
+    RingQueue<uint32_t> main_q_;
+    RingQueue<uint64_t> ghost_q_;
+    std::vector<uint32_t> free_slots_;
+
+    // Pinned host staging buffer for zero-copy PCIe 5.0 DMA (sized for kMaxBatchM * row_bytes_)
     __half* pinned_out_ = nullptr;
-    uint8_t* miss_scratch_ = nullptr;
 
     // Background worker thread
     std::thread worker_;
@@ -137,7 +233,10 @@ private:
     bool has_job_ = false;
     bool job_done_ = true;
 
-    int32_t job_t2_ = 0, job_t1_ = 0, job_t0_ = 0;
+    int job_M_ = 1;
+    int32_t job_t2_[kMaxBatchM] = {};
+    int32_t job_t1_[kMaxBatchM] = {};
+    int32_t job_t0_[kMaxBatchM] = {};
     __half* job_gpu_dst_ = nullptr;
     hipStream_t job_stream_ = nullptr;
     hipEvent_t job_event_ = nullptr;

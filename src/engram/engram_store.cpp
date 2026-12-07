@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +44,77 @@ inline __m256 bf16x8_to_f32x8(const uint16_t* ptr) {
 }
 
 }  // namespace
+
+// ============================================================================
+// FlatKeyMap (open addressing with backward-shift deletion, zero mallocs)
+// ============================================================================
+void FlatKeyMap::init(size_t max_entries) {
+    size_t cap = 64;
+    const size_t min_cap = std::max<size_t>(64, max_entries * 2);
+    while (cap < min_cap) cap <<= 1;
+    keys_.assign(cap, kEmptyKey);
+    vals_.assign(cap, kNotFound);
+    mask_ = cap - 1;
+    size_ = 0;
+}
+
+void FlatKeyMap::clear() {
+    std::fill(keys_.begin(), keys_.end(), kEmptyKey);
+    size_ = 0;
+}
+
+uint32_t FlatKeyMap::find(uint64_t key) const {
+    size_t idx = hash_key(key) & mask_;
+    while (true) {
+        uint64_t k = keys_[idx];
+        if (k == key) return vals_[idx];
+        if (k == kEmptyKey) return kNotFound;
+        idx = (idx + 1) & mask_;
+    }
+}
+
+void FlatKeyMap::insert(uint64_t key, uint32_t value) {
+    size_t idx = hash_key(key) & mask_;
+    while (true) {
+        uint64_t k = keys_[idx];
+        if (k == kEmptyKey) {
+            keys_[idx] = key;
+            vals_[idx] = value;
+            ++size_;
+            return;
+        }
+        if (k == key) {
+            vals_[idx] = value;
+            return;
+        }
+        idx = (idx + 1) & mask_;
+    }
+}
+
+bool FlatKeyMap::erase(uint64_t key) {
+    size_t idx = hash_key(key) & mask_;
+    while (true) {
+        uint64_t k = keys_[idx];
+        if (k == kEmptyKey) return false;
+        if (k == key) break;
+        idx = (idx + 1) & mask_;
+    }
+
+    size_t hole = idx;
+    size_t cur = (hole + 1) & mask_;
+    while (keys_[cur] != kEmptyKey) {
+        size_t home = hash_key(keys_[cur]) & mask_;
+        if (((hole - home) & mask_) < ((cur - home) & mask_)) {
+            keys_[hole] = keys_[cur];
+            vals_[hole] = vals_[cur];
+            hole = cur;
+        }
+        cur = (cur + 1) & mask_;
+    }
+    keys_[hole] = kEmptyKey;
+    --size_;
+    return true;
+}
 
 // ============================================================================
 // UringBatchReader
@@ -191,7 +263,7 @@ void UringBatchReader::read_batch(const ReadReq* reqs, int count) {
 }
 
 // ============================================================================
-// TieredEngramStore
+// TieredEngramStore (S3-FIFO + FlatKeyMap + AVX2/F16C + Batched io_uring)
 // ============================================================================
 TieredEngramStore::~TieredEngramStore() {
     {
@@ -203,7 +275,6 @@ TieredEngramStore::~TieredEngramStore() {
 
     if (pinned_out_) (void)hipHostFree(pinned_out_);
     if (cache_slab_) std::free(cache_slab_);
-    if (miss_scratch_) std::free(miss_scratch_);
 }
 
 void TieredEngramStore::init(
@@ -218,26 +289,153 @@ void TieredEngramStore::init(
     reader_.open(packed_engram_path, cfg_.uring_queue_depth, cfg_.use_o_direct);
 
     cache_capacity_rows_ = cfg_.lru_cache_bytes / row_bytes_;
-    if (cache_capacity_rows_ < 64) cache_capacity_rows_ = 64;
+    if (cache_capacity_rows_ < 128) cache_capacity_rows_ = 128;
+
+    // S3-FIFO partition: 10% Small queue (filters one-hit prompt scans), 90% Main queue, Ghost = Main
+    small_cap_ = std::max<size_t>(16, cache_capacity_rows_ / 10);
+    main_cap_  = cache_capacity_rows_ - small_cap_;
+    ghost_cap_ = main_cap_;
 
     if (posix_memalign(reinterpret_cast<void**>(&cache_slab_), 4096,
                        cache_capacity_rows_ * row_bytes_) != 0) {
-        throw std::runtime_error("TieredEngramStore: posix_memalign failed for LRU slab");
-    }
-    if (posix_memalign(reinterpret_cast<void**>(&miss_scratch_), 4096,
-                       64 * row_bytes_) != 0) {
-        throw std::runtime_error("TieredEngramStore: posix_memalign failed for miss scratch");
+        throw std::runtime_error("TieredEngramStore: posix_memalign failed for S3-FIFO slab");
     }
 
-    slot_key_.assign(cache_capacity_rows_, UINT64_MAX);
-    slot_ref_.assign(cache_capacity_rows_, 0);
-    key_to_slot_.reserve(cache_capacity_rows_);
+    slot_key_.assign(cache_capacity_rows_, FlatKeyMap::kEmptyKey);
+    slot_freq_.assign(cache_capacity_rows_, 0);
+    slot_epoch_.assign(cache_capacity_rows_, 0);
+    cur_epoch_ = 1;
 
-    HIP_CHECK(hipHostMalloc(&pinned_out_, row_bytes_, hipHostMallocDefault));
+    key_to_slot_.init(cache_capacity_rows_);
+    ghost_map_.init(ghost_cap_);
+    small_q_.init(cache_capacity_rows_);  // generous bound; logically capped at small_cap_
+    main_q_.init(cache_capacity_rows_);   // generous bound; logically capped at main_cap_
+    ghost_q_.init(ghost_cap_ + 1);
+
+    free_slots_.resize(cache_capacity_rows_);
+    for (size_t i = 0; i < cache_capacity_rows_; ++i) {
+        free_slots_[i] = static_cast<uint32_t>(cache_capacity_rows_ - 1 - i);
+    }
+
+    HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * row_bytes_,
+                            hipHostMallocDefault));
 
     stop_ = false;
     job_done_ = true;
     worker_ = std::thread(&TieredEngramStore::worker_loop, this);
+}
+
+void TieredEngramStore::push_ghost(uint64_t key) {
+    if (key == FlatKeyMap::kEmptyKey) return;
+    if (ghost_map_.find(key) != FlatKeyMap::kNotFound) return;
+    while (ghost_q_.size() >= ghost_cap_) {
+        uint64_t old = ghost_q_.pop_front();
+        ghost_map_.erase(old);
+    }
+    ghost_q_.push_back(key);
+    ghost_map_.insert(key, 1u);
+}
+
+void TieredEngramStore::evict_main() {
+    size_t visited = 0;
+    const size_t max_steps = main_q_.size() * 4 + 4;
+    while (!main_q_.empty() && visited < max_steps) {
+        ++visited;
+        uint32_t v = main_q_.pop_front();
+        if (slot_epoch_[v] == cur_epoch_) {
+            main_q_.push_back(v);
+            continue;
+        }
+        if (slot_freq_[v] > 0) {
+            slot_freq_[v] -= 1;
+            main_q_.push_back(v);
+        } else {
+            key_to_slot_.erase(slot_key_[v]);
+            slot_key_[v] = FlatKeyMap::kEmptyKey;
+            free_slots_.push_back(v);
+            return;
+        }
+    }
+}
+
+void TieredEngramStore::evict_small() {
+    size_t visited = 0;
+    const size_t limit = small_q_.size() + 1;
+    while (!small_q_.empty() && visited < limit) {
+        ++visited;
+        uint32_t v = small_q_.pop_front();
+        if (slot_epoch_[v] == cur_epoch_) {
+            small_q_.push_back(v);
+            continue;
+        }
+        if (slot_freq_[v] > 0) {
+            // Hit at least once in Small -> promote to scan-protected Main queue!
+            slot_freq_[v] = 0;
+            ++stats_.small_promotions;
+            if (main_q_.size() >= main_cap_) {
+                evict_main();
+            }
+            main_q_.push_back(v);
+            if (!free_slots_.empty()) {
+                return;
+            }
+        } else {
+            // One-hit wonder -> evict to Ghost (never pollutes Main!).
+            uint64_t old_key = slot_key_[v];
+            key_to_slot_.erase(old_key);
+            push_ghost(old_key);
+            slot_key_[v] = FlatKeyMap::kEmptyKey;
+            free_slots_.push_back(v);
+            return;
+        }
+    }
+}
+
+uint32_t TieredEngramStore::allocate_slot_s3fifo(uint64_t key) {
+    const bool in_ghost = ghost_map_.erase(key);
+    if (in_ghost) {
+        ++stats_.ghost_hits;
+        if (free_slots_.empty()) {
+            if (main_q_.size() >= main_cap_) {
+                evict_main();
+            }
+            if (free_slots_.empty()) {
+                evict_small();
+            }
+            if (free_slots_.empty()) {
+                evict_main();
+            }
+        }
+        uint32_t slot = free_slots_.back();
+        free_slots_.pop_back();
+        slot_key_[slot] = key;
+        slot_freq_[slot] = 0;
+        slot_epoch_[slot] = cur_epoch_;
+        key_to_slot_.insert(key, slot);
+        main_q_.push_back(slot);
+        return slot;
+    }
+
+    // Never evict while the cache still has unused slots!
+    if (free_slots_.empty()) {
+        if (small_q_.size() >= small_cap_) {
+            evict_small();
+        }
+        if (free_slots_.empty()) {
+            evict_main();
+        }
+        if (free_slots_.empty()) {
+            evict_small();
+        }
+    }
+    uint32_t slot = free_slots_.back();
+    free_slots_.pop_back();
+    slot_key_[slot] = key;
+    slot_freq_[slot] = 0;
+    slot_epoch_[slot] = cur_epoch_;
+    key_to_slot_.insert(key, slot);
+    small_q_.push_back(slot);
+    return slot;
 }
 
 void TieredEngramStore::hash_ngrams(
@@ -259,56 +457,9 @@ void TieredEngramStore::hash_ngrams(
     }
 }
 
-void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16) {
-    const uint16_t* row_ptrs[32];
-    UringBatchReader::ReadReq miss_reqs[32];
-    int miss_slot_idx[32];
-    int miss_pos_in_call[32];
-    int n_miss = 0;
-
-    for (int i = 0; i < count; ++i) {
-        ++stats_.lookups;
-        uint64_t key = row_ids[i];
-        auto it = key_to_slot_.find(key);
-        if (it != key_to_slot_.end()) {
-            ++stats_.cache_hits;
-            uint32_t slot = it->second;
-            slot_ref_[slot] = 1;
-            row_ptrs[i] = reinterpret_cast<const uint16_t*>(cache_slab_ + static_cast<size_t>(slot) * row_bytes_);
-        } else {
-            // Clock eviction to acquire a 4 KiB-aligned cache slot directly as io_uring destination!
-            while (slot_ref_[clock_hand_] != 0) {
-                slot_ref_[clock_hand_] = 0;
-                clock_hand_ = (clock_hand_ + 1) % cache_capacity_rows_;
-            }
-            uint32_t victim = static_cast<uint32_t>(clock_hand_);
-            clock_hand_ = (clock_hand_ + 1) % cache_capacity_rows_;
-
-            if (slot_key_[victim] != UINT64_MAX) {
-                key_to_slot_.erase(slot_key_[victim]);
-            }
-            slot_key_[victim] = key;
-            slot_ref_[victim] = 1;
-            key_to_slot_.emplace(key, victim);
-
-            uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(victim) * row_bytes_;
-            row_ptrs[i] = reinterpret_cast<const uint16_t*>(dst_slot);
-            miss_reqs[n_miss] = {key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
-            miss_slot_idx[n_miss] = static_cast<int>(victim);
-            miss_pos_in_call[n_miss] = i;
-            ++n_miss;
-        }
-    }
-
-    if (n_miss > 0) {
-        auto t0 = std::chrono::steady_clock::now();
-        reader_.read_batch(miss_reqs, n_miss);
-        auto t1 = std::chrono::steady_clock::now();
-        stats_.nvme_reads += static_cast<uint64_t>(n_miss);
-        stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
-    }
-
-    // AVX2 sum of all `count` BF16 rows -> FP16 output vector (2048 dims)
+void TieredEngramStore::sum_rows_avx2_f16c(
+    const uint16_t* const* row_ptrs, int count, __half* dst_fp16) const
+{
     const int D = cfg_.embed_dim;
     const float inv_count = 1.0f / static_cast<float>(count);
     const __m256 v_scale = _mm256_set1_ps(inv_count);
@@ -320,25 +471,134 @@ void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, 
             acc = _mm256_add_ps(acc, bf16x8_to_f32x8(row_ptrs[i] + d));
         }
         acc = _mm256_mul_ps(acc, v_scale);
+#ifdef __F16C__
+        __m128i fp16x8 = _mm256_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_u16 + d), fp16x8);
+#else
         alignas(32) float tmp[8];
         _mm256_store_ps(tmp, acc);
         for (int j = 0; j < 8; ++j) {
             out_u16[d + j] = f32_to_fp16_bits(tmp[j]);
         }
+#endif
     }
-    (void)miss_slot_idx;
-    (void)miss_pos_in_call;
+}
+
+void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16) {
+    const uint16_t* row_ptrs[32];
+    UringBatchReader::ReadReq miss_reqs[32];
+    int n_miss = 0;
+
+    if (++cur_epoch_ == 0) {
+        std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+        cur_epoch_ = 1;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        ++stats_.lookups;
+        uint64_t key = row_ids[i];
+        uint32_t slot = key_to_slot_.find(key);
+        if (slot != FlatKeyMap::kNotFound) {
+            ++stats_.cache_hits;
+            if (slot_freq_[slot] < 3) ++slot_freq_[slot];
+            slot_epoch_[slot] = cur_epoch_;
+            row_ptrs[i] = reinterpret_cast<const uint16_t*>(cache_slab_ + static_cast<size_t>(slot) * row_bytes_);
+        } else {
+            uint32_t new_slot = allocate_slot_s3fifo(key);
+            uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
+            row_ptrs[i] = reinterpret_cast<const uint16_t*>(dst_slot);
+            miss_reqs[n_miss++] = {key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
+        }
+    }
+
+    if (n_miss > 0) {
+        auto t0 = std::chrono::steady_clock::now();
+        reader_.read_batch(miss_reqs, n_miss);
+        auto t1 = std::chrono::steady_clock::now();
+        stats_.nvme_reads += static_cast<uint64_t>(n_miss);
+        stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+
+    sum_rows_avx2_f16c(row_ptrs, count, dst_fp16);
+}
+
+void TieredEngramStore::gather_batch_to_host(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, __half* dst_fp16)
+{
+    if (M <= 0) return;
+    if (M > kMaxBatchM) M = kMaxBatchM;
+
+    constexpr int kMaxHeads = 32;
+    uint64_t all_rows[kMaxBatchM][kMaxHeads];
+    const uint16_t* all_ptrs[kMaxBatchM][kMaxHeads];
+    int counts[kMaxBatchM] = {};
+    UringBatchReader::ReadReq miss_reqs[kMaxBatchM * kMaxHeads];
+    int n_miss = 0;
+
+    if (++cur_epoch_ == 0) {
+        std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+        cur_epoch_ = 1;
+    }
+
+    for (int m = 0; m < M; ++m) {
+        hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], all_rows[m], counts[m]);
+        for (int i = 0; i < counts[m]; ++i) {
+            ++stats_.lookups;
+            uint64_t key = all_rows[m][i];
+            uint32_t slot = key_to_slot_.find(key);
+            if (slot != FlatKeyMap::kNotFound) {
+                ++stats_.cache_hits;
+                if (slot_freq_[slot] < 3) ++slot_freq_[slot];
+                slot_epoch_[slot] = cur_epoch_;
+                all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(
+                    cache_slab_ + static_cast<size_t>(slot) * row_bytes_);
+            } else {
+                // Inserting immediately into key_to_slot_ automatically deduplicates
+                // identical n-gram misses across all M tokens in the batch!
+                uint32_t new_slot = allocate_slot_s3fifo(key);
+                uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
+                all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(dst_slot);
+                miss_reqs[n_miss++] = {key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
+            }
+        }
+    }
+
+    if (n_miss > 0) {
+        auto t0 = std::chrono::steady_clock::now();
+        reader_.read_batch(miss_reqs, n_miss);
+        auto t1 = std::chrono::steady_clock::now();
+        stats_.nvme_reads += static_cast<uint64_t>(n_miss);
+        stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+
+    for (int m = 0; m < M; ++m) {
+        sum_rows_avx2_f16c(all_ptrs[m], counts[m],
+                           dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
+    }
 }
 
 void TieredEngramStore::prefetch_async(
     int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
     __half* d_gpu_dst, hipStream_t dma_stream, hipEvent_t ready_event)
 {
+    prefetch_batch_async(&tok_m2, &tok_m1, &tok_cur, 1, d_gpu_dst, dma_stream, ready_event);
+}
+
+void TieredEngramStore::prefetch_batch_async(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, __half* d_gpu_dst, hipStream_t dma_stream, hipEvent_t ready_event)
+{
+    if (M <= 0) return;
+    if (M > kMaxBatchM) M = kMaxBatchM;
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [&] { return job_done_; });
-    job_t2_ = tok_m2;
-    job_t1_ = tok_m1;
-    job_t0_ = tok_cur;
+    job_M_ = M;
+    for (int m = 0; m < M; ++m) {
+        job_t2_[m] = tok_m2[m];
+        job_t1_[m] = tok_m1[m];
+        job_t0_[m] = tok_cur[m];
+    }
     job_gpu_dst_ = d_gpu_dst;
     job_stream_ = dma_stream;
     job_event_ = ready_event;
@@ -355,7 +615,8 @@ void TieredEngramStore::wait_prefetch_submitted() {
 
 void TieredEngramStore::worker_loop() {
     while (true) {
-        int32_t t2, t1, t0;
+        int M = 1;
+        int32_t t2[kMaxBatchM], t1[kMaxBatchM], t0[kMaxBatchM];
         __half* dst = nullptr;
         hipStream_t stream = nullptr;
         hipEvent_t ev = nullptr;
@@ -363,18 +624,21 @@ void TieredEngramStore::worker_loop() {
             std::unique_lock<std::mutex> lk(mu_);
             cv_req_.wait(lk, [&] { return stop_ || has_job_; });
             if (stop_) return;
-            t2 = job_t2_; t1 = job_t1_; t0 = job_t0_;
+            M = job_M_;
+            for (int m = 0; m < M; ++m) {
+                t2[m] = job_t2_[m];
+                t1[m] = job_t1_[m];
+                t0[m] = job_t0_[m];
+            }
             dst = job_gpu_dst_; stream = job_stream_; ev = job_event_;
             has_job_ = false;
         }
 
-        uint64_t rows[32];
-        int count = 0;
-        hash_ngrams(t2, t1, t0, rows, count);
-        gather_rows_to_host(rows, count, pinned_out_);
+        gather_batch_to_host(t2, t1, t0, M, pinned_out_);
 
-        // Async 4 KiB DMA over PCIe 5.0 x16 (<1 us) + signal Layer 2 event
-        HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, row_bytes_, hipMemcpyHostToDevice, stream));
+        // Async 4..16 KiB DMA over PCIe 5.0 x16 (<1 us) + signal Layer 1 PLE event
+        HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, static_cast<size_t>(M) * row_bytes_,
+                                 hipMemcpyHostToDevice, stream));
         if (ev) HIP_CHECK(hipEventRecord(ev, stream));
 
         {
