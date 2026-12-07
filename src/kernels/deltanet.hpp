@@ -89,6 +89,9 @@ void deltanet_recurrent_decode_batch(
     __half* d_out,               // [M, 4096]
     int M,
     const DeltaNetConfig& cfg,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    float* d_qk_norm_scratch = nullptr,  // optional [M * num_k_heads * 256] FP32 for M > 4 parallel prefill
+    float* d_o_scratch = nullptr,        // optional [M * num_v_heads * 128] FP32 for M > 4 parallel prefill
+    float* d_ab_scratch = nullptr);      // optional [M * num_v_heads * 2]   FP32 for M > 4 parallel prefill
 
 }  // namespace qwen4

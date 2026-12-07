@@ -11,10 +11,10 @@ namespace qwen4 {
 
 struct PrefixCacheConfig {
     bool enabled = true;
-    size_t max_snapshots = 8;           // Max pinned-host recurrent state snapshots (~61.5 MiB each)
-    size_t checkpoint_interval = 256;   // Periodic checkpoint spacing during long prefills (tokens)
-    size_t min_prefix_tokens = 8;       // Minimum prefix length worth snapshotting
-    bool preallocate_pinned = true;     // Pre-pin snapshot slots at init (zero hipHostMalloc on API hot path)
+    size_t max_snapshots = 24;          // Max pinned-host recurrent state snapshots (~61.5 MiB each)
+    size_t checkpoint_interval = 512;   // Periodic checkpoint spacing during long prefills (tokens)
+    size_t min_prefix_tokens = 6;       // Minimum prefix length worth snapshotting
+    bool preallocate_pinned = false;    // Lazily allocate & pool pinned buffers on demand
 };
 
 struct PrefixCacheStats {
@@ -23,6 +23,8 @@ struct PrefixCacheStats {
     uint64_t tier0_live_hits = 0;
     uint64_t tier1_snapshot_hits = 0;
     uint64_t exact_prompt_hits = 0;
+    uint64_t continuation_replays = 0;
+    uint64_t effort_switch_hits = 0;    // Mid-conversation thinking-level switches that hit cache!
     uint64_t total_prompt_tokens = 0;
     uint64_t total_cached_tokens = 0;
     uint64_t snapshots_saved = 0;
@@ -46,19 +48,37 @@ struct PrefixCacheStats {
 struct PrefixMatchResult {
     enum class Tier { None, Tier0LiveGpu, Tier1Snapshot };
     Tier tier = Tier::None;
-    size_t matched_tokens = 0;
+    size_t matched_tokens = 0;          // Matched tokens in effective (possibly spliced) prompt
+    size_t logical_cached_tokens = 0;   // Matched tokens reported against caller's logical prompt
     int snapshot_index = -1;
     bool has_next_tok = false;
     int32_t next_tok = -1;
+    bool effort_spliced = false;
+    int target_effort_code = -1;        // -1=unchanged/none, 0=off, 1=low, 2=high, 3=xhigh
+    bool root_was_off = false;
+
+    // Optional lossless deterministic greedy continuation replay (when temp == 0 && penalties == off)
+    std::vector<int32_t> replay_tokens;
+    bool replay_complete = false;       // True if replay hit EOS/im_end or covers full generation
+};
+
+struct ReconciledPrompt {
+    std::vector<int32_t> effective_ids; // Spliced GPU token sequence matching cached prefix
+    size_t logical_cached_tokens = 0;   // Number of caller prompt_ids covered by cached prefix
+    bool effort_spliced = false;
+    int target_effort_code = -1;
+    bool root_was_off = false;
 };
 
 // Hybrid Prefix Cache for Qwen4-35B-A3B (30 Gated DeltaNet + 10 QSA Full-Attn INT4 Paged KV + PLE):
 //   - Manages physical VRAM KV pages with refcounting & Copy-on-Write (CoW) for non-page-aligned boundaries.
-//   - Tier 0 (Live GPU): 0-ms hit when next API call extends the currently resident GPU sequence.
-//   - Tier 1 (Pinned Host RAM): ~1.5 ms PCIe 5.0 x16 DMA restore of the 61.5 MiB contiguous recurrent state
-//     slab (30 DeltaNet states + 30 conv states + 1 PLE conv state), while full-attention INT4 KV pages remain
-//     zero-copy resident in VRAM!
-//   - Priority-aware LRU eviction protects hot shared system prompts / message boundaries from one-off scans.
+//   - Tier 0 (Live GPU): 0-ms hit when next API call extends or replays the resident GPU sequence.
+//   - Tier 1 (Pinned Host RAM): ~1.2 ms PCIe 5.0 x16 DMA restore of the 61.5 MiB contiguous recurrent state
+//     slab (30 DeltaNet states + 30 conv states + 1 PLE conv state + 10 QSA tails), while full-attention
+//     INT4 KV pages remain zero-copy resident in VRAM!
+//   - Effort-Invariant Canonical Reconciler: changing thinking level (off/low/high/xhigh) in mid-conversation
+//     splices cleanly onto the cached conversation state without invalidating prior turns!
+//   - Lossless Deterministic Continuation Cache: instant replay of cached greedy continuations.
 class HybridPrefixCache {
 public:
     HybridPrefixCache() = default;
@@ -80,18 +100,23 @@ public:
     bool is_enabled() const { return cfg_.enabled && max_kv_pages_ > 0; }
     const PrefixCacheConfig& config() const { return cfg_; }
 
+    // Reconcile incoming prompt_ids against cached conversation states so mid-conversation
+    // thinking-level changes (off <-> low <-> high <-> xhigh) splice onto the cached GPU token
+    // prefix without breaking the cache. If no effort splice improves match length, returns
+    // prompt_ids unchanged.
+    ReconciledPrompt reconcile_thinking_effort(const std::vector<int32_t>& prompt_ids) const;
+
     // Find longest cached prefix matching prompt_ids.
     // If allow_exact_match is true and a cached state has a valid greedy next_tok at prompt_ids.size(),
     // matches all prompt_ids.size() tokens (0 prefill tokens!).
-    PrefixMatchResult lookup(const std::vector<int32_t>& prompt_ids, bool allow_exact_match = true) const;
+    // If allow_continuation_replay is true, also populates lossless greedy continuation tokens if cached.
+    PrefixMatchResult lookup(const std::vector<int32_t>& prompt_ids,
+                             bool allow_exact_match = true,
+                             bool allow_continuation_replay = false) const;
 
     // Prepare GPU state + active page table for a new request starting from `match`.
-    //   - Tier0LiveGpu: 0-ms state restore (only CoW tail page if needed).
-    //   - Tier1Snapshot: 1 async PCIe 5.0 H2D DMA of recurrent slab + CoW tail page if needed.
-    //   - None: 1 async hipMemsetAsync zeroing recurrent slab + fresh page table.
-    // Uploads the resulting page table to `d_page_table` and returns the host page table length.
     void restore(const PrefixMatchResult& match,
-                 size_t prompt_len,
+                 size_t logical_prompt_len,
                  void* d_recurrent_slab,
                  int32_t* d_page_table,
                  hipStream_t stream);
@@ -101,19 +126,29 @@ public:
     void ensure_active_pages(int needed_pages, int32_t* d_page_table, hipStream_t stream);
 
     // Save a Tier 1 pinned-host snapshot of the current GPU recurrent state + active KV pages
-    // at prefix `tokens[0..len-1]`. No-op if disabled or an equivalent snapshot already exists.
+    // at prefix `tokens[0..len-1]`.
     void save_snapshot(const int32_t* tokens,
                        size_t len,
                        const void* d_recurrent_slab,
                        bool is_priority_boundary,
                        bool has_next_tok,
                        int32_t next_tok,
-                       hipStream_t stream);
+                       hipStream_t stream,
+                       bool is_deterministic = false);
+
+    // Record lossless deterministic greedy continuation tokens for a prompt prefix.
+    void record_deterministic_continuation(const int32_t* prompt_tokens,
+                                           size_t prompt_len,
+                                           const std::vector<int32_t>& generated_tokens,
+                                           bool hit_stop_token);
 
     // Update Tier 0 live GPU sequence metadata after prefill / decode finishes.
-    void set_live_state(std::vector<int32_t> tokens, bool has_next_tok, int32_t next_tok);
+    void set_live_state(std::vector<int32_t> tokens,
+                        bool has_next_tok,
+                        int32_t next_tok,
+                        bool is_deterministic = false);
 
-    // Invalidate Tier 0 live state (e.g., after synthetic benchmark steps that mutate state directly).
+    // Invalidate Tier 0 live state.
     void invalidate_live_state();
 
     // Clear all cached snapshots and reset live state (frees all KV pages back to pool).
@@ -123,8 +158,17 @@ public:
     void reset_stats();
 
 private:
+    struct CanonicalSeq {
+        std::vector<int32_t> canon;         // Effort-stripped canonical tokens
+        std::vector<size_t> canon_to_raw;   // Size canon.size() + 1 -> raw token index
+        int last_effort_code = -1;          // -1=none, 0=off, 1=low, 2=high, 3=xhigh
+        int root_effort_code = -1;          // Effort code at token 0 if present
+        bool ends_with_closed_think = false;
+    };
+
     struct Snapshot {
         std::vector<int32_t> tokens;
+        CanonicalSeq canonical;
         std::vector<int32_t> phys_pages;   // refcounted physical KV pages covering tokens
         void* pinned_recurrent = nullptr;  // hipHostMalloc buffer of size recurrent_slab_bytes_
         uint64_t token_hash = 0;
@@ -133,10 +177,17 @@ private:
         bool is_priority_boundary = false;
         bool has_next_tok = false;
         int32_t next_tok = -1;
+        bool is_deterministic = false;
+        std::vector<int32_t> det_continuation;
+        bool det_hit_stop = false;
     };
 
+    static CanonicalSeq build_canonical(const int32_t* tokens, size_t len);
+    static void append_effort_directive_tokens(int effort_code, std::vector<int32_t>& out);
     static uint64_t hash_tokens(const int32_t* tokens, size_t len);
+
     int32_t alloc_phys_page();
+    void* alloc_pinned_recurrent_buf();
     void retain_pages(const std::vector<int32_t>& pages);
     void release_pages(const std::vector<int32_t>& pages);
     bool evict_one_snapshot(int protected_idx = -1);
@@ -158,9 +209,11 @@ private:
 
     // Tier 0: active/live GPU sequence state
     std::vector<int32_t> active_tokens_;
+    CanonicalSeq active_canonical_;
     std::vector<int32_t> active_pages_;
     bool active_has_next_tok_ = false;
     int32_t active_next_tok_ = -1;
+    bool active_is_deterministic_ = false;
 
     // Tier 1: pinned host snapshots + reusable pinned buffer pool
     std::vector<Snapshot> snapshots_;

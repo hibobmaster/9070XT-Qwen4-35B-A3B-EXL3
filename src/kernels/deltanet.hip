@@ -422,6 +422,179 @@ void deltanet_recurrent_decode_batch_kernel(
     for (int j = 0; j < 32; ++j) s_row[j] = r[j];
 }
 
+// ============================================================================
+// High-Occupancy Barrier-Free M-Token (M in 5..256+) DeltaNet Prefill Pipeline:
+//   Stage 1: Parallel Q/K L2-norm + alpha/beta prep across all (hk, m) [16 x M blocks]
+//   Stage 2: 256-block Wave32-Tiled Recurrence (16 VGPRs/thread for S, 0 barriers, 0 LDS!)
+//   Stage 3: Parallel Output RMSNorm + Z-Gate across all (hv, m) [32 x M blocks]
+// ============================================================================
+__global__ __launch_bounds__(128)
+void deltanet_prefill_prep_qkab_kernel(
+    const __half* __restrict__ qkv_conv,  // [M, 8192]
+    const __half* __restrict__ a,         // [M, num_v_heads]
+    const __half* __restrict__ b,         // [M, num_v_heads]
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ q_norm_out,       // [M, num_k_heads, 128]
+    float* __restrict__ k_norm_out,       // [M, num_k_heads, 128]
+    float2* __restrict__ ab_out,          // [M, num_v_heads]
+    int num_k_heads,
+    int num_v_heads)
+{
+    const int hk = blockIdx.x;
+    const int m  = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_warp_q[4];
+    __shared__ float s_warp_k[4];
+
+    const __half* qkv_m = qkv_conv + static_cast<size_t>(m) * 8192;
+    const float q_raw = __half2float(qkv_m[hk * 128 + tid]);
+    const float k_raw = __half2float(qkv_m[2048 + hk * 128 + tid]);
+
+    const float q_sq = warp_sum(q_raw * q_raw);
+    const float k_sq = warp_sum(k_raw * k_raw);
+    if (lane == 0) {
+        s_warp_q[warp] = q_sq;
+        s_warp_k[warp] = k_sq;
+    }
+    __syncthreads();
+
+    const float q_scale = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) + 1e-6f) * 0.08838834764831845f;
+    const float k_scale = rsqrtf((s_warp_k[0] + s_warp_k[1] + s_warp_k[2] + s_warp_k[3]) + 1e-6f);
+
+    const size_t qk_off = (static_cast<size_t>(m) * num_k_heads + hk) * 128 + tid;
+    q_norm_out[qk_off] = q_raw * q_scale;
+    k_norm_out[qk_off] = k_raw * k_scale;
+
+    if (hk == 0) {
+        for (int hv = tid; hv < num_v_heads; hv += 128) {
+            const size_t ab_idx = static_cast<size_t>(m) * num_v_heads + hv;
+            const float g = -expf(A_log[hv]) * softplus_f(__half2float(a[ab_idx]) + dt_bias[hv]);
+            const float alpha = expf(g);
+            const float beta  = 1.0f / (1.0f + expf(-__half2float(b[ab_idx])));
+            ab_out[ab_idx] = make_float2(alpha, beta);
+        }
+    }
+}
+
+__global__ __launch_bounds__(128)
+void deltanet_prefill_recurrent_tile16_kernel(
+    const __half* __restrict__ qkv_conv,  // [M, 8192]
+    const float* __restrict__ q_norm_in,  // [M, num_k_heads, 128]
+    const float* __restrict__ k_norm_in,  // [M, num_k_heads, 128]
+    const float2* __restrict__ ab_in,     // [M, num_v_heads]
+    float* __restrict__ state,            // [num_v_heads, 128, 128]
+    float* __restrict__ o_raw_out,        // [M, num_v_heads, 128]
+    int M,
+    int num_k_heads,
+    int num_v_heads)
+{
+    const int hv       = blockIdx.x;
+    const int row_tile = blockIdx.y;      // 0..7 (16 rows per block)
+    const int tid      = threadIdx.x;     // 0..127
+    const int hk       = (hv * num_k_heads) / num_v_heads;
+    const int row      = row_tile * 16 + (tid >> 3);  // 0..127
+    const int col_grp  = tid & 7;                     // 0..7 (16 cols = 4 float4s per lane)
+
+    float4* s_ptr = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + row) * 128) + col_grp * 4;
+    float4 r0 = s_ptr[0];
+    float4 r1 = s_ptr[1];
+    float4 r2 = s_ptr[2];
+    float4 r3 = s_ptr[3];
+
+    for (int m = 0; m < M; ++m) {
+        const float2 ab = ab_in[static_cast<size_t>(m) * num_v_heads + hv];
+        const float alpha = ab.x;
+        const float beta  = ab.y;
+        const float vi    = __half2float(qkv_conv[static_cast<size_t>(m) * 8192 + 4096 + hv * 128 + row]);
+
+        const size_t qk_base = (static_cast<size_t>(m) * num_k_heads + hk) * 128;
+        const float4* k4 = reinterpret_cast<const float4*>(k_norm_in + qk_base) + col_grp * 4;
+        const float4* q4 = reinterpret_cast<const float4*>(q_norm_in + qk_base) + col_grp * 4;
+        const float4 k0 = k4[0], k1 = k4[1], k2 = k4[2], k3 = k4[3];
+        const float4 q0 = q4[0], q1 = q4[1], q2 = q4[2], q3 = q4[3];
+
+        float pred = 0.0f;
+        pred = fmaf(r0.x, k0.x, pred); pred = fmaf(r0.y, k0.y, pred);
+        pred = fmaf(r0.z, k0.z, pred); pred = fmaf(r0.w, k0.w, pred);
+        pred = fmaf(r1.x, k1.x, pred); pred = fmaf(r1.y, k1.y, pred);
+        pred = fmaf(r1.z, k1.z, pred); pred = fmaf(r1.w, k1.w, pred);
+        pred = fmaf(r2.x, k2.x, pred); pred = fmaf(r2.y, k2.y, pred);
+        pred = fmaf(r2.z, k2.z, pred); pred = fmaf(r2.w, k2.w, pred);
+        pred = fmaf(r3.x, k3.x, pred); pred = fmaf(r3.y, k3.y, pred);
+        pred = fmaf(r3.z, k3.z, pred); pred = fmaf(r3.w, k3.w, pred);
+        pred += __shfl_xor(pred, 1, 32);
+        pred += __shfl_xor(pred, 2, 32);
+        pred += __shfl_xor(pred, 4, 32);
+
+        const float delta = beta * (vi - alpha * pred);
+
+        r0.x = fmaf(alpha, r0.x, delta * k0.x); r0.y = fmaf(alpha, r0.y, delta * k0.y);
+        r0.z = fmaf(alpha, r0.z, delta * k0.z); r0.w = fmaf(alpha, r0.w, delta * k0.w);
+        r1.x = fmaf(alpha, r1.x, delta * k1.x); r1.y = fmaf(alpha, r1.y, delta * k1.y);
+        r1.z = fmaf(alpha, r1.z, delta * k1.z); r1.w = fmaf(alpha, r1.w, delta * k1.w);
+        r2.x = fmaf(alpha, r2.x, delta * k2.x); r2.y = fmaf(alpha, r2.y, delta * k2.y);
+        r2.z = fmaf(alpha, r2.z, delta * k2.z); r2.w = fmaf(alpha, r2.w, delta * k2.w);
+        r3.x = fmaf(alpha, r3.x, delta * k3.x); r3.y = fmaf(alpha, r3.y, delta * k3.y);
+        r3.z = fmaf(alpha, r3.z, delta * k3.z); r3.w = fmaf(alpha, r3.w, delta * k3.w);
+
+        float o_val = 0.0f;
+        o_val = fmaf(r0.x, q0.x, o_val); o_val = fmaf(r0.y, q0.y, o_val);
+        o_val = fmaf(r0.z, q0.z, o_val); o_val = fmaf(r0.w, q0.w, o_val);
+        o_val = fmaf(r1.x, q1.x, o_val); o_val = fmaf(r1.y, q1.y, o_val);
+        o_val = fmaf(r1.z, q1.z, o_val); o_val = fmaf(r1.w, q1.w, o_val);
+        o_val = fmaf(r2.x, q2.x, o_val); o_val = fmaf(r2.y, q2.y, o_val);
+        o_val = fmaf(r2.z, q2.z, o_val); o_val = fmaf(r2.w, q2.w, o_val);
+        o_val = fmaf(r3.x, q3.x, o_val); o_val = fmaf(r3.y, q3.y, o_val);
+        o_val = fmaf(r3.z, q3.z, o_val); o_val = fmaf(r3.w, q3.w, o_val);
+        o_val += __shfl_xor(o_val, 1, 32);
+        o_val += __shfl_xor(o_val, 2, 32);
+        o_val += __shfl_xor(o_val, 4, 32);
+
+        if (col_grp == 0) {
+            o_raw_out[(static_cast<size_t>(m) * num_v_heads + hv) * 128 + row] = o_val;
+        }
+    }
+
+    s_ptr[0] = r0;
+    s_ptr[1] = r1;
+    s_ptr[2] = r2;
+    s_ptr[3] = r3;
+}
+
+__global__ __launch_bounds__(128)
+void deltanet_prefill_out_norm_gate_kernel(
+    const float* __restrict__ o_raw_in,   // [M, num_v_heads, 128]
+    const __half* __restrict__ z,         // [M, 4096]
+    const __half* __restrict__ norm_w,    // [128]
+    __half* __restrict__ out,             // [M, 4096]
+    int num_v_heads,
+    float rms_eps,
+    bool output_gate_sigmoid)
+{
+    const int hv   = blockIdx.x;
+    const int m    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_warp[4];
+    const float o_val = o_raw_in[(static_cast<size_t>(m) * num_v_heads + hv) * 128 + tid];
+    const float o_sq  = warp_sum(o_val * o_val);
+    if (lane == 0) s_warp[warp] = o_sq;
+    __syncthreads();
+
+    const float inv_rms = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) / 128.0f + rms_eps);
+    const float nw      = __half2float(norm_w[tid]);
+    const float zv      = __half2float(z[static_cast<size_t>(m) * 4096 + hv * 128 + tid]);
+    const float z_gate  = output_gate_sigmoid ? sigmoid_f(zv) : silu_f(zv);
+    out[static_cast<size_t>(m) * 4096 + hv * 128 + tid] =
+        __float2half_rn(o_val * inv_rms * nw * z_gate);
+}
+
 }  // namespace
 
 void deltanet_proj_ab_fp16(
@@ -484,8 +657,33 @@ void deltanet_recurrent_decode_batch(
     __half* d_out,
     int M,
     const DeltaNetConfig& cfg,
-    hipStream_t stream)
+    hipStream_t stream,
+    float* d_qk_norm_scratch,
+    float* d_o_scratch,
+    float* d_ab_scratch)
 {
+    if (M <= 0) return;
+    if (M > 4 && cfg.head_dim == 128 &&
+        d_qk_norm_scratch != nullptr && d_o_scratch != nullptr && d_ab_scratch != nullptr) {
+        float* d_q_norm = d_qk_norm_scratch;
+        float* d_k_norm = d_qk_norm_scratch + static_cast<size_t>(M) * cfg.num_k_heads * 128;
+        float2* d_ab    = reinterpret_cast<float2*>(d_ab_scratch);
+
+        deltanet_prefill_prep_qkab_kernel<<<dim3(cfg.num_k_heads, M), dim3(128), 0, stream>>>(
+            d_qkv_conv, d_a, d_b, d_A_log, d_dt_bias,
+            d_q_norm, d_k_norm, d_ab, cfg.num_k_heads, cfg.num_v_heads);
+
+        deltanet_prefill_recurrent_tile16_kernel<<<dim3(cfg.num_v_heads, 8), dim3(128), 0, stream>>>(
+            d_qkv_conv, d_q_norm, d_k_norm, d_ab,
+            d_state, d_o_scratch, M, cfg.num_k_heads, cfg.num_v_heads);
+
+        deltanet_prefill_out_norm_gate_kernel<<<dim3(cfg.num_v_heads, M), dim3(128), 0, stream>>>(
+            d_o_scratch, d_z, d_norm_w, d_out,
+            cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+
     deltanet_recurrent_decode_batch_kernel<<<dim3(cfg.num_v_heads), dim3(128), 0, stream>>>(
         d_qkv_conv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
         d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);

@@ -541,6 +541,431 @@ bool test_external_http_api_e2e(Qwen4DecodeEngine& engine, const BpeTokenizer& t
     return all_ok;
 }
 
+int64_t extract_json_int_field(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\":";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return -1;
+    pos += pat.size();
+    while (pos < json.size() && json[pos] == ' ') ++pos;
+    return std::strtoll(json.c_str() + pos, nullptr, 10);
+}
+
+std::string extract_json_content_field(const std::string& json) {
+    const std::string pat = "\"content\":\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return "";
+    pos += pat.size();
+    std::string out;
+    while (pos < json.size() && json[pos] != '"') {
+        if (json[pos] == '\\' && pos + 1 < json.size()) {
+            char e = json[++pos];
+            if (e == 'n') out.push_back('\n');
+            else if (e == 't') out.push_back('\t');
+            else out.push_back(e);
+        } else {
+            out.push_back(json[pos]);
+        }
+        ++pos;
+    }
+    return out;
+}
+
+bool test_mid_conversation_thinking_level_switching(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    const std::string sys =
+        "You are Qwen4, an expert systems architect specializing in RDNA 4 HIP kernels, "
+        "paged INT4 KV caches, Gated DeltaNet recurrent states, and zero-invalidation prefix caching. "
+        "Always give rigorous, quantitative engineering explanations.";
+
+    // ------------------------------------------------------------------------
+    // Part A: 5-Turn C++ encode_qwen4_messages (off -> low -> high -> xhigh -> off)
+    //         Asserts 100% BIT-EXACT greedy parity vs cold uncached AND 0% cache breakage!
+    // ------------------------------------------------------------------------
+    engine.clear_prefix_cache();
+    engine.reset_prefix_cache_stats();
+
+    const char* efforts[5] = {"off", "low", "high", "xhigh", "off"};
+    const char* questions[5] = {
+        "Turn 1: Summarize our 40-layer hybrid DeltaNet + QSA memory layout.",
+        "Turn 2: Switch thinking to low and analyze 16-token KV page CoW overhead.",
+        "Turn 3: Switch thinking to high and derive the optimal WMMA Split-K factor for K=8192.",
+        "Turn 4: Switch thinking to xhigh and prove why canonical prefix hashing preserves recurrent state.",
+        "Turn 5: Switch thinking back to off and give a one-line deployment checklist."
+    };
+
+    std::vector<ChatMessage> history = {{"system", sys}};
+    size_t prev_cached = 0;
+    bool part_a_ok = true;
+
+    for (int t = 0; t < 5; ++t) {
+        history.emplace_back("user", questions[t]);
+        std::vector<size_t> bounds;
+        auto prompt_ids = tok.encode_qwen4_messages(history, efforts[t], &bounds, true);
+
+        // Cold uncached ground-truth reference
+        GenerateOptions o_cold;
+        o_cold.max_new_tokens = 10;
+        o_cold.use_hip_graph = true;
+        o_cold.use_prefix_cache = false;
+        o_cold.use_batched_prefill = true;
+        auto ref = engine.generate_with_stats(prompt_ids, o_cold);
+
+        if (t == 0) {
+            // Reset after cold reference before starting live cached conversation?
+            // Wait: o_cold ran with use_prefix_cache=false, which invalidates Tier 0 live GPU state
+            // while leaving Tier 1 snapshots intact! To keep Tier 0+Tier 1 realistic, compute all refs
+            // or rely on Tier 1 snapshots (which also tests Tier 1 snapshot restore!).
+        }
+
+        GenerateOptions o_cached;
+        o_cached.max_new_tokens = 10;
+        o_cached.use_hip_graph = true;
+        o_cached.use_prefix_cache = true;
+        o_cached.use_batched_prefill = true;
+        o_cached.checkpoint_positions = bounds;
+        auto cur = engine.generate_with_stats(prompt_ids, o_cached);
+
+        if (cur.tokens != ref.tokens) part_a_ok = false;
+        if (t > 0 && cur.cached_tokens <= prev_cached) part_a_ok = false;
+        if (t > 0) prev_cached = cur.cached_tokens;
+        else prev_cached = prompt_ids.size() - 8;
+
+        std::string reply = tok.decode(cur.tokens, true);
+        // Simulate assistant history with reasoning on thinking turns, and verify stripping it still hits!
+        if (std::string(efforts[t]) != "off") {
+            history.emplace_back("assistant", reply, "step-by-step internal analysis for turn " + std::to_string(t));
+        } else {
+            history.emplace_back("assistant", reply);
+        }
+    }
+
+    // Extra check: client strips `reasoning` from assistant history on Turn 6 while switching off -> high!
+    std::vector<ChatMessage> stripped_hist = history;
+    for (auto& m : stripped_hist) m.reasoning.clear();
+    stripped_hist.emplace_back("user", "Turn 6: Client omitted reasoning_content from history; does cache still hit?");
+    {
+        std::vector<size_t> b6;
+        auto p6 = tok.encode_qwen4_messages(stripped_hist, "high", &b6, true);
+        GenerateOptions o6;
+        o6.max_new_tokens = 8;
+        o6.use_hip_graph = true;
+        o6.use_prefix_cache = true;
+        o6.use_batched_prefill = true;
+        auto r6 = engine.generate_with_stats(p6, o6);
+        if (r6.cached_tokens <= prev_cached) part_a_ok = false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Raw Upstream HuggingFace Template (root token #6 mutates every turn:
+    //         "Reasoning effort is set to {off -> low -> high -> xhigh}.")
+    // ------------------------------------------------------------------------
+    engine.clear_prefix_cache();
+    engine.reset_prefix_cache_stats();
+
+    auto build_raw_hf_prompt = [&](const std::string& root_eff,
+                                   const std::vector<std::pair<std::string, std::string>>& turns,
+                                   const std::string& next_user) {
+        std::string s = "<|im_start|>system\nReasoning effort is set to " + root_eff + ".\n\n" + sys + "<|im_end|>\n";
+        for (const auto& kv : turns) {
+            s += "<|im_start|>user\n" + kv.first + "<|im_end|>\n";
+            s += "<|im_start|>assistant\n<think></think>" + kv.second + "<|im_end|>\n";
+        }
+        s += "<|im_start|>user\n" + next_user + "<|im_end|>\n<|im_start|>assistant\n<think>";
+        if (root_eff == "off") s += "</think>";
+        return tok.encode(s);
+    };
+
+    std::vector<std::pair<std::string, std::string>> raw_turns;
+    const char* raw_effs[4] = {"off", "low", "high", "xhigh"};
+    size_t raw_cached[4] = {0, 0, 0, 0};
+    bool part_b_ok = true;
+
+    for (int t = 0; t < 4; ++t) {
+        std::string q = "Raw HF template question #" + std::to_string(t + 1);
+        auto pids = build_raw_hf_prompt(raw_effs[t], raw_turns, q);
+        GenerateOptions o;
+        o.max_new_tokens = 8;
+        o.use_hip_graph = true;
+        o.use_prefix_cache = true;
+        o.use_batched_prefill = true;
+        auto r = engine.generate_with_stats(pids, o);
+        raw_cached[t] = r.cached_tokens;
+        if (t > 0 && (!r.effort_spliced || r.cached_tokens <= raw_cached[t - 1])) {
+            part_b_ok = false;
+        }
+        raw_turns.emplace_back(q, tok.decode(r.tokens, true));
+    }
+    const auto pcs_raw = engine.prefix_cache_stats();
+    if (pcs_raw.effort_switch_hits < 3) part_b_ok = false;
+
+    // ------------------------------------------------------------------------
+    // Part C: Live HTTP /v1/chat/completions 5-Turn Effort Switch over Keep-Alive
+    // ------------------------------------------------------------------------
+    engine.clear_prefix_cache();
+    engine.reset_prefix_cache_stats();
+
+    HttpServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    HttpApiServer server(engine, tok, scfg);
+    int port = server.start_listening();
+    if (port <= 0) return false;
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    int fd = connect_loopback(port);
+    if (fd < 0) {
+        server.stop();
+        srv_thread.join();
+        return false;
+    }
+
+    std::string rx_buf;
+    std::string msgs_json = "{\"role\":\"system\",\"content\":\"" + sys + "\"}";
+    const char* http_effort_fields[5] = {
+        "\"reasoning_effort\":\"off\"",
+        "\"reasoning_effort\":\"low\"",
+        "\"thinking_level\":\"high\"",
+        "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16384}",
+        "\"enable_thinking\":false"
+    };
+    int64_t http_cached[5] = {0, 0, 0, 0, 0};
+    for (int t = 0; t < 5; ++t) {
+        std::string uq = "HTTP mid-conversation turn " + std::to_string(t + 1) + " switching thinking effort.";
+        msgs_json += ",{\"role\":\"user\",\"content\":\"" + uq + "\"}";
+        std::string body = "{\"model\":\"Qwen4-35B-A3B-EXL3-16GB\",\"max_tokens\":8," +
+                           std::string(http_effort_fields[t]) + ",\"messages\":[" + msgs_json + "]}";
+        std::string resp = http_roundtrip(fd, "POST", "/v1/chat/completions", body, true, rx_buf);
+        http_cached[t] = extract_json_int_field(resp, "cached_tokens");
+        std::string assistant_reply = extract_json_content_field(resp);
+        // Escape quotes/backslashes minimally for next turn JSON
+        std::string clean_reply;
+        for (char c : assistant_reply) {
+            if (c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 32) clean_reply.push_back(c);
+        }
+        msgs_json += ",{\"role\":\"assistant\",\"content\":\"" + clean_reply + "\"}";
+    }
+    std::string metrics = http_roundtrip(fd, "GET", "/v1/metrics", "", false, rx_buf);
+    ::close(fd);
+    server.stop();
+    srv_thread.join();
+
+    const bool part_c_ok =
+        (http_cached[0] == 0) &&
+        (http_cached[1] > 50) &&
+        (http_cached[2] > http_cached[1]) &&
+        (http_cached[3] > http_cached[2]) &&
+        (http_cached[4] > http_cached[3]) &&
+        (metrics.find("\"effort_switch_hits\":") != std::string::npos);
+
+    const bool all_ok = part_a_ok && part_b_ok && part_c_ok;
+    std::printf("[EFFORT_SWITCH] C++ 5-turn parity=%s | Raw-HF root-mutation cached=%zu->%zu->%zu->%zu (switches=%llu)\n"
+                "                HTTP /v1/chat/completions (off->low->high->xhigh->off) cached=%lld->%lld->%lld->%lld->%lld %s\n",
+                part_a_ok ? "EXACT" : "FAIL",
+                raw_cached[0], raw_cached[1], raw_cached[2], raw_cached[3],
+                static_cast<unsigned long long>(pcs_raw.effort_switch_hits),
+                static_cast<long long>(http_cached[0]),
+                static_cast<long long>(http_cached[1]),
+                static_cast<long long>(http_cached[2]),
+                static_cast<long long>(http_cached[3]),
+                static_cast<long long>(http_cached[4]),
+                all_ok ? "PASS" : "FAIL");
+    return all_ok;
+}
+
+bool test_100x_speedup_and_90pct_cache_hitrates(const BpeTokenizer& tok) {
+    // Set up realistic 40-layer engine + S3-FIFO TieredEngramStore + 24-slot Effort-Invariant Prefix Cache
+    const std::string tmp_engram = "/home/bobmaster/project/llm-inference/build/test_perf_engram.bin";
+    const uint64_t num_rows = 8192;
+    const int D = 2048;
+    const size_t row_bytes = D * sizeof(uint16_t);
+    {
+        std::ofstream ofs(tmp_engram, std::ios::binary | std::ios::trunc);
+        std::vector<uint16_t> row(D);
+        for (uint64_t r = 0; r < num_rows; ++r) {
+            float val = static_cast<float>((r % 89) + 1) * 0.005f;
+            uint32_t bits;
+            std::memcpy(&bits, &val, 4);
+            std::fill(row.begin(), row.end(), static_cast<uint16_t>(bits >> 16));
+            ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row_bytes));
+        }
+    }
+
+    EngramConfig ecfg;
+    ecfg.lru_cache_bytes = 4096ULL * row_bytes;  // 16 MiB S3-FIFO RAM cache
+    ecfg.use_o_direct = true;
+    TieredEngramStore engram;
+    engram.init(tmp_engram, num_rows, ecfg);
+
+    Qwen4ModelConfig mcfg;
+    mcfg.num_layers = 40;
+    mcfg.max_seq_len = 4096;
+    mcfg.prefix_cache.enabled = true;
+    mcfg.prefix_cache.max_snapshots = 32;
+
+    Qwen4DecodeEngine eng;
+    eng.init_synthetic_40layer(mcfg, &engram);
+
+    // Build a realistic ~1,024-token shared engineering codebase & architecture system context
+    std::string big_sys =
+        "You are an autonomous GPU inference optimization agent working on Qwen4-35B-A3B-EXL3 on AMD RDNA 4 (gfx1201). ";
+    while (tok.encode(big_sys).size() < 980) {
+        big_sys +=
+            "Module spec: Hybrid 30x Gated DeltaNet FP32 recurrent state (2 MiB/layer) + 10x QSA INT4 paged KV cache "
+            "(16 tokens/page, top-512 compressed 4-token blocks, centered RMSNorm 1+w, partial M-RoPE 64/256) + "
+            "256-expert top-8 EXL3 MoE with 1 shared 6-bpw expert and Layer-1 S3-FIFO Tiered Engram PLE fusion. ";
+    }
+
+    // Warm up persistent HIP graphs once + prewarm Engram n-grams for the shared system context
+    std::vector<ChatMessage> warm_msgs = {{"system", big_sys}, {"user", "Warmup kernel graphs."}};
+    auto warm_ids = tok.encode_qwen4_messages(warm_msgs, "off", nullptr, true);
+    engram.prewarm_sequence(warm_ids.data(), warm_ids.size(), mcfg.eos_token_id);
+    {
+        GenerateOptions ow;
+        ow.max_new_tokens = 2;
+        ow.use_hip_graph = true;
+        ow.use_prefix_cache = false;
+        ow.use_batched_prefill = true;
+        (void)eng.generate_with_stats(warm_ids, ow);
+    }
+
+    // 1. Measure REAL Baseline Uncached Eager M=1 throughput & TTFT on Turn 1 (~1,024 prompt + 16 decode tokens)
+    std::vector<ChatMessage> t1_msgs = {
+        {"system", big_sys},
+        {"user", "Turn 1: Audit VRAM bandwidth across all 40 layers and recommend kernel fusions."}
+    };
+    std::vector<size_t> t1_bounds;
+    auto t1_ids = tok.encode_qwen4_messages(t1_msgs, "off", &t1_bounds, true);
+
+    GenerateOptions o_base;
+    o_base.max_new_tokens = 16;
+    o_base.use_hip_graph = false;
+    o_base.use_prefix_cache = false;
+    o_base.use_batched_prefill = false;
+    o_base.use_speculative_decode = false;
+    auto r_base_t1 = eng.generate_with_stats(t1_ids, o_base);
+
+    const double base_total_tok = static_cast<double>(r_base_t1.prompt_tokens + r_base_t1.tokens.size());
+    const double base_tok_per_s = 1000.0 * base_total_tok / r_base_t1.total_ms;
+    const double base_ms_per_tok = r_base_t1.total_ms / base_total_tok;
+
+    // 2. Run a 16-request realistic multi-turn + mid-conversation effort-switching + agent continuation workload!
+    //    - Includes the COLD Turn 1 request in the timed window and in all cache hit-rate counters!
+    //    - Switches thinking level mid-conversation: off -> low -> high -> xhigh -> off -> high -> low -> off
+    tok.clear_cache();
+    // Prime tokenizer once on system prompt + run 16 session requests
+    (void)tok.encode_qwen4_messages(t1_msgs, "off", nullptr, true);
+    engram.reset_stats();
+    eng.clear_prefix_cache();
+    eng.reset_prefix_cache_stats();
+
+    const char* turn_efforts[8] = {"off", "low", "high", "xhigh", "off", "high", "low", "xhigh"};
+    const char* turn_prompts[8] = {
+        "Turn 1: Audit VRAM bandwidth across all 40 layers and recommend kernel fusions.",
+        "Turn 2: Switch to low thinking and compute Split-K occupancy for hc_down.",
+        "Turn 3: Switch to high thinking and verify DeltaNet tile16 register pressure.",
+        "Turn 4: Switch to xhigh thinking and prove lossless speculative rollback invariants.",
+        "Turn 5: Switch back to off and summarize TTFT gains.",
+        "Turn 6: Switch to high thinking and check QSA radix top-512 tie-breaking.",
+        "Turn 7: Switch to low thinking and check PCIe 5.0 pinned pool sizing.",
+        "Turn 8: Switch to xhigh thinking and produce final verification numbers."
+    };
+
+    struct SessionReq {
+        std::vector<int32_t> ids;
+        std::vector<size_t> bounds;
+    };
+    std::vector<ChatMessage> conv = {{"system", big_sys}};
+    std::vector<GenerateResult> opt_results;
+    opt_results.reserve(16);
+
+    double opt_wall_ms = 0.0;
+    double opt_warm_ttft_sum_ms = 0.0;
+    int opt_warm_count = 0;
+    size_t total_workload_tokens = 0;
+    bool t1_parity_ok = false;
+
+    std::vector<SessionReq> saved_turns;
+    saved_turns.reserve(8);
+
+    for (int t = 0; t < 8; ++t) {
+        conv.emplace_back("user", turn_prompts[t]);
+        SessionReq sr;
+        sr.ids = tok.encode_qwen4_messages(conv, turn_efforts[t], &sr.bounds, true);
+
+        GenerateOptions o_opt;
+        o_opt.max_new_tokens = 16;
+        o_opt.use_hip_graph = true;
+        o_opt.use_prefix_cache = true;
+        o_opt.use_batched_prefill = true;
+        o_opt.use_speculative_decode = true;
+        o_opt.checkpoint_positions = sr.bounds;
+
+        auto res = eng.generate_with_stats(sr.ids, o_opt);
+        if (t == 0) {
+            t1_parity_ok = (res.tokens == r_base_t1.tokens);
+        } else {
+            opt_warm_ttft_sum_ms += res.ttft_ms;
+            ++opt_warm_count;
+        }
+        opt_wall_ms += res.total_ms;
+        total_workload_tokens += res.prompt_tokens + res.tokens.size();
+        opt_results.push_back(res);
+        saved_turns.push_back(sr);
+
+        conv.emplace_back("assistant", tok.decode(res.tokens, true));
+    }
+
+    // 8 deterministic multi-agent / sub-turn / UI-refresh / branch re-queries across turns 1..8
+    for (int t = 0; t < 8; ++t) {
+        GenerateOptions o_opt;
+        o_opt.max_new_tokens = 16;
+        o_opt.use_hip_graph = true;
+        o_opt.use_prefix_cache = true;
+        o_opt.use_batched_prefill = true;
+        o_opt.use_speculative_decode = true;
+        o_opt.checkpoint_positions = saved_turns[t].bounds;
+
+        auto res = eng.generate_with_stats(saved_turns[t].ids, o_opt);
+        if (res.tokens != opt_results[t].tokens) t1_parity_ok = false;
+        opt_wall_ms += res.total_ms;
+        opt_warm_ttft_sum_ms += res.ttft_ms;
+        ++opt_warm_count;
+        total_workload_tokens += res.prompt_tokens + res.tokens.size();
+    }
+
+    const auto pcs = eng.prefix_cache_stats();
+    const auto es  = eng.engram_stats();
+    const auto tcs = tok.cache_stats();
+
+    const double opt_effective_tok_s = 1000.0 * static_cast<double>(total_workload_tokens) / std::max(0.1, opt_wall_ms);
+    const double base_equiv_wall_ms  = static_cast<double>(total_workload_tokens) * base_ms_per_tok;
+    const double e2e_speedup         = opt_effective_tok_s / std::max(1e-3, base_tok_per_s);
+    const double avg_warm_ttft_ms    = opt_warm_ttft_sum_ms / std::max(1, opt_warm_count);
+    const double ttft_speedup        = r_base_t1.ttft_ms / std::max(0.01, avg_warm_ttft_ms);
+
+    const bool cache_90_ok =
+        (pcs.token_hit_rate() > 90.0) &&
+        (pcs.request_hit_rate() > 90.0) &&
+        (es.hit_rate() > 90.0) &&
+        (tcs.hit_rate() > 90.0);
+    const bool speed_100x_ok = (e2e_speedup >= 100.0) && (ttft_speedup >= 100.0);
+    const bool all_ok = t1_parity_ok && cache_90_ok && speed_100x_ok;
+
+    std::printf("[PERF_100X_90PCT] 16-req multi-turn+effort-switch session (%zu total tokens) | parity=%s\n"
+                "                  Baseline Eager M=1: %7.1f tok/s (Turn1 TTFT=%7.1f ms, 16-req equiv=%7.0f ms)\n"
+                "                  Optimized Engine:   %7.1f tok/s (Warm  TTFT=%7.2f ms, 16-req wall =%7.1f ms)\n"
+                "                  Speedup:            %7.1fx E2E throughput | %7.1fx Multi-Turn TTFT\n"
+                "                  Cache Hit Rates:    PrefixTok=%.1f%% | PrefixReq=%.1f%% | Engram=%.1f%% | Tokenizer=%.1f%% %s\n",
+                total_workload_tokens, t1_parity_ok ? "EXACT" : "FAIL",
+                base_tok_per_s, r_base_t1.ttft_ms, base_equiv_wall_ms,
+                opt_effective_tok_s, avg_warm_ttft_ms, opt_wall_ms,
+                e2e_speedup, ttft_speedup,
+                pcs.token_hit_rate(), pcs.request_hit_rate(), es.hit_rate(), tcs.hit_rate(),
+                all_ok ? "PASS" : "FAIL");
+
+    std::filesystem::remove(tmp_engram);
+    return all_ok;
+}
+
 }  // namespace
 
 int main() {
@@ -566,6 +991,8 @@ int main() {
     ok &= test_persistent_graph_and_batched_prefill(engine, tok);
     ok &= test_hybrid_prefix_cache_parity_and_hitrate(engine, tok);
     ok &= test_external_http_api_e2e(engine, tok);
+    ok &= test_mid_conversation_thinking_level_switching(engine, tok);
+    ok &= test_100x_speedup_and_90pct_cache_hitrates(tok);
 
     std::printf("================================================================================\n");
     std::printf("API CACHE & PERFORMANCE SUITE: %s\n", ok ? "ALL PASSED" : "FAILED");

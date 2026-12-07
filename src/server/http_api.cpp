@@ -222,6 +222,11 @@ struct ParsedCompletionReq {
     bool stream = false;
     bool has_use_prefix_cache_override = false;
     bool use_prefix_cache_override = true;
+    bool has_use_speculative_override = false;
+    bool use_speculative_override = true;
+    bool has_thinking_config = false;
+    std::string raw_effort;
+    int enable_thinking_tri = -1;  // -1 = unset, 0 = false, 1 = true
     SamplingParams sampling{};
     std::vector<std::string> stop_seqs;
 };
@@ -284,6 +289,99 @@ bool parse_completion_json(const std::string& body, ParsedCompletionReq& req) {
             if (js.parse_bool(b)) {
                 req.has_use_prefix_cache_override = true;
                 req.use_prefix_cache_override = b;
+            } else {
+                js.skip_value();
+            }
+        } else if (key == "use_speculative_decode") {
+            bool b = true;
+            if (js.parse_bool(b)) {
+                req.has_use_speculative_override = true;
+                req.use_speculative_override = b;
+            } else {
+                js.skip_value();
+            }
+        } else if (key == "reasoning_effort" || key == "thinking_level" || key == "effort") {
+            if (js.peek() == '"') {
+                (void)js.parse_string(req.raw_effort);
+                req.has_thinking_config = true;
+            } else {
+                js.skip_value();
+            }
+        } else if (key == "enable_thinking") {
+            bool b = false;
+            if (js.parse_bool(b)) {
+                req.enable_thinking_tri = b ? 1 : 0;
+                req.has_thinking_config = true;
+            } else {
+                js.skip_value();
+            }
+        } else if (key == "thinking") {
+            if (js.peek() == '"') {
+                (void)js.parse_string(req.raw_effort);
+                req.has_thinking_config = true;
+            } else if (js.peek() == 't' || js.peek() == 'f') {
+                bool b = false;
+                if (js.parse_bool(b)) {
+                    req.enable_thinking_tri = b ? 1 : 0;
+                    req.has_thinking_config = true;
+                }
+            } else if (js.consume('{')) {
+                req.has_thinking_config = true;
+                if (!js.consume('}')) {
+                    std::string t_type, t_level;
+                    int64_t budget = -1;
+                    while (true) {
+                        std::string tk;
+                        if (!js.parse_string(tk) || !js.consume(':')) break;
+                        if (tk == "type" && js.peek() == '"') (void)js.parse_string(t_type);
+                        else if ((tk == "level" || tk == "effort") && js.peek() == '"') (void)js.parse_string(t_level);
+                        else if (tk == "budget_tokens") { if (!js.parse_int(budget)) js.skip_value(); }
+                        else js.skip_value();
+                        if (js.consume(',')) continue;
+                        (void)js.consume('}');
+                        break;
+                    }
+                    if (!t_level.empty()) {
+                        req.raw_effort = t_level;
+                    } else if (t_type == "disabled" || budget == 0) {
+                        req.raw_effort = "off";
+                        req.enable_thinking_tri = 0;
+                    } else if (budget > 0) {
+                        req.raw_effort = (budget <= 2048) ? "low" : ((budget <= 8192) ? "high" : "xhigh");
+                        req.enable_thinking_tri = 1;
+                    } else if (t_type == "enabled") {
+                        req.enable_thinking_tri = 1;
+                    }
+                }
+            } else {
+                js.skip_value();
+            }
+        } else if (key == "chat_template_kwargs") {
+            if (js.consume('{')) {
+                if (!js.consume('}')) {
+                    while (true) {
+                        std::string ck;
+                        if (!js.parse_string(ck) || !js.consume(':')) break;
+                        if (ck == "enable_thinking") {
+                            bool b = false;
+                            if (js.parse_bool(b)) {
+                                req.enable_thinking_tri = b ? 1 : 0;
+                                req.has_thinking_config = true;
+                            } else {
+                                js.skip_value();
+                            }
+                        } else if ((ck == "reasoning_effort" || ck == "thinking_level" || ck == "effort") &&
+                                   js.peek() == '"') {
+                            (void)js.parse_string(req.raw_effort);
+                            req.has_thinking_config = true;
+                        } else {
+                            js.skip_value();
+                        }
+                        if (js.consume(',')) continue;
+                        (void)js.consume('}');
+                        break;
+                    }
+                }
             } else {
                 js.skip_value();
             }
@@ -355,6 +453,9 @@ bool parse_completion_json(const std::string& body, ParsedCompletionReq& req) {
                                         } else {
                                             js.skip_value();
                                         }
+                                    } else if (mk == "reasoning_content" || mk == "reasoning") {
+                                        if (js.peek() == '"') (void)js.parse_string(msg.reasoning);
+                                        else js.skip_value();
                                     } else {
                                         js.skip_value();
                                     }
@@ -705,6 +806,8 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"tier0_live_hits\":" << pcs.tier0_live_hits << ","
                 <<   "\"tier1_snapshot_hits\":" << pcs.tier1_snapshot_hits << ","
                 <<   "\"exact_prompt_hits\":" << pcs.exact_prompt_hits << ","
+                <<   "\"effort_switch_hits\":" << pcs.effort_switch_hits << ","
+                <<   "\"continuation_replays\":" << pcs.continuation_replays << ","
                 <<   "\"request_hit_rate_pct\":" << pcs.request_hit_rate() << ","
                 <<   "\"total_prompt_tokens\":" << pcs.total_prompt_tokens << ","
                 <<   "\"total_cached_tokens\":" << pcs.total_cached_tokens << ","
@@ -726,6 +829,7 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"nvme_reads\":" << es.nvme_reads << ","
                 <<   "\"ghost_hits\":" << es.ghost_hits << ","
                 <<   "\"small_promotions\":" << es.small_promotions << ","
+                <<   "\"inline_fast_batches\":" << es.inline_fast_batches << ","
                 <<   "\"avg_nvme_us\":" << avg_nvme_us
                 << "},"
                 << "\"tokenizer_cache\":{"
@@ -738,6 +842,9 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"hip_graph_captures\":" << engine_.hip_graph_captures() << ","
                 <<   "\"use_hip_graph\":" << (cfg_.use_hip_graph ? "true" : "false") << ","
                 <<   "\"use_batched_prefill\":" << (cfg_.use_batched_prefill ? "true" : "false") << ","
+                <<   "\"use_speculative_decode\":" << (cfg_.use_speculative_decode ? "true" : "false") << ","
+                <<   "\"speculative_drafted\":" << engine_.speculative_drafted_total() << ","
+                <<   "\"speculative_accepted\":" << engine_.speculative_accepted_total() << ","
                 <<   "\"max_seq_len\":" << engine_.config().max_seq_len
                 << "}"
                 << "}";
@@ -758,27 +865,50 @@ void HttpApiServer::handle_connection(int cli) {
             // 1. CPU-side tokenization (runs concurrently with GPU inference of any earlier request!)
             std::vector<int32_t> prompt_ids;
             std::vector<size_t> boundaries;
+            bool has_msg_reasoning = false;
+            for (const auto& m : creq.messages) {
+                if (!m.reasoning.empty()) {
+                    has_msg_reasoning = true;
+                    break;
+                }
+            }
+            const bool use_qwen4_thinking_tpl = creq.has_thinking_config || has_msg_reasoning;
+            const std::string resolved_effort = use_qwen4_thinking_tpl
+                ? normalize_thinking_effort(creq.raw_effort, creq.enable_thinking_tri)
+                : std::string("off");
 
             if (tokenizer_.is_loaded()) {
                 if (is_chat) {
                     if (creq.messages.empty()) {
                         creq.messages = {{"system", "You are a helpful assistant."}, {"user", "Hello!"}};
                     }
-                    prompt_ids = tokenizer_.encode_chat_messages(creq.messages, &boundaries, true);
+                    if (use_qwen4_thinking_tpl) {
+                        prompt_ids = tokenizer_.encode_qwen4_messages(
+                            creq.messages, resolved_effort, &boundaries, true);
+                    } else {
+                        prompt_ids = tokenizer_.encode_chat_messages(creq.messages, &boundaries, true);
+                    }
                 } else {
                     std::string p = creq.raw_prompt.empty() ? "Hello!" : creq.raw_prompt;
                     prompt_ids = tokenizer_.encode(p);
                 }
             } else {
                 // Synthetic fallback without tokenizer.json: deterministic byte-level token IDs
+                // (Places optional thinking directive strictly at the active turn tail so prior turns stay cached!)
                 std::string text;
                 if (is_chat) {
                     for (const auto& m : creq.messages) {
                         text += m.role + ":" + m.content + "\n";
                         boundaries.push_back(text.size());
                     }
+                    if (use_qwen4_thinking_tpl) {
+                        text += "effort:" + resolved_effort + "\n";
+                    }
                 } else {
                     text = creq.raw_prompt;
+                    if (use_qwen4_thinking_tpl) {
+                        text += "\neffort:" + resolved_effort + "\n";
+                    }
                 }
                 if (text.empty()) text = "Hello!";
                 prompt_ids.reserve(text.size());
@@ -801,6 +931,9 @@ void HttpApiServer::handle_connection(int cli) {
                                          ? creq.use_prefix_cache_override
                                          : cfg_.use_prefix_cache;
             gopts.use_batched_prefill = cfg_.use_batched_prefill;
+            gopts.use_speculative_decode = creq.has_use_speculative_override
+                                               ? creq.use_speculative_override
+                                               : cfg_.use_speculative_decode;
             gopts.sampling = creq.sampling;
             gopts.checkpoint_positions = std::move(boundaries);
 
@@ -912,14 +1045,45 @@ void HttpApiServer::handle_connection(int cli) {
                     }
                 }
 
+                std::string content_text = reply_text;
+                std::string reasoning_text;
+                bool has_parsed_reasoning = false;
+                if (is_chat) {
+                    const size_t close_pos = reply_text.find("</think>");
+                    if (close_pos != std::string::npos) {
+                        has_parsed_reasoning = true;
+                        reasoning_text = reply_text.substr(0, close_pos);
+                        if (reasoning_text.rfind("<think>", 0) == 0) {
+                            reasoning_text.erase(0, 7);
+                        }
+                        while (!reasoning_text.empty() &&
+                               (reasoning_text.front() == '\n' || reasoning_text.front() == '\r')) {
+                            reasoning_text.erase(reasoning_text.begin());
+                        }
+                        while (!reasoning_text.empty() &&
+                               (reasoning_text.back() == '\n' || reasoning_text.back() == '\r')) {
+                            reasoning_text.pop_back();
+                        }
+                        content_text = reply_text.substr(close_pos + 8);
+                        int stripped_nl = 0;
+                        while (!content_text.empty() && content_text.front() == '\n' && stripped_nl < 2) {
+                            content_text.erase(content_text.begin());
+                            ++stripped_nl;
+                        }
+                    }
+                }
+
                 std::ostringstream oss;
                 if (is_chat) {
                     oss << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\","
                         << "\"created\":" << created_ts << ","
                         << "\"model\":\"" << json_escape(model_id) << "\","
                         << "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-                        << "\"content\":\"" << json_escape(reply_text) << "\"},"
-                        << "\"finish_reason\":\"" << finish_reason << "\"}],";
+                        << "\"content\":\"" << json_escape(content_text) << "\"";
+                    if (has_parsed_reasoning) {
+                        oss << ",\"reasoning_content\":\"" << json_escape(reasoning_text) << "\"";
+                    }
+                    oss << "},\"finish_reason\":\"" << finish_reason << "\"}],";
                 } else {
                     oss << "{\"id\":\"" << cmpl_id << "\",\"object\":\"text_completion\","
                         << "\"created\":" << created_ts << ","
@@ -936,7 +1100,14 @@ void HttpApiServer::handle_connection(int cli) {
                     << ",\"total_ms\":" << gres.total_ms
                     << ",\"decode_tok_s\":" << decode_tok_s
                     << ",\"prefilled_tokens\":" << gres.prefilled_tokens
-                    << ",\"cache_tier\":\"" << tier_to_str(gres.cache_tier) << "\"}}";
+                    << ",\"effort_spliced\":" << (gres.effort_spliced ? "true" : "false")
+                    << ",\"continuation_replayed\":" << (gres.continuation_replayed ? "true" : "false")
+                    << ",\"speculative_drafted\":" << gres.speculative_drafted
+                    << ",\"speculative_accepted\":" << gres.speculative_accepted;
+                if (use_qwen4_thinking_tpl) {
+                    oss << ",\"reasoning_effort\":\"" << json_escape(resolved_effort) << "\"";
+                }
+                oss << ",\"cache_tier\":\"" << tier_to_str(gres.cache_tier) << "\"}}";
 
                 if (!send_http_response(cli, 200, "OK", "application/json", oss.str(), req.keep_alive)) break;
             }

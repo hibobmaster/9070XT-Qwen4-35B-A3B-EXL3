@@ -82,4 +82,48 @@ void moe_decode_exl3_batch(
     int M,
     hipStream_t stream = nullptr);
 
+struct alignas(16) MoeExpertTile {
+    int32_t expert_id;
+    int32_t start_idx;
+    int32_t count;
+    int32_t pad;
+};
+
+// Scratch workspace for Expert-Grouped RDNA 4 (gfx1201) WMMA Prefill MoE (max_M up to 256 -> ~23 MiB total).
+struct MoePrefillScratch {
+    static constexpr int kMaxPrefillM = 256;
+    static constexpr int kMaxAssign   = kMaxPrefillM * 8;      // 2048
+    static constexpr int kMaxTiles    = 256 + (kMaxAssign / 16); // 384
+
+    float* router_logits = nullptr;       // [kMaxPrefillM, 256]
+    int32_t* topk_ids = nullptr;          // [kMaxPrefillM, 8]
+    float* topk_weights = nullptr;        // [kMaxPrefillM, 8]
+    float* shared_gate = nullptr;         // [kMaxPrefillM]
+    int32_t* expert_counts = nullptr;     // [256]
+    int32_t* num_tiles = nullptr;         // [1]
+    MoeExpertTile* tiles = nullptr;       // [kMaxTiles]
+    int32_t* sorted_tok_slot = nullptr;   // [kMaxAssign]
+    int32_t* inv_pos = nullptr;           // [kMaxAssign]
+    __half* sorted_buf_a = nullptr;       // [kMaxAssign, 2048] (gate_in, then aliased for down_out_rot)
+    __half* sorted_buf_b = nullptr;       // [kMaxAssign, 2048] (up_in, then aliased for inter_rot)
+    __half* sorted_gate_out = nullptr;    // [kMaxAssign, 512]
+    __half* sorted_up_out = nullptr;      // [kMaxAssign, 512]
+    __half* shared_x_rot = nullptr;       // [kMaxPrefillM, 2048]
+    __half* shared_y_rot = nullptr;       // [kMaxPrefillM, 2048]
+    __half* shared_gate_out = nullptr;    // [kMaxPrefillM, 512]
+    __half* shared_up_out = nullptr;      // [kMaxPrefillM, 512]
+    __half* shared_down_out = nullptr;    // [kMaxPrefillM, 2048]
+};
+
+// Expert-Grouped RDNA 4 (gfx1201) Native WMMA Prefill MoE for M in [1..256]:
+//   Groups routed token-expert assignments into 16x64 WMMA tiles per active expert so each
+//   expert's EXL3 trellis weights are read once across all tokens routed to it!
+void moe_prefill_wmma_exl3(
+    const MoeLayerExl3Gpu& layer,
+    const __half* d_x,                 // [M, K] FP16
+    __half* d_y,                       // [M, K] FP16
+    MoePrefillScratch& scratch,
+    int M,
+    hipStream_t stream = nullptr);
+
 }  // namespace qwen4

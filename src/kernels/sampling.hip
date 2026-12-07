@@ -10,11 +10,16 @@ namespace {
 
 __global__ __launch_bounds__(256)
 void argmax_stage1_kernel(
-    const __half* __restrict__ logits,
+    const __half* __restrict__ logits_batch,
     int vocab_size,
-    float* __restrict__ block_vals,
-    int32_t* __restrict__ block_ids)
+    float* __restrict__ block_vals_batch,
+    int32_t* __restrict__ block_ids_batch)
 {
+    const int m = blockIdx.y;
+    const __half* logits = logits_batch + static_cast<size_t>(m) * vocab_size;
+    float* block_vals = block_vals_batch + static_cast<size_t>(m) * gridDim.x;
+    int32_t* block_ids = block_ids_batch + static_cast<size_t>(m) * gridDim.x;
+
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -68,11 +73,15 @@ void argmax_stage1_kernel(
 
 __global__ __launch_bounds__(256)
 void argmax_stage2_kernel(
-    const float* __restrict__ block_vals,
-    const int32_t* __restrict__ block_ids,
+    const float* __restrict__ block_vals_batch,
+    const int32_t* __restrict__ block_ids_batch,
     int num_blocks,
-    int32_t* __restrict__ out_token)
+    int32_t* __restrict__ out_tokens)
 {
+    const int m = blockIdx.x;
+    const float* block_vals = block_vals_batch + static_cast<size_t>(m) * num_blocks;
+    const int32_t* block_ids = block_ids_batch + static_cast<size_t>(m) * num_blocks;
+
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -107,7 +116,7 @@ void argmax_stage2_kernel(
                 best_i = oi;
             }
         }
-        if (lane == 0) *out_token = best_i;
+        if (lane == 0) out_tokens[m] = best_i;
     }
 }
 
@@ -143,6 +152,13 @@ __global__ __launch_bounds__(32)
 void sampling_mark_seen_kernel(uint8_t* __restrict__ seen_mask, int32_t token_id, int vocab_size) {
     if (threadIdx.x == 0 && token_id >= 0 && token_id < vocab_size) {
         seen_mask[token_id] = 1u;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void sampling_suppress_token_kernel(__half* __restrict__ logits, int32_t token_id, int vocab_size) {
+    if (threadIdx.x == 0 && token_id >= 0 && token_id < vocab_size) {
+        logits[token_id] = __float2half(-65504.0f);
     }
 }
 
@@ -351,12 +367,7 @@ void argmax_fp16(
     int32_t* d_block_ids,
     hipStream_t stream)
 {
-    const int num_blocks = 256;
-    argmax_stage1_kernel<<<dim3(num_blocks), dim3(256), 0, stream>>>(
-        d_logits, vocab_size, d_block_vals, d_block_ids);
-    argmax_stage2_kernel<<<dim3(1), dim3(256), 0, stream>>>(
-        d_block_vals, d_block_ids, num_blocks, d_out_token);
-    HIP_CHECK(hipGetLastError());
+    argmax_fp16_batch(d_logits, 1, vocab_size, d_out_token, d_block_vals, d_block_ids, stream);
 }
 
 void argmax_fp16_batch(
@@ -368,11 +379,13 @@ void argmax_fp16_batch(
     int32_t* d_block_ids,
     hipStream_t stream)
 {
-    for (int m = 0; m < M; ++m) {
-        argmax_fp16(d_logits + static_cast<size_t>(m) * vocab_size,
-                    vocab_size, d_out_tokens + m,
-                    d_block_vals + m * 256, d_block_ids + m * 256, stream);
-    }
+    if (M <= 0) return;
+    const int num_blocks = 256;
+    argmax_stage1_kernel<<<dim3(num_blocks, M), dim3(256), 0, stream>>>(
+        d_logits, vocab_size, d_block_vals, d_block_ids);
+    argmax_stage2_kernel<<<dim3(M), dim3(256), 0, stream>>>(
+        d_block_vals, d_block_ids, num_blocks, d_out_tokens);
+    HIP_CHECK(hipGetLastError());
 }
 
 void sampling_mark_seen_token(
@@ -383,6 +396,17 @@ void sampling_mark_seen_token(
 {
     if (!d_seen_mask || token_id < 0 || token_id >= vocab_size) return;
     sampling_mark_seen_kernel<<<dim3(1), dim3(32), 0, stream>>>(d_seen_mask, token_id, vocab_size);
+    HIP_CHECK(hipGetLastError());
+}
+
+void sampling_suppress_token_fp16(
+    __half* d_logits,
+    int32_t token_id,
+    int vocab_size,
+    hipStream_t stream)
+{
+    if (!d_logits || token_id < 0 || token_id >= vocab_size) return;
+    sampling_suppress_token_kernel<<<dim3(1), dim3(32), 0, stream>>>(d_logits, token_id, vocab_size);
     HIP_CHECK(hipGetLastError());
 }
 

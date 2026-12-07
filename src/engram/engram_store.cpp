@@ -135,13 +135,21 @@ void UringBatchReader::open(const std::string& file_path, int queue_depth, bool 
         throw std::runtime_error("UringBatchReader: failed to open " + file_path);
     }
 
-    qdepth_ = queue_depth;
+    qdepth_ = std::max(16, queue_depth);
     struct io_uring_params params{};
-    ring_fd_ = sys_io_uring_setup(static_cast<uint32_t>(queue_depth), &params);
+    ring_fd_ = sys_io_uring_setup(static_cast<uint32_t>(qdepth_), &params);
+    if (ring_fd_ < 0 && qdepth_ > 64) {
+        qdepth_ = 64;
+        std::memset(&params, 0, sizeof(params));
+        ring_fd_ = sys_io_uring_setup(static_cast<uint32_t>(qdepth_), &params);
+    }
     if (ring_fd_ < 0) {
         // Graceful fallback to pread if io_uring is disabled by seccomp/kernel
         ring_fd_ = -1;
         return;
+    }
+    if (params.sq_entries > 0) {
+        qdepth_ = std::min(qdepth_, static_cast<int>(params.sq_entries));
     }
 
     sq_ring_sz_ = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
@@ -282,6 +290,21 @@ void TieredEngramStore::init(
     uint64_t total_rows,
     const EngramConfig& cfg)
 {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_req_.notify_one();
+    if (worker_.joinable()) worker_.join();
+    if (pinned_out_) {
+        (void)hipHostFree(pinned_out_);
+        pinned_out_ = nullptr;
+    }
+    if (cache_slab_) {
+        std::free(cache_slab_);
+        cache_slab_ = nullptr;
+    }
+
     cfg_ = cfg;
     total_rows_ = total_rows;
     out_vec_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);  // 4096 B
@@ -309,8 +332,8 @@ void TieredEngramStore::init(
 
     key_to_slot_.init(cache_capacity_rows_);
     ghost_map_.init(ghost_cap_);
-    small_q_.init(cache_capacity_rows_);  // generous bound; logically capped at small_cap_
-    main_q_.init(cache_capacity_rows_);   // generous bound; logically capped at main_cap_
+    small_q_.init(cache_capacity_rows_);
+    main_q_.init(cache_capacity_rows_);
     ghost_q_.init(ghost_cap_ + 1);
 
     free_slots_.resize(cache_capacity_rows_);
@@ -318,10 +341,37 @@ void TieredEngramStore::init(
         free_slots_[i] = static_cast<uint32_t>(cache_capacity_rows_ - 1 - i);
     }
 
+    scratch_rows_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+    scratch_ptrs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+    scratch_counts_.resize(static_cast<size_t>(kMaxBatchM));
+    scratch_miss_reqs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+
+    job_t2_.resize(static_cast<size_t>(kMaxBatchM));
+    job_t1_.resize(static_cast<size_t>(kMaxBatchM));
+    job_t0_.resize(static_cast<size_t>(kMaxBatchM));
+
     HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * out_vec_bytes_,
                             hipHostMallocDefault));
 
+    stats_ = {};
+
+    // Fast startup pre-warm of Qwen4 ChatML framing & reasoning-effort headers (< 2 ms via io_uring!)
+    if (cfg_.qwen4_concat_mode && total_rows_ > 150000000ULL && cache_capacity_rows_ >= 4096) {
+        const int32_t chatml_warm[] = {
+            248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+            248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 3238, 13, 248046, 198,
+            248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198,
+            248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 248046, 198,
+            248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 271,
+            248045, 846, 198, 248046, 198,
+            248045, 74455, 198, 248068, 248069, 271, 198, 248046, 198
+        };
+        prewarm_sequence(chatml_warm, sizeof(chatml_warm) / sizeof(chatml_warm[0]),
+                         /*count_in_stats=*/false);
+    }
+
     stop_ = false;
+    has_job_ = false;
     job_done_ = true;
     worker_ = std::thread(&TieredEngramStore::worker_loop, this);
 }
@@ -541,8 +591,8 @@ void TieredEngramStore::sum_rows_avx2_f16c(
 }
 
 void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16) {
-    const uint16_t* row_ptrs[32];
-    UringBatchReader::ReadReq miss_reqs[32];
+    const uint16_t* row_ptrs[kMaxHeads];
+    UringBatchReader::ReadReq miss_reqs[kMaxHeads];
     int n_miss = 0;
 
     if (++cur_epoch_ == 0) {
@@ -553,7 +603,7 @@ void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
         : row_bytes_;
-    const size_t entries_per_page = row_bytes_ / entry_bytes;  // 16 in concat mode, 1 in legacy mode
+    const size_t entries_per_page = row_bytes_ / entry_bytes;
 
     for (int i = 0; i < count; ++i) {
         ++stats_.lookups;
@@ -597,11 +647,6 @@ void TieredEngramStore::gather_batch_to_host(
     if (M <= 0) return;
     if (M > kMaxBatchM) M = kMaxBatchM;
 
-    constexpr int kMaxHeads = 32;
-    uint64_t all_rows[kMaxBatchM][kMaxHeads];
-    const uint16_t* all_ptrs[kMaxBatchM][kMaxHeads];
-    int counts[kMaxBatchM] = {};
-    UringBatchReader::ReadReq miss_reqs[kMaxBatchM * kMaxHeads];
     int n_miss = 0;
 
     if (++cur_epoch_ == 0) {
@@ -615,10 +660,13 @@ void TieredEngramStore::gather_batch_to_host(
     const size_t entries_per_page = row_bytes_ / entry_bytes;
 
     for (int m = 0; m < M; ++m) {
-        hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], all_rows[m], counts[m]);
-        for (int i = 0; i < counts[m]; ++i) {
+        uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+        const uint16_t** ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+        int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
+        hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
+        for (int i = 0; i < cnt_m; ++i) {
             ++stats_.lookups;
-            const uint64_t row_id = all_rows[m][i];
+            const uint64_t row_id = rows_m[i];
             const uint64_t page_key = row_id / entries_per_page;
             const size_t byte_off = (row_id % entries_per_page) * entry_bytes;
             uint32_t slot = key_to_slot_.find(page_key);
@@ -626,34 +674,184 @@ void TieredEngramStore::gather_batch_to_host(
                 ++stats_.cache_hits;
                 if (slot_freq_[slot] < 3) ++slot_freq_[slot];
                 slot_epoch_[slot] = cur_epoch_;
-                all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(
+                ptrs_m[i] = reinterpret_cast<const uint16_t*>(
                     cache_slab_ + static_cast<size_t>(slot) * row_bytes_ + byte_off);
             } else {
                 // Inserting immediately into key_to_slot_ automatically deduplicates
                 // identical 4 KiB page misses across all heads and all M tokens!
                 uint32_t new_slot = allocate_slot_s3fifo(page_key);
                 uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
-                all_ptrs[m][i] = reinterpret_cast<const uint16_t*>(dst_slot + byte_off);
-                miss_reqs[n_miss++] = {page_key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)};
+                ptrs_m[i] = reinterpret_cast<const uint16_t*>(dst_slot + byte_off);
+                scratch_miss_reqs_[static_cast<size_t>(n_miss++)] = {
+                    page_key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)
+                };
             }
         }
     }
 
     if (n_miss > 0) {
         auto t0 = std::chrono::steady_clock::now();
-        reader_.read_batch(miss_reqs, n_miss);
+        reader_.read_batch(scratch_miss_reqs_.data(), n_miss);
         auto t1 = std::chrono::steady_clock::now();
         stats_.nvme_reads += static_cast<uint64_t>(n_miss);
         stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
 
     for (int m = 0; m < M; ++m) {
+        const uint16_t* const* ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+        const int cnt_m = scratch_counts_[static_cast<size_t>(m)];
         if (cfg_.qwen4_concat_mode) {
-            concat_heads_avx2_f16c(all_ptrs[m], counts[m],
+            concat_heads_avx2_f16c(ptrs_m, cnt_m,
                                    dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
         } else {
-            sum_rows_avx2_f16c(all_ptrs[m], counts[m],
+            sum_rows_avx2_f16c(ptrs_m, cnt_m,
                                dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
+        }
+    }
+}
+
+bool TieredEngramStore::try_stage_cached_batch(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, __half* d_gpu_dst, hipStream_t compute_stream)
+{
+    if (M <= 0 || M > kMaxBatchM) return false;
+
+    const size_t entry_bytes = cfg_.qwen4_concat_mode
+        ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
+        : row_bytes_;
+    const size_t entries_per_page = row_bytes_ / entry_bytes;
+
+    // Pass 1: Probe FlatKeyMap for 100% RAM cache residency without mutating stats on partial miss
+    uint32_t found_slots[16 * 16];  // fast stack path for M <= 16
+    const bool use_stack_slots = (M <= 16 && cfg_.heads_per_ngram * 2 <= 16);
+    uint64_t total_lookups = 0;
+
+    for (int m = 0; m < M; ++m) {
+        uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+        const uint16_t** ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+        int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
+        hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
+        for (int i = 0; i < cnt_m; ++i) {
+            const uint64_t row_id = rows_m[i];
+            const uint64_t page_key = row_id / entries_per_page;
+            uint32_t slot = key_to_slot_.find(page_key);
+            if (slot == FlatKeyMap::kNotFound) {
+                return false;  // Fallback to overlapped io_uring worker!
+            }
+            const size_t byte_off = (row_id % entries_per_page) * entry_bytes;
+            ptrs_m[i] = reinterpret_cast<const uint16_t*>(
+                cache_slab_ + static_cast<size_t>(slot) * row_bytes_ + byte_off);
+            if (use_stack_slots) {
+                found_slots[total_lookups] = slot;
+            }
+            ++total_lookups;
+        }
+    }
+
+    // Pass 2: All 16*M pages hit in RAM! Update S3-FIFO frequencies & stats, gather AVX2+F16C, H2D DMA
+    stats_.lookups += total_lookups;
+    stats_.cache_hits += total_lookups;
+    ++stats_.inline_fast_batches;
+
+    if (use_stack_slots) {
+        for (uint64_t k = 0; k < total_lookups; ++k) {
+            uint32_t s = found_slots[k];
+            if (slot_freq_[s] < 3) ++slot_freq_[s];
+        }
+    } else {
+        for (int m = 0; m < M; ++m) {
+            const uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+            const int cnt_m = scratch_counts_[static_cast<size_t>(m)];
+            for (int i = 0; i < cnt_m; ++i) {
+                uint32_t s = key_to_slot_.find(rows_m[i] / entries_per_page);
+                if (s != FlatKeyMap::kNotFound && slot_freq_[s] < 3) ++slot_freq_[s];
+            }
+        }
+    }
+
+    for (int m = 0; m < M; ++m) {
+        const uint16_t* const* ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+        const int cnt_m = scratch_counts_[static_cast<size_t>(m)];
+        if (cfg_.qwen4_concat_mode) {
+            concat_heads_avx2_f16c(ptrs_m, cnt_m,
+                                   pinned_out_ + static_cast<size_t>(m) * cfg_.embed_dim);
+        } else {
+            sum_rows_avx2_f16c(ptrs_m, cnt_m,
+                               pinned_out_ + static_cast<size_t>(m) * cfg_.embed_dim);
+        }
+    }
+
+    HIP_CHECK(hipMemcpyAsync(d_gpu_dst, pinned_out_, static_cast<size_t>(M) * out_vec_bytes_,
+                             hipMemcpyHostToDevice, compute_stream));
+    return true;
+}
+
+void TieredEngramStore::prewarm_sequence(const int32_t* tokens, size_t len, bool count_in_stats) {
+    if (!tokens || len == 0) return;
+
+    const size_t entry_bytes = cfg_.qwen4_concat_mode
+        ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
+        : row_bytes_;
+    const size_t entries_per_page = row_bytes_ / entry_bytes;
+
+    std::vector<UringBatchReader::ReadReq> reqs;
+    reqs.reserve(std::min<size_t>(len * 16, 4096));
+
+    if (++cur_epoch_ == 0) {
+        std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+        cur_epoch_ = 1;
+    }
+
+    uint64_t rows[kMaxHeads];
+    int cnt = 0;
+    for (size_t idx = 0; idx < len; ++idx) {
+        int32_t t2 = (idx >= 2) ? tokens[idx - 2] : cfg_.eos_token_id;
+        int32_t t1 = (idx >= 1) ? tokens[idx - 1] : cfg_.eos_token_id;
+        int32_t t0 = tokens[idx];
+        hash_ngrams(t2, t1, t0, rows, cnt);
+        for (int i = 0; i < cnt; ++i) {
+            const uint64_t page_key = rows[i] / entries_per_page;
+            uint32_t slot = key_to_slot_.find(page_key);
+            if (slot != FlatKeyMap::kNotFound) {
+                if (slot_freq_[slot] < 3) ++slot_freq_[slot];
+                slot_epoch_[slot] = cur_epoch_;
+                if (count_in_stats) {
+                    ++stats_.lookups;
+                    ++stats_.cache_hits;
+                }
+            } else {
+                uint32_t new_slot = allocate_slot_s3fifo(page_key);
+                uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
+                reqs.push_back({page_key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)});
+                if (count_in_stats) {
+                    ++stats_.lookups;
+                }
+            }
+        }
+        // Flush in chunks of 2048 pages so `slot_epoch_` never pins more than a tiny fraction of S3-FIFO
+        if (reqs.size() >= 2048) {
+            auto t_a = std::chrono::steady_clock::now();
+            reader_.read_batch(reqs.data(), static_cast<int>(reqs.size()));
+            auto t_b = std::chrono::steady_clock::now();
+            if (count_in_stats) {
+                stats_.nvme_reads += reqs.size();
+                stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t_b - t_a).count();
+            }
+            reqs.clear();
+            if (++cur_epoch_ == 0) {
+                std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+                cur_epoch_ = 1;
+            }
+        }
+    }
+
+    if (!reqs.empty()) {
+        auto t_a = std::chrono::steady_clock::now();
+        reader_.read_batch(reqs.data(), static_cast<int>(reqs.size()));
+        auto t_b = std::chrono::steady_clock::now();
+        if (count_in_stats) {
+            stats_.nvme_reads += reqs.size();
+            stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t_b - t_a).count();
         }
     }
 }
@@ -674,11 +872,9 @@ void TieredEngramStore::prefetch_batch_async(
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [&] { return job_done_; });
     job_M_ = M;
-    for (int m = 0; m < M; ++m) {
-        job_t2_[m] = tok_m2[m];
-        job_t1_[m] = tok_m1[m];
-        job_t0_[m] = tok_cur[m];
-    }
+    std::memcpy(job_t2_.data(), tok_m2, static_cast<size_t>(M) * sizeof(int32_t));
+    std::memcpy(job_t1_.data(), tok_m1, static_cast<size_t>(M) * sizeof(int32_t));
+    std::memcpy(job_t0_.data(), tok_cur, static_cast<size_t>(M) * sizeof(int32_t));
     job_gpu_dst_ = d_gpu_dst;
     job_stream_ = dma_stream;
     job_event_ = ready_event;
@@ -694,9 +890,12 @@ void TieredEngramStore::wait_prefetch_submitted() {
 }
 
 void TieredEngramStore::worker_loop() {
+    std::vector<int32_t> t2(static_cast<size_t>(kMaxBatchM));
+    std::vector<int32_t> t1(static_cast<size_t>(kMaxBatchM));
+    std::vector<int32_t> t0(static_cast<size_t>(kMaxBatchM));
+
     while (true) {
         int M = 1;
-        int32_t t2[kMaxBatchM], t1[kMaxBatchM], t0[kMaxBatchM];
         __half* dst = nullptr;
         hipStream_t stream = nullptr;
         hipEvent_t ev = nullptr;
@@ -705,18 +904,18 @@ void TieredEngramStore::worker_loop() {
             cv_req_.wait(lk, [&] { return stop_ || has_job_; });
             if (stop_) return;
             M = job_M_;
-            for (int m = 0; m < M; ++m) {
-                t2[m] = job_t2_[m];
-                t1[m] = job_t1_[m];
-                t0[m] = job_t0_[m];
-            }
-            dst = job_gpu_dst_; stream = job_stream_; ev = job_event_;
+            std::memcpy(t2.data(), job_t2_.data(), static_cast<size_t>(M) * sizeof(int32_t));
+            std::memcpy(t1.data(), job_t1_.data(), static_cast<size_t>(M) * sizeof(int32_t));
+            std::memcpy(t0.data(), job_t0_.data(), static_cast<size_t>(M) * sizeof(int32_t));
+            dst = job_gpu_dst_;
+            stream = job_stream_;
+            ev = job_event_;
             has_job_ = false;
         }
 
-        gather_batch_to_host(t2, t1, t0, M, pinned_out_);
+        gather_batch_to_host(t2.data(), t1.data(), t0.data(), M, pinned_out_);
 
-        // Async 4..16 KiB DMA over PCIe 5.0 x16 (<1 us) + signal Layer 1 PLE event
+        // Async 4 KiB..1 MiB DMA over PCIe 5.0 x16 + signal Layer 1 PLE event
         HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, static_cast<size_t>(M) * out_vec_bytes_,
                                  hipMemcpyHostToDevice, stream));
         if (ev) HIP_CHECK(hipEventRecord(ev, stream));

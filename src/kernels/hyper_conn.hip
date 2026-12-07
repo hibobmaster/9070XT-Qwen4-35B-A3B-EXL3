@@ -32,6 +32,15 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+constexpr int kHcCounterBanks = 64;
+__device__ float g_hc_inj_part[kHcCounterBanks][256][4][4];
+__device__ uint32_t g_hc_inj_done[kHcCounterBanks][256];
+
+__device__ __forceinline__ int hc_ptr_bank(const void* p) {
+    uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    return static_cast<int>(((u >> 8) ^ (u >> 15)) & (kHcCounterBanks - 1));
+}
+
 __global__ __launch_bounds__(256)
 void rmsnorm_fp16_kernel(
     const __half* __restrict__ in,
@@ -971,6 +980,172 @@ void hc_block_inject_proj_kernel(
 }
 
 __global__ __launch_bounds__(256)
+void hc_block_inject_proj_general_kernel(
+    const __half* __restrict__ hc_normed,
+    const __half* __restrict__ block_inject_w,
+    float* __restrict__ inject_w,
+    int M,
+    int hc_dim)
+{
+    const int c = blockIdx.x;          // 0..3
+    const int m_base = blockIdx.y * 4;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const __half* w_row = block_inject_w + static_cast<size_t>(c) * hc_dim;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int k = tid * 8; k < hc_dim; k += 256 * 8) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m_base + m < M) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(
+                    hc_normed + static_cast<size_t>(m_base + m) * hc_dim + k);
+                const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+                acc[m] = hc_fdot2_h2(x2[0], w2[0], acc[m]);
+                acc[m] = hc_fdot2_h2(x2[1], w2[1], acc[m]);
+                acc[m] = hc_fdot2_h2(x2[2], w2[2], acc[m]);
+                acc[m] = hc_fdot2_h2(x2[3], w2[3], acc[m]);
+            }
+        }
+    }
+
+    __shared__ float s_red[4][8];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) s_red[m][warp] = s;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m_base + m < M) {
+                float v = (lane < 8) ? s_red[m][lane] : 0.0f;
+                v = warp_reduce_sum(v);
+                if (lane == 0) {
+                    inject_w[static_cast<size_t>(m_base + m) * 4 + c] = 2.0f * sigmoid_f32(v * 0.25f);
+                }
+            }
+        }
+    }
+}
+
+// Fused Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..256)
+__global__ __launch_bounds__(256)
+void hc_norm_and_inject_proj_2k_kernel(
+    const __half* __restrict__ streams,        // [M, 4, 2048]
+    const __half* __restrict__ hc_norm_w,      // [4, 2048]
+    const __half* __restrict__ block_inject_w, // [4, 8192]
+    __half* __restrict__ hc_normed,            // [M, 4, 2048]
+    float* __restrict__ inject_w,              // [M, 4]
+    float eps)
+{
+    constexpr int D = 2048;
+    constexpr int HC_DIM = 8192;
+    const int g = blockIdx.x;    // 0..3
+    const int m = blockIdx.y;    // 0..M-1 (M <= 256)
+    const int tid = threadIdx.x; // 0..255
+    const int lane = tid & 31;
+    const int warp = tid >> 5;   // 0..7
+    const int col = tid * 8;     // 0..2040
+
+    const size_t group_off = (static_cast<size_t>(m) * 4 + g) * D + col;
+    const size_t w_off     = static_cast<size_t>(g) * D + col;
+
+    const uint4 xv = *reinterpret_cast<const uint4*>(streams + group_off);
+    const uint4 wv = *reinterpret_cast<const uint4*>(hc_norm_w + w_off);
+    const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+    const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+
+    float xf[8];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 p = __half22float2(x2[i]);
+        xf[i * 2 + 0] = p.x;
+        xf[i * 2 + 1] = p.y;
+        sum_sq = fmaf(p.x, p.x, fmaf(p.y, p.y, sum_sq));
+    }
+
+    sum_sq = warp_reduce_sum(sum_sq);
+    __shared__ float s_warp[4][8];
+    if (lane == 0) s_warp[0][warp] = sum_sq;
+    __syncthreads();
+
+    if (warp == 0) {
+        float total = (lane < 8) ? s_warp[0][lane] : 0.0f;
+        total = warp_reduce_sum(total);
+        if (lane == 0) s_warp[0][0] = rsqrtf(total * (1.0f / static_cast<float>(D)) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_warp[0][0];
+
+    uint4 out_v;
+    __half2* out2 = reinterpret_cast<__half2*>(&out_v);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 wp = __half22float2(w2[i]);
+        const float n0 = xf[i * 2 + 0] * inv_rms * (1.0f + wp.x);
+        const float n1 = xf[i * 2 + 1] * inv_rms * (1.0f + wp.y);
+        out2[i] = __floats2half2_rn(n0, n1);
+    }
+    *reinterpret_cast<uint4*>(hc_normed + group_off) = out_v;
+
+    float inj_acc[4] = {0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint4 bwv = *reinterpret_cast<const uint4*>(
+            block_inject_w + static_cast<size_t>(c) * HC_DIM + w_off);
+        const __half2* bw2 = reinterpret_cast<const __half2*>(&bwv);
+        inj_acc[c] = hc_fdot2_h2(out2[0], bw2[0], inj_acc[c]);
+        inj_acc[c] = hc_fdot2_h2(out2[1], bw2[1], inj_acc[c]);
+        inj_acc[c] = hc_fdot2_h2(out2[2], bw2[2], inj_acc[c]);
+        inj_acc[c] = hc_fdot2_h2(out2[3], bw2[3], inj_acc[c]);
+        float s = warp_reduce_sum(inj_acc[c]);
+        if (lane == 0) s_warp[c][warp] = s;
+    }
+    __syncthreads();
+
+    const int bank = hc_ptr_bank(inject_w);
+    if (warp == 0 && lane < 8) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float v = s_warp[c][lane];
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+            if (lane == 0) {
+                g_hc_inj_part[bank][m][g][c] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t done = __hip_atomic_fetch_add(
+            &g_hc_inj_done[bank][m], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == 4u) {
+            __hip_atomic_store(&g_hc_inj_done[bank][m], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int gg = 0; gg < 4; ++gg) {
+                    sum += __hip_atomic_load(&g_hc_inj_part[bank][m][gg][c],
+                                             __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                inject_w[static_cast<size_t>(m) * 4 + c] = 2.0f * sigmoid_f32(sum * 0.25f);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
 void hc_inject_add_dynamic_kernel(
     __half* __restrict__ streams,
     const __half* __restrict__ sub_out,
@@ -1035,6 +1210,52 @@ void dense_gemv_fp16_kernel(
         float s = warp_reduce_sum(acc[m]);
         if (lane == 0) {
             y[static_cast<size_t>(m) * N + n] = __float2half_rn(s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dense_gemv_general_m_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ w,
+    __half* __restrict__ y,
+    int M,
+    int K,
+    int N)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    const int m_base = blockIdx.y * 4;
+    if (n >= N) return;
+
+    const __half* w_row = w + static_cast<size_t>(n) * K;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m_base + m < M) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(
+                    x + static_cast<size_t>(m_base + m) * K + k);
+                const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+                acc[m] = hc_fdot2_h2(x2[0], w2[0], acc[m]);
+                acc[m] = hc_fdot2_h2(x2[1], w2[1], acc[m]);
+                acc[m] = hc_fdot2_h2(x2[2], w2[2], acc[m]);
+                acc[m] = hc_fdot2_h2(x2[3], w2[3], acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if (m_base + m < M) {
+            float s = warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                y[static_cast<size_t>(m_base + m) * N + n] = __float2half_rn(s);
+            }
         }
     }
 }
@@ -1509,9 +1730,32 @@ void hc_block_inject_proj_fp16(
     } else if (M == 4) {
         hc_block_inject_proj_kernel<4><<<dim3(4), dim3(256), 0, stream>>>(d_hc_normed, d_block_inject_w, d_inject_w, hc_dim);
     } else {
-        throw std::invalid_argument("hc_block_inject_proj_fp16: M must be in 1..4");
+        hc_block_inject_proj_general_kernel<<<dim3(4, (M + 3) / 4), dim3(256), 0, stream>>>(
+            d_hc_normed, d_block_inject_w, d_inject_w, M, hc_dim);
     }
     HIP_CHECK(hipGetLastError());
+}
+
+void hc_norm_and_inject_proj_fp16(
+    const __half* d_streams,
+    const __half* d_hc_norm_w,
+    const __half* d_block_inject_w,
+    __half* d_hc_normed,
+    float* d_inject_w,
+    int M,
+    int D,
+    float eps,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    if (D == 2048 && M <= 256) {
+        hc_norm_and_inject_proj_2k_kernel<<<dim3(4, M), dim3(256), 0, stream>>>(
+            d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+    rmsnorm_centered_grouped_fp16(d_streams, d_hc_norm_w, d_hc_normed, M, 4, D, eps, stream);
+    hc_block_inject_proj_fp16(d_hc_normed, d_block_inject_w, d_inject_w, M, 4 * D, stream);
 }
 
 void hc_inject_add_dynamic_fp16(
@@ -1550,7 +1794,8 @@ void dense_gemv_fp16(
     } else if (M == 4) {
         dense_gemv_fp16_kernel<4><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
     } else {
-        throw std::invalid_argument("dense_gemv_fp16: M must be in 1..4");
+        dense_gemv_general_m_kernel<<<dim3((N + 7) / 8, (M + 3) / 4), block, 0, stream>>>(
+            d_x, d_w, d_y, M, K, N);
     }
     HIP_CHECK(hipGetLastError());
 }

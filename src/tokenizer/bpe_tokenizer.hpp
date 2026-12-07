@@ -13,7 +13,17 @@ namespace qwen4 {
 struct ChatMessage {
     std::string role;
     std::string content;
+    std::string reasoning;  // Optional reasoning_content / reasoning for Qwen4 <think>...</think>
+
+    ChatMessage() = default;
+    ChatMessage(std::string r, std::string c, std::string reas = {})
+        : role(std::move(r)), content(std::move(c)), reasoning(std::move(reas)) {}
 };
+
+// Normalize thinking level / reasoning_effort / enable_thinking to one of:
+//   "" (unspecified legacy ChatML), "off", "low", "high", "xhigh".
+std::string normalize_thinking_effort(const std::string& raw_effort,
+                                      int enable_thinking_tri = -1);
 
 struct TokenizerCacheStats {
     uint64_t lookups = 0;
@@ -61,29 +71,53 @@ public:
         std::vector<size_t>* out_boundary_positions = nullptr,
         bool add_generation_prompt = true) const;
 
+    // Prefix-cache-preserving Qwen4 multi-turn formatter & encoder:
+    //   - Keeps the root system prompt and all prior turns 100% invariant to thinking-level changes!
+    //   - Places the active turn's reasoning-effort directive & <think> / <think></think> prefix
+    //     solely at the active turn tail so changing thinking level mid-conversation never invalidates
+    //     any prior KV pages or Gated DeltaNet recurrent states.
+    std::string format_qwen4_messages(
+        const std::vector<ChatMessage>& messages,
+        const std::string& thinking_effort,
+        bool add_generation_prompt = true) const;
+
+    std::vector<int32_t> encode_qwen4_messages(
+        const std::vector<ChatMessage>& messages,
+        const std::string& thinking_effort,
+        std::vector<size_t>* out_boundary_positions = nullptr,
+        bool add_generation_prompt = true) const;
+
     TokenizerCacheStats cache_stats() const;
     void clear_cache() const;
 
     int32_t eos_token_id() const { return eos_id_; }
+    int32_t im_start_token_id() const { return im_start_id_; }
     int32_t im_end_token_id() const { return im_end_id_; }
+    int32_t think_start_token_id() const { return think_start_id_; }
+    int32_t think_end_token_id() const { return think_end_id_; }
+    int32_t newline_token_id() const { return newline_id_; }
     size_t vocab_size() const { return id_to_token_.size(); }
     bool is_loaded() const { return !id_to_token_.empty(); }
 
 private:
     static constexpr size_t kPieceCacheMaxEntries = 65536;
+    static constexpr size_t kChunkCacheMaxEntries = 4096;
 
     void init_byte_tables();
     void encode_bpe_piece(const std::string& piece, std::vector<int32_t>& out) const;
+    std::vector<int32_t> encode_cached_chunk(const std::string& chunk) const;
 
     // Vocab & merges
     std::unordered_map<std::string, int32_t> token_to_id_;
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, uint32_t> merge_ranks_;  // key = "tokA\x1f tokB"
 
-    // Bounded thread-safe BPE piece cache (piece -> token IDs)
+    // Bounded thread-safe BPE piece & message-chunk caches
     mutable std::mutex cache_mu_;
     mutable std::unordered_map<std::string, std::vector<int32_t>> piece_cache_;
     mutable std::deque<std::string> piece_cache_fifo_;
+    mutable std::unordered_map<std::string, std::vector<int32_t>> chunk_cache_;
+    mutable std::deque<std::string> chunk_cache_fifo_;
     mutable std::atomic<uint64_t> cache_lookups_{0};
     mutable std::atomic<uint64_t> cache_hits_{0};
 
@@ -95,13 +129,18 @@ private:
     };
     std::vector<SpecialTok> special_tokens_;
     std::vector<uint8_t> is_special_id_;
+    std::vector<uint8_t> is_control_skip_id_;
 
     // GPT-2 / Qwen byte <-> unicode UTF-8 string tables
     std::string byte_to_utf8_[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte_;
 
     int32_t eos_id_ = 248044;
+    int32_t im_start_id_ = 248045;
     int32_t im_end_id_ = 248046;
+    int32_t think_start_id_ = 248068;
+    int32_t think_end_id_ = 248069;
+    int32_t newline_id_ = 198;
 };
 
 }  // namespace qwen4

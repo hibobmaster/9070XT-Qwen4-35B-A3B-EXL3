@@ -49,6 +49,20 @@ void exl3_gemv_forward(
     int M,
     hipStream_t stream = nullptr);
 
+// Fused Qwen4 Hyper-Connection Up-Projection + Scaled SiLU + Gated Stream Mix (M in [1..4]):
+//   1. mid_act = silu(d_hc_mid * inv_hc_count)
+//   2. mix_logits = WHT_128( WHT_128(mid_act * w_up.suh) @ w_up.trellis ) * w_up.svh   ([M, 4, D])
+//   3. d_x_norm[m, d] = (1/4) * sum_{c=0..3} sigmoid(mix_logits[m, c, d]) * d_hc_normed[m, c, d]
+// Collapses silu_scale_inplace + w_up EXL3 GEMV + hc_gated_mix_mean into ONE zero-scratch launch!
+void exl3_hc_up_silu_gated_mix_fp16(
+    const Exl3LinearGpu& w_up,      // K=256, N=8192 (4 * 2048)
+    const __half* d_hc_mid,         // [M, 256] raw output of input_mix_down
+    const __half* d_hc_normed,      // [M, 4, 2048] output of hc_norm
+    __half* d_x_norm,               // [M, 2048] mixed sublayer input
+    float inv_hc_count,             // 0.25f
+    int M,
+    hipStream_t stream = nullptr);
+
 // Raw EXL3 GEMV in rotated space (no input/output WHT, useful for microbenchmarking raw BW
 // or when WHT is shared across 8 MoE experts).
 void exl3_gemv_raw(

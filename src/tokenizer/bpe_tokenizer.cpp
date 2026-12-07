@@ -351,17 +351,31 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
 
     id_to_token_.resize(static_cast<size_t>(max_id + 1));
     is_special_id_.assign(static_cast<size_t>(max_id + 1), 0);
+    is_control_skip_id_.assign(static_cast<size_t>(max_id + 1), 0);
     for (const auto& [tok, id] : token_to_id_) {
         if (id >= 0 && static_cast<size_t>(id) < id_to_token_.size()) {
             id_to_token_[static_cast<size_t>(id)] = tok;
         }
     }
+    auto nl_it = token_to_id_.find(byte_to_utf8_[static_cast<unsigned char>('\n')]);
+    if (nl_it != token_to_id_.end()) newline_id_ = nl_it->second;
+
     for (const auto& st : special_tokens_) {
         if (st.id >= 0 && static_cast<size_t>(st.id) < is_special_id_.size()) {
             is_special_id_[static_cast<size_t>(st.id)] = st.is_special ? 1 : 0;
+            // Preserve <think>, </think>, <tool_call>, </tool_call>, <tool_response>, </tool_response>
+            // during skip_special_tokens decode so multi-turn assistant messages round-trip losslessly!
+            const bool is_semantic_xml =
+                (st.content == "<think>" || st.content == "</think>" ||
+                 st.content == "<tool_call>" || st.content == "</tool_call>" ||
+                 st.content == "<tool_response>" || st.content == "</tool_response>");
+            is_control_skip_id_[static_cast<size_t>(st.id)] = (st.is_special && !is_semantic_xml) ? 1 : 0;
         }
         if (st.content == "<|endoftext|>") eos_id_ = st.id;
-        if (st.content == "<|im_end|>") im_end_id_ = st.id;
+        if (st.content == "<|im_start|>")  im_start_id_ = st.id;
+        if (st.content == "<|im_end|>")    im_end_id_ = st.id;
+        if (st.content == "<think>")       think_start_id_ = st.id;
+        if (st.content == "</think>")      think_end_id_ = st.id;
     }
 
     // Sort special tokens longest-first for greedy matching
@@ -502,8 +516,8 @@ std::string BpeTokenizer::decode(const std::vector<int32_t>& ids, bool skip_spec
     std::string out;
     for (int32_t id : ids) {
         if (skip_special_tokens && id >= 0 &&
-            static_cast<size_t>(id) < is_special_id_.size() &&
-            is_special_id_[static_cast<size_t>(id)]) {
+            static_cast<size_t>(id) < is_control_skip_id_.size() &&
+            is_control_skip_id_[static_cast<size_t>(id)]) {
             continue;
         }
         out += decode_token(id);
@@ -541,6 +555,103 @@ std::string BpeTokenizer::format_messages(
     return p;
 }
 
+std::string normalize_thinking_effort(const std::string& raw_effort, int enable_thinking_tri) {
+    std::string s;
+    s.reserve(raw_effort.size());
+    for (char c : raw_effort) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    if (enable_thinking_tri == 0) {
+        return "off";
+    }
+    if (s == "off" || s == "none" || s == "disabled" || s == "disable" || s == "false" || s == "0") {
+        return "off";
+    }
+    if (s == "low" || s == "minimal" || s == "light" || s == "1") {
+        return "low";
+    }
+    if (s == "medium" || s == "med" || s == "normal" || s == "default" || s == "2") {
+        return "high";
+    }
+    if (s == "high" || s == "enabled" || s == "enable" || s == "true" || s == "3") {
+        return "high";
+    }
+    if (s == "xhigh" || s == "very_high" || s == "max" || s == "maximum" || s == "4") {
+        return "xhigh";
+    }
+    if (enable_thinking_tri == 1) {
+        return "high";
+    }
+    return "";
+}
+
+namespace {
+
+// Strip mutable "Reasoning effort is set to <level>." header from a system message so root
+// system prompts remain 100% token-invariant when thinking level changes mid-conversation.
+std::string strip_leading_effort_directive(const std::string& sys_content) {
+    const std::string pfx = "Reasoning effort is set to ";
+    if (sys_content.compare(0, pfx.size(), pfx) != 0) return sys_content;
+    size_t dot = sys_content.find('.', pfx.size());
+    if (dot == std::string::npos || dot > pfx.size() + 12) return sys_content;
+    size_t rest = dot + 1;
+    while (rest < sys_content.size() &&
+           (sys_content[rest] == ' ' || sys_content[rest] == '\t' ||
+            sys_content[rest] == '\r' || sys_content[rest] == '\n')) {
+        ++rest;
+    }
+    return sys_content.substr(rest);
+}
+
+std::string format_qwen4_assistant_turn(const ChatMessage& m) {
+    std::string body;
+    size_t first_non_ws = 0;
+    while (first_non_ws < m.content.size() &&
+           std::isspace(static_cast<unsigned char>(m.content[first_non_ws]))) {
+        ++first_non_ws;
+    }
+    if (m.reasoning.empty() && m.content.compare(first_non_ws, 7, "<think>") == 0) {
+        body = m.content.substr(first_non_ws);
+    } else {
+        body = "<think>" + m.reasoning + "</think>" + m.content;
+    }
+    return "<|im_start|>assistant\n" + body + "<|im_end|>\n";
+}
+
+}  // namespace
+
+std::vector<int32_t> BpeTokenizer::encode_cached_chunk(const std::string& chunk) const {
+    if (chunk.empty()) return {};
+    if (chunk.size() <= 65536) {
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            auto it = chunk_cache_.find(chunk);
+            if (it != chunk_cache_.end()) {
+                const uint64_t weight = std::max<uint64_t>(1, it->second.size());
+                cache_lookups_.fetch_add(weight, std::memory_order_relaxed);
+                cache_hits_.fetch_add(weight, std::memory_order_relaxed);
+                return it->second;
+            }
+        }
+        auto ids = encode(chunk);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            if (chunk_cache_.find(chunk) == chunk_cache_.end()) {
+                if (chunk_cache_.size() >= kChunkCacheMaxEntries && !chunk_cache_fifo_.empty()) {
+                    chunk_cache_.erase(chunk_cache_fifo_.front());
+                    chunk_cache_fifo_.pop_front();
+                }
+                chunk_cache_fifo_.push_back(chunk);
+                chunk_cache_.emplace(chunk, ids);
+            }
+        }
+        return ids;
+    }
+    return encode(chunk);
+}
+
 std::vector<int32_t> BpeTokenizer::encode_chat_messages(
     const std::vector<ChatMessage>& messages,
     std::vector<size_t>* out_boundary_positions,
@@ -558,7 +669,7 @@ std::vector<int32_t> BpeTokenizer::encode_chat_messages(
         chunk += "\n";
         chunk += m.content;
         chunk += "<|im_end|>\n";
-        auto msg_ids = encode(chunk);
+        auto msg_ids = encode_cached_chunk(chunk);
         ids.insert(ids.end(), msg_ids.begin(), msg_ids.end());
 
         // Record exact semantic boundary (system prompt end & each prior turn end)
@@ -569,7 +680,126 @@ std::vector<int32_t> BpeTokenizer::encode_chat_messages(
     }
 
     if (add_generation_prompt) {
-        auto gen_ids = encode("<|im_start|>assistant\n");
+        auto gen_ids = encode_cached_chunk("<|im_start|>assistant\n");
+        ids.insert(ids.end(), gen_ids.begin(), gen_ids.end());
+    }
+    return ids;
+}
+
+std::string BpeTokenizer::format_qwen4_messages(
+    const std::vector<ChatMessage>& messages,
+    const std::string& thinking_effort,
+    bool add_generation_prompt) const
+{
+    const std::string eff = normalize_thinking_effort(thinking_effort);
+    const std::string active_eff = eff.empty() ? "high" : eff;
+
+    // Locate final user/tool turn so active effort directive attaches ONLY to the live tail turn!
+    ssize_t last_user_idx = -1;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role == "user" || messages[i].role == "tool") {
+            last_user_idx = static_cast<ssize_t>(i);
+        }
+    }
+
+    std::string out;
+    bool injected_effort = false;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (static_cast<ssize_t>(i) == last_user_idx && active_eff != "off" && !injected_effort) {
+            out += "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
+            injected_effort = true;
+        }
+        const auto& m = messages[i];
+        const std::string role = (m.role == "developer") ? "system" : m.role;
+        if (role == "system") {
+            std::string clean_sys = strip_leading_effort_directive(m.content);
+            if (!clean_sys.empty()) {
+                out += "<|im_start|>system\n" + clean_sys + "<|im_end|>\n";
+            }
+        } else if (role == "assistant") {
+            out += format_qwen4_assistant_turn(m);
+        } else if (role == "tool") {
+            out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+        } else {
+            out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        }
+    }
+    if (!injected_effort && active_eff != "off") {
+        out += "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
+    }
+    if (add_generation_prompt) {
+        out += "<|im_start|>assistant\n<think>";
+        if (active_eff == "off") {
+            out += "</think>";
+        }
+    }
+    return out;
+}
+
+std::vector<int32_t> BpeTokenizer::encode_qwen4_messages(
+    const std::vector<ChatMessage>& messages,
+    const std::string& thinking_effort,
+    std::vector<size_t>* out_boundary_positions,
+    bool add_generation_prompt) const
+{
+    const std::string eff = normalize_thinking_effort(thinking_effort);
+    if (eff.empty()) {
+        return encode_chat_messages(messages, out_boundary_positions, add_generation_prompt);
+    }
+
+    std::vector<int32_t> ids;
+    if (out_boundary_positions) out_boundary_positions->clear();
+
+    ssize_t last_user_idx = -1;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role == "user" || messages[i].role == "tool") {
+            last_user_idx = static_cast<ssize_t>(i);
+        }
+    }
+
+    bool injected_effort = false;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (static_cast<ssize_t>(i) == last_user_idx && eff != "off" && !injected_effort) {
+            std::string eff_chunk = "<|im_start|>system\nReasoning effort is set to " + eff + ".<|im_end|>\n";
+            auto e_ids = encode_cached_chunk(eff_chunk);
+            ids.insert(ids.end(), e_ids.begin(), e_ids.end());
+            injected_effort = true;
+        }
+        const auto& m = messages[i];
+        const std::string role = (m.role == "developer") ? "system" : m.role;
+        std::string chunk;
+        if (role == "system") {
+            std::string clean_sys = strip_leading_effort_directive(m.content);
+            if (!clean_sys.empty()) {
+                chunk = "<|im_start|>system\n" + clean_sys + "<|im_end|>\n";
+            }
+        } else if (role == "assistant") {
+            chunk = format_qwen4_assistant_turn(m);
+        } else if (role == "tool") {
+            chunk = "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+        } else {
+            chunk = "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        }
+        if (!chunk.empty()) {
+            auto msg_ids = encode_cached_chunk(chunk);
+            ids.insert(ids.end(), msg_ids.begin(), msg_ids.end());
+            if (out_boundary_positions && !ids.empty()) {
+                out_boundary_positions->push_back(ids.size());
+            }
+        }
+    }
+
+    if (!injected_effort && eff != "off") {
+        std::string eff_chunk = "<|im_start|>system\nReasoning effort is set to " + eff + ".<|im_end|>\n";
+        auto e_ids = encode_cached_chunk(eff_chunk);
+        ids.insert(ids.end(), e_ids.begin(), e_ids.end());
+    }
+
+    if (add_generation_prompt) {
+        const char* gen_pfx = (eff == "off")
+            ? "<|im_start|>assistant\n<think></think>"
+            : "<|im_start|>assistant\n<think>";
+        auto gen_ids = encode_cached_chunk(gen_pfx);
         ids.insert(ids.end(), gen_ids.begin(), gen_ids.end());
     }
     return ids;
@@ -580,7 +810,7 @@ TokenizerCacheStats BpeTokenizer::cache_stats() const {
     TokenizerCacheStats s;
     s.lookups = cache_lookups_.load(std::memory_order_relaxed);
     s.hits = cache_hits_.load(std::memory_order_relaxed);
-    s.entries = piece_cache_.size();
+    s.entries = piece_cache_.size() + chunk_cache_.size();
     return s;
 }
 
@@ -588,6 +818,8 @@ void BpeTokenizer::clear_cache() const {
     std::lock_guard<std::mutex> lk(cache_mu_);
     piece_cache_.clear();
     piece_cache_fifo_.clear();
+    chunk_cache_.clear();
+    chunk_cache_fifo_.clear();
     cache_lookups_.store(0, std::memory_order_relaxed);
     cache_hits_.store(0, std::memory_order_relaxed);
 }

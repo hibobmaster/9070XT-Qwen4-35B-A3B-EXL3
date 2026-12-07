@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     int max_tokens = 256;
     std::string prompt_text;
     std::string effort = "off";
-    size_t prefix_cache_slots = 8;
+    size_t prefix_cache_slots = 32;
     std::string model_dir;
 
     for (int i = 1; i < argc; ++i) {
@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
         else if (arg == "--no-hip-graph") srv_cfg.use_hip_graph = false;
         else if (arg == "--no-batched-prefill") srv_cfg.use_batched_prefill = false;
+        else if (arg == "--no-speculative") srv_cfg.use_speculative_decode = false;
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
         else if (arg == "--eval") run_eval = true;
@@ -261,10 +262,11 @@ int main(int argc, char** argv) {
 
     std::printf("Qwen4-HIP OpenAI-compatible server listening on http://%s:%d\n",
                 srv_cfg.host.c_str(), bound);
-    std::printf("Features: PrefixCache=%s (%zu slots) | HIPGraph=%s | BatchedM4Prefill=%s | KeepAlive+SSE\n",
+    std::printf("Features: PrefixCache=%s (%zu slots, EffortInvariant) | HIPGraph=%s | WMMA+SpecDecode=%s/%s | KeepAlive+SSE\n",
                 srv_cfg.use_prefix_cache ? "ON" : "OFF", prefix_cache_slots,
                 srv_cfg.use_hip_graph ? "ON" : "OFF",
-                srv_cfg.use_batched_prefill ? "ON" : "OFF");
+                srv_cfg.use_batched_prefill ? "ON" : "OFF",
+                srv_cfg.use_speculative_decode ? "ON" : "OFF");
     std::printf("Endpoints: GET /health | GET /v1/models | GET /v1/metrics | "
                 "POST /v1/chat/completions | POST /v1/completions\n");
     std::fflush(stdout);

@@ -19,6 +19,8 @@ namespace qwen4 {
 
 namespace {
 
+constexpr size_t kNgramTableSize = 65536;  // Power of 2 (2 MiB host RAM)
+
 inline uint16_t bf16_to_fp16_u16(uint16_t bf16) {
     uint32_t bits = static_cast<uint32_t>(bf16) << 16;
     float f;
@@ -45,6 +47,14 @@ inline uint32_t mix32(uint32_t x) {
     return x ^ (x >> 16);
 }
 
+inline size_t trigram_slot(int32_t k2, int32_t k1, int32_t k0) {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k2)) * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k1)) * 0xbf58476d1ce4e5b9ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k0)) * 0x94d049bb133111ebULL;
+    h ^= (h >> 31);
+    return static_cast<size_t>(h & (kNgramTableSize - 1));
+}
+
 }  // namespace
 
 Qwen4DecodeEngine::~Qwen4DecodeEngine() {
@@ -52,21 +62,33 @@ Qwen4DecodeEngine::~Qwen4DecodeEngine() {
 }
 
 void Qwen4DecodeEngine::free_all() {
-    graph_seg0_.reset();
-    graph_seg1_.reset();
-    graph_prefill_m1_seg1_.reset();
-    graph_prefill_m4_seg0_.reset();
-    graph_prefill_m4_seg1_.reset();
+    for (int m = 0; m < 5; ++m) {
+        graph_full_m_[m].reset();
+        graph_full_nohead_m_[m].reset();
+        graph_seg0_m_[m].reset();
+        graph_seg1_m_[m].reset();
+        graph_seg1_nohead_m_[m].reset();
+    }
     graph_verify_m4_.reset();
     graph_mtp_draft_.reset();
+    for (int b = 0; b < 4; ++b) {
+        graph_prefill_full_[b].reset();
+        graph_prefill_seg0_[b].reset();
+        graph_prefill_seg1_[b].reset();
+        prefill_graph_full_captured_[b] = false;
+        prefill_graph_split_captured_[b] = false;
+    }
+    persistent_graphs_captured_ = false;
     hip_graph_captures_ = 0;
 
     prefix_cache_.reset();
     page_table_is_identity_ = true;
 
     has_mtp_layer_ = false;
+    has_mtp_hc_mixer_ = false;
     ple_ = PleWeightsGpu{};
     final_hc_mixer_ = FinalHyperConnMixerGpu{};
+    mtp_hc_mixer_ = FinalHyperConnMixerGpu{};
     d_mtp_k_pages_ = nullptr;
     d_mtp_v_pages_ = nullptr;
     d_mtp_idx_k_cache_ = nullptr;
@@ -75,6 +97,7 @@ void Qwen4DecodeEngine::free_all() {
     d_hc_mid_ = nullptr;
     d_hc_mix_logits_ = nullptr;
     d_hc_inject_w_ = nullptr;
+    d_y_rot_ = nullptr;
     d_q_raw_ = nullptr;
     d_attn_gate_ = nullptr;
     d_idx_qk_ = nullptr;
@@ -88,6 +111,7 @@ void Qwen4DecodeEngine::free_all() {
     d_ple_conv_state_ = nullptr;
     d_step_meta_ = nullptr;
     d_recurrent_slab_ = nullptr;
+    d_recurrent_backup_ = nullptr;
     recurrent_slab_bytes_ = 0;
     max_kv_pages_ = 0;
     max_compressed_blocks_ = 0;
@@ -114,6 +138,145 @@ void Qwen4DecodeEngine::free_all() {
     owned_engram_.reset();
     owned_repo_.reset();
     host_embed_bf16_ = nullptr;
+    moe_scratch_ = {};
+    moe_prefill_scratch_ = {};
+}
+
+void Qwen4DecodeEngine::init_ngram_draft_table() {
+    ngram_table_.assign(kNgramTableSize, NgramDraftEntry{});
+    // Pre-seed universal Qwen4 XML / thinking / markdown continuations
+    auto seed = [&](int32_t a, int32_t b, int32_t c, int32_t n0, int32_t n1 = -1, int32_t n2 = -1) {
+        auto& e = ngram_table_[trigram_slot(a, b, c)];
+        e.k2 = a; e.k1 = b; e.k0 = c;
+        e.next[0] = n0; e.next[1] = n1; e.next[2] = n2;
+        e.len = static_cast<uint8_t>((n2 >= 0) ? 3 : ((n1 >= 0) ? 2 : 1));
+        e.conf = 2;
+    };
+    // "</think>" (248069) followed by "\n\n" (271)
+    seed(13, 248069, 271, 791);  // ".\n</think>\n\nThe" common start (verified losslessly!)
+}
+
+void Qwen4DecodeEngine::reset_ngram_draft_cache() {
+    init_ngram_draft_table();
+    spec_drafted_total_ = 0;
+    spec_accepted_total_ = 0;
+}
+
+int Qwen4DecodeEngine::draft_tokens_cpu(
+    const std::vector<int32_t>& live_seq,
+    int32_t cur_tok,
+    int max_k,
+    int32_t eos_id,
+    int32_t im_end_id,
+    bool allow_bigram,
+    int32_t* out_drafts) const
+{
+    if (max_k <= 0) return 0;
+    if (max_k > 3) max_k = 3;
+
+    const size_t L = live_seq.size();
+    const int32_t c0 = cur_tok;
+    const int32_t c1 = (L >= 1) ? live_seq[L - 1] : -1;
+    const int32_t c2 = (L >= 2) ? live_seq[L - 2] : -1;
+    const int32_t c3 = (L >= 3) ? live_seq[L - 3] : -1;
+
+    // 1. In-context suffix lookup across recent conversation / prompt / thought history (0.000 ms!)
+    if (L >= 3 && c1 >= 0) {
+        const size_t scan_start = (L > 4096) ? (L - 4096) : 1;
+        ssize_t best_pos = -1;
+        int best_len = 0;
+
+        for (size_t idx = L - 1; idx >= scan_start; --idx) {
+            if (live_seq[idx] == c0 && live_seq[idx - 1] == c1) {
+                int mlen = 2;
+                if (idx >= 2 && c2 >= 0 && live_seq[idx - 2] == c2) {
+                    mlen = 3;
+                    if (idx >= 3 && c3 >= 0 && live_seq[idx - 3] == c3) {
+                        mlen = 4;
+                    }
+                }
+                if (mlen > best_len) {
+                    best_len = mlen;
+                    best_pos = static_cast<ssize_t>(idx);
+                    if (best_len == 4) break;  // 4-gram newest match is high confidence!
+                }
+            }
+            if (idx == scan_start) break;
+        }
+
+        if (best_pos >= 0 && (best_len >= 3 || (best_len == 2 && allow_bigram))) {
+            const int cap_k = (best_len >= 3) ? max_k : std::min(max_k, 2);
+            int k = 0;
+            for (int step = 1; step <= cap_k; ++step) {
+                const size_t src = static_cast<size_t>(best_pos + step);
+                int32_t cand = -1;
+                if (src < L) {
+                    cand = live_seq[src];
+                } else if (src == L) {
+                    cand = cur_tok;
+                } else {
+                    break;
+                }
+                if (cand < 0 || cand == eos_id || cand == im_end_id) break;
+                out_drafts[k++] = cand;
+            }
+            if (k > 0) return k;
+        }
+    }
+
+    // 2. Cross-turn learned trigram continuation cache (~200 ns L1 probe!)
+    if (c2 >= 0 && c1 >= 0 && !ngram_table_.empty()) {
+        const auto& e = ngram_table_[trigram_slot(c2, c1, c0)];
+        if (e.k2 == c2 && e.k1 == c1 && e.k0 == c0 && e.len > 0 &&
+            (e.conf >= 2 || allow_bigram)) {
+            const int cap_k = std::min(max_k, static_cast<int>(e.len));
+            int k = 0;
+            for (int i = 0; i < cap_k; ++i) {
+                int32_t cand = e.next[i];
+                if (cand < 0 || cand == eos_id || cand == im_end_id) break;
+                out_drafts[k++] = cand;
+            }
+            if (k > 0) return k;
+        }
+    }
+
+    return 0;
+}
+
+void Qwen4DecodeEngine::update_ngram_draft_table(
+    const std::vector<int32_t>& full_seq,
+    size_t gen_start_idx)
+{
+    if (ngram_table_.empty() || full_seq.size() < 4) return;
+    const size_t start = (gen_start_idx >= 2) ? (gen_start_idx - 2) : 0;
+    for (size_t i = start; i + 3 < full_seq.size(); ++i) {
+        const int32_t k2 = full_seq[i];
+        const int32_t k1 = full_seq[i + 1];
+        const int32_t k0 = full_seq[i + 2];
+        auto& e = ngram_table_[trigram_slot(k2, k1, k0)];
+        const int avail = static_cast<int>(std::min<size_t>(3, full_seq.size() - (i + 3)));
+        if (e.k2 == k2 && e.k1 == k1 && e.k0 == k0) {
+            if (e.next[0] == full_seq[i + 3]) {
+                if (e.conf < 15) ++e.conf;
+                if (avail >= e.len) {
+                    for (int j = 0; j < avail; ++j) e.next[j] = full_seq[i + 3 + static_cast<size_t>(j)];
+                    e.len = static_cast<uint8_t>(avail);
+                }
+                continue;
+            }
+            if (e.conf > 1) {
+                --e.conf;
+                continue;
+            }
+        }
+        e.k2 = k2;
+        e.k1 = k1;
+        e.k0 = k0;
+        for (int j = 0; j < avail; ++j) e.next[j] = full_seq[i + 3 + static_cast<size_t>(j)];
+        for (int j = avail; j < 3; ++j) e.next[j] = -1;
+        e.len = static_cast<uint8_t>(avail);
+        e.conf = 1;
+    }
 }
 
 void Qwen4DecodeEngine::allocate_runtime_buffers() {
@@ -121,60 +284,87 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     HIP_CHECK(hipStreamCreate(&dma_stream_));
     HIP_CHECK(hipEventCreateWithFlags(&engram_ready_ev_, hipEventDisableTiming));
 
+    init_ngram_draft_table();
+
     const int D = cfg_.hidden_size;
     const size_t hc_dim = static_cast<size_t>(cfg_.hc_count) * D;
-    constexpr int MAX_M = 4;
-    d_streams_       = gpu_alloc<__half>(MAX_M * hc_dim);
-    d_hc_normed_     = gpu_alloc<__half>(MAX_M * hc_dim);
-    d_hc_mid_        = gpu_alloc<__half>(MAX_M * 256);
-    d_hc_mix_logits_ = gpu_alloc<__half>(MAX_M * hc_dim);
-    d_hc_inject_w_   = gpu_alloc<float>(MAX_M * cfg_.hc_count);
-    d_x_             = gpu_alloc<__half>(MAX_M * D);
-    d_x_norm_        = gpu_alloc<__half>(MAX_M * D);
-    d_x_rot_         = gpu_alloc<__half>(MAX_M * 8192);
-    d_sub_out_       = gpu_alloc<__half>(MAX_M * D);
-    d_qkv_           = gpu_alloc<__half>(MAX_M * 8192);
-    d_qkv_conv_      = gpu_alloc<__half>(MAX_M * 8192);
-    d_z_             = gpu_alloc<__half>(MAX_M * 4096);
-    d_a_             = gpu_alloc<__half>(MAX_M * cfg_.deltanet.num_v_heads);
-    d_b_             = gpu_alloc<__half>(MAX_M * cfg_.deltanet.num_v_heads);
-    d_dn_out_        = gpu_alloc<__half>(MAX_M * 4096);
-    d_q_raw_         = gpu_alloc<__half>(MAX_M * 8192);
-    d_q_             = gpu_alloc<__half>(MAX_M * 4096);
-    d_attn_gate_     = gpu_alloc<__half>(MAX_M * 4096);
-    d_k_             = gpu_alloc<__half>(MAX_M * 512);
-    d_v_             = gpu_alloc<__half>(MAX_M * 512);
-    d_idx_qk_        = gpu_alloc<__half>(MAX_M * 640);
-    d_idx_q_scratch_ = gpu_alloc<__half>(4 * 128);
-    d_attn_out_      = gpu_alloc<__half>(MAX_M * 4096);
-    d_engram_vec_    = gpu_alloc<__half>(MAX_M * D);
+    constexpr size_t PM = static_cast<size_t>(kMaxPrefillM);  // 256
+    constexpr size_t DM = static_cast<size_t>(kMaxDecodeM);   // 4
+
+    d_streams_       = gpu_alloc<__half>(PM * hc_dim);
+    d_hc_normed_     = gpu_alloc<__half>(PM * hc_dim);
+    d_hc_mid_        = gpu_alloc<__half>(PM * 256);
+    d_hc_mix_logits_ = gpu_alloc<__half>(PM * hc_dim);
+    d_hc_inject_w_   = gpu_alloc<float>(PM * cfg_.hc_count);
+    d_x_             = gpu_alloc<__half>(PM * D);
+    d_x_norm_        = gpu_alloc<__half>(PM * D);
+    d_x_rot_         = gpu_alloc<__half>(PM * 8192);
+    d_y_rot_         = gpu_alloc<__half>(PM * 8192);
+    d_sub_out_       = gpu_alloc<__half>(PM * D);
+    d_qkv_           = gpu_alloc<__half>(PM * 8192);
+    d_qkv_conv_      = gpu_alloc<__half>(PM * 8192);
+    d_z_             = gpu_alloc<__half>(PM * 4096);
+    d_a_             = gpu_alloc<__half>(PM * cfg_.deltanet.num_v_heads);
+    d_b_             = gpu_alloc<__half>(PM * cfg_.deltanet.num_v_heads);
+    d_dn_out_        = gpu_alloc<__half>(PM * 4096);
+    d_q_raw_         = gpu_alloc<__half>(PM * 8192);
+    d_q_             = gpu_alloc<__half>(PM * 4096);
+    d_attn_gate_     = gpu_alloc<__half>(PM * 4096);
+    d_k_             = gpu_alloc<__half>(PM * 512);
+    d_v_             = gpu_alloc<__half>(PM * 512);
+    d_idx_qk_        = gpu_alloc<__half>(PM * 640);
+    d_idx_q_scratch_ = gpu_alloc<__half>(PM * 4 * 128);
+    d_attn_out_      = gpu_alloc<__half>(PM * 4096);
+    d_engram_vec_    = gpu_alloc<__half>(PM * D);
     const size_t ple_dim = hc_dim;
-    d_ple_key_       = gpu_alloc<__half>(MAX_M * ple_dim);
-    d_ple_val_       = gpu_alloc<__half>(MAX_M * D);
-    d_logits_        = gpu_alloc<__half>(MAX_M * cfg_.vocab_size);
-    d_partial_       = gpu_alloc<float>(MAX_M * 16 * 8192);
-    d_pos_ids_       = gpu_alloc<int32_t>(MAX_M * 3);
+    d_ple_key_       = gpu_alloc<__half>(PM * ple_dim);
+    d_ple_val_       = gpu_alloc<__half>(PM * D);
+
+    // Decode-only scratch (M <= 4)
+    d_logits_        = gpu_alloc<__half>(DM * cfg_.vocab_size);
+    d_partial_       = gpu_alloc<float>(DM * 16 * 8192);
+    d_pos_ids_       = gpu_alloc<int32_t>(PM * 3);
     d_step_meta_     = gpu_alloc<QsaStepMeta>(1);
 
-    d_argmax_vals_ = gpu_alloc<float>(MAX_M * 256);
-    d_argmax_ids_  = gpu_alloc<int32_t>(MAX_M * 256);
+    d_argmax_vals_ = gpu_alloc<float>(DM * 256);
+    d_argmax_ids_  = gpu_alloc<int32_t>(DM * 256);
     d_seen_mask_   = gpu_alloc<uint8_t>(cfg_.vocab_size);
     HIP_CHECK(hipMemset(d_seen_mask_, 0, cfg_.vocab_size));
-    HIP_CHECK(hipHostMalloc(&h_pinned_out_tok_, MAX_M * sizeof(int32_t), hipHostMallocDefault));
-    HIP_CHECK(hipHostMalloc(&h_pinned_embed_, MAX_M * D * sizeof(__half), hipHostMallocDefault));
-    HIP_CHECK(hipHostMalloc(&h_pinned_pos_ids_, MAX_M * 3 * sizeof(int32_t), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&h_pinned_out_tok_, DM * sizeof(int32_t), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&h_pinned_embed_, PM * D * sizeof(__half), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&h_pinned_pos_ids_, PM * 3 * sizeof(int32_t), hipHostMallocDefault));
     HIP_CHECK(hipHostMalloc(&h_pinned_step_meta_, sizeof(QsaStepMeta), hipHostMallocDefault));
 
-    HIP_CHECK(hipMemset(d_streams_, 0, MAX_M * hc_dim * sizeof(__half)));
-    HIP_CHECK(hipMemset(d_engram_vec_, 0, MAX_M * D * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_streams_, 0, PM * hc_dim * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_engram_vec_, 0, PM * D * sizeof(__half)));
 
-    // MoE scratch sized for MAX_M=4 (~320 KiB, stays in L2)
-    moe_scratch_.router_logits = gpu_alloc<float>(MAX_M * 256);
-    moe_scratch_.topk_ids      = gpu_alloc<int32_t>(MAX_M * 8);
-    moe_scratch_.topk_weights  = gpu_alloc<float>(MAX_M * 8);
-    moe_scratch_.shared_gate   = gpu_alloc<float>(MAX_M);
-    moe_scratch_.inter_rot     = gpu_alloc<__half>(MAX_M * 9 * 512);
-    moe_scratch_.down_partials = gpu_alloc<float>(MAX_M * 9 * D);
+    // Decode MoE scratch sized for M <= 4 (~320 KiB, stays 100% in L2)
+    moe_scratch_.router_logits = gpu_alloc<float>(DM * 256);
+    moe_scratch_.topk_ids      = gpu_alloc<int32_t>(DM * 8);
+    moe_scratch_.topk_weights  = gpu_alloc<float>(DM * 8);
+    moe_scratch_.shared_gate   = gpu_alloc<float>(DM);
+    moe_scratch_.inter_rot     = gpu_alloc<__half>(DM * 9 * 512);
+    moe_scratch_.down_partials = gpu_alloc<float>(DM * 9 * D);
+
+    // Expert-Grouped WMMA Prefill MoE scratch (M <= 256 -> ~21 MiB, aliases d_x_rot_/d_y_rot_ for shared WHT!)
+    moe_prefill_scratch_.router_logits   = gpu_alloc<float>(PM * 256);
+    moe_prefill_scratch_.topk_ids        = gpu_alloc<int32_t>(PM * 8);
+    moe_prefill_scratch_.topk_weights    = gpu_alloc<float>(PM * 8);
+    moe_prefill_scratch_.shared_gate     = gpu_alloc<float>(PM);
+    moe_prefill_scratch_.expert_counts   = gpu_alloc<int32_t>(256);
+    moe_prefill_scratch_.num_tiles       = gpu_alloc<int32_t>(1);
+    moe_prefill_scratch_.tiles           = gpu_alloc<MoeExpertTile>(MoePrefillScratch::kMaxTiles);
+    moe_prefill_scratch_.sorted_tok_slot = gpu_alloc<int32_t>(MoePrefillScratch::kMaxAssign);
+    moe_prefill_scratch_.inv_pos         = gpu_alloc<int32_t>(MoePrefillScratch::kMaxAssign);
+    moe_prefill_scratch_.sorted_buf_a    = gpu_alloc<__half>(static_cast<size_t>(MoePrefillScratch::kMaxAssign) * D);
+    moe_prefill_scratch_.sorted_buf_b    = gpu_alloc<__half>(static_cast<size_t>(MoePrefillScratch::kMaxAssign) * D);
+    moe_prefill_scratch_.sorted_gate_out = gpu_alloc<__half>(static_cast<size_t>(MoePrefillScratch::kMaxAssign) * 512);
+    moe_prefill_scratch_.sorted_up_out   = gpu_alloc<__half>(static_cast<size_t>(MoePrefillScratch::kMaxAssign) * 512);
+    moe_prefill_scratch_.shared_x_rot    = d_x_rot_;
+    moe_prefill_scratch_.shared_y_rot    = d_y_rot_;
+    moe_prefill_scratch_.shared_gate_out = gpu_alloc<__half>(PM * 512);
+    moe_prefill_scratch_.shared_up_out   = gpu_alloc<__half>(PM * 512);
+    moe_prefill_scratch_.shared_down_out = gpu_alloc<__half>(PM * D);
 
     // Paged INT4 KV Cache + QSA Compressed Indexer Cache + QSA Split-K scratch
     max_kv_pages_ = (cfg_.max_seq_len + cfg_.qsa.page_tokens - 1) / cfg_.qsa.page_tokens;
@@ -182,16 +372,19 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_page_table_ = gpu_alloc<int32_t>(max_kv_pages_);
     restore_identity_page_table();
 
-    const int sel_cap = std::max(cfg_.qsa.indexer_budget, cfg_.qsa.indexer_block_budget) + 2;
-    d_selected_blocks_ = gpu_alloc<int32_t>(sel_cap);
-    std::vector<int32_t> sel(static_cast<size_t>(sel_cap));
-    for (int i = 0; i < sel_cap; ++i) sel[static_cast<size_t>(i)] = i;
+    const int single_sel_cap = std::max(cfg_.qsa.indexer_budget, cfg_.qsa.indexer_block_budget) + 2;
+    const size_t batch_sel_cap = std::max<size_t>(
+        static_cast<size_t>(single_sel_cap),
+        PM * static_cast<size_t>(cfg_.qsa.indexer_block_budget + 1));
+    d_selected_blocks_ = gpu_alloc<int32_t>(batch_sel_cap);
+    std::vector<int32_t> sel(static_cast<size_t>(single_sel_cap));
+    for (int i = 0; i < single_sel_cap; ++i) sel[static_cast<size_t>(i)] = i;
     HIP_CHECK(hipMemcpy(d_selected_blocks_, sel.data(),
-                        static_cast<size_t>(sel_cap) * sizeof(int32_t), hipMemcpyHostToDevice));
+                        static_cast<size_t>(single_sel_cap) * sizeof(int32_t), hipMemcpyHostToDevice));
     d_idx_scores_ = gpu_alloc<float>(max_compressed_blocks_);
 
-    d_qsa_split_o_  = gpu_alloc<float>(MAX_M * cfg_.qsa.num_q_heads * 32 * 256);
-    d_qsa_split_ml_ = gpu_alloc<float>(MAX_M * cfg_.qsa.num_q_heads * 32 * 2);
+    d_qsa_split_o_  = gpu_alloc<float>(DM * cfg_.qsa.num_q_heads * 32 * 256);
+    d_qsa_split_ml_ = gpu_alloc<float>(DM * cfg_.qsa.num_q_heads * 32 * 2);
 
     d_dn_states_.resize(cfg_.num_layers, nullptr);
     d_conv_states_.resize(cfg_.num_layers, nullptr);
@@ -200,8 +393,7 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_idx_k_caches_.resize(cfg_.num_layers, nullptr);
     d_idx_k_tails_.resize(cfg_.num_layers, nullptr);
 
-    // Compute single contiguous GPU recurrent state slab (PLE dilated-3 conv + 30x DeltaNet + 30x conv + 10x QSA tails)
-    // Aligned to 256 B cachelines for gfx1201, enabling 1-call reset and 1-burst ~1.5 ms PCIe 5.0 DMA!
+    // Contiguous GPU recurrent state slab (~61.5 MiB) + GPU D2D speculative rollback backup (~61.5 MiB)
     const size_t ple_conv_bytes = ple_dim * 9 * sizeof(__half);
     const size_t dn_bytes       = static_cast<size_t>(32) * 128 * 128 * sizeof(float);
     const size_t conv_bytes     = static_cast<size_t>(8192) * 3 * sizeof(__half);
@@ -227,7 +419,8 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
         }
     }
     recurrent_slab_bytes_ = slab_off;
-    d_recurrent_slab_ = gpu_alloc<uint8_t>(recurrent_slab_bytes_);
+    d_recurrent_slab_   = gpu_alloc<uint8_t>(recurrent_slab_bytes_);
+    d_recurrent_backup_ = gpu_alloc<uint8_t>(recurrent_slab_bytes_);
     HIP_CHECK(hipMemset(d_recurrent_slab_, 0, recurrent_slab_bytes_));
 
     d_ple_conv_state_ = reinterpret_cast<__half*>(d_recurrent_slab_ + ple_conv_off);
@@ -322,8 +515,6 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
         return p;
     };
 
-    // Allocate shared prototype weight slabs (~700 MB total) with deterministic non-zero values
-    // so all 40 layers exercise exact Qwen4-35B-A3B shapes, GDDR6 traffic, and token-sensitive outputs.
     LinearAttnWeightsGpu proto_lin;
     proto_lin.in_proj_qkv = make_exl3(D, 8192, 6);
     proto_lin.in_proj_z   = make_exl3(D, 4096, 6);
@@ -412,7 +603,6 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
     final_hc_mixer_.input_mix_up   = alloc_fp16_const(hc_dim * 256, 0.01f);
 
     lm_head_ = make_exl3(D, cfg_.vocab_size, 6);
-    // Give lm_head.svh distinct per-token scales in synthetic mode so argmax varies smoothly with hidden state!
     {
         __half* svh_mut = const_cast<__half*>(lm_head_.svh);
         std::vector<uint16_t> svh_host(cfg_.vocab_size);
@@ -424,7 +614,6 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
         HIP_CHECK(hipMemcpy(svh_mut, svh_host.data(), svh_host.size() * 2, hipMemcpyHostToDevice));
     }
 
-    // Layer-1 PLE / Engram fusion weights (exact Qwen4 layers.1.ple.* dimensions: 4 HC branches x 2048 = 8192)
     {
         const size_t ple_dim = static_cast<size_t>(cfg_.hc_count) * D;
         ple_.key_proj   = make_exl3(D, static_cast<int>(ple_dim), 6);
@@ -448,7 +637,6 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
         layers_[l].moe          = proto_moe;
     }
 
-    // Initialize pinned embed vector
     load_embed_row_to_pinned(0);
 }
 
@@ -478,8 +666,6 @@ void Qwen4DecodeEngine::load_embed_rows_to_pinned(const int32_t* token_ids, int 
         return;
     }
 
-    // Synthetic mode: fast deterministic token-dependent FP16 embeddings so different prompts
-    // exercise genuinely distinct KV / DeltaNet states and logits (critical for parity tests!).
     for (int m = 0; m < M; ++m) {
         const uint32_t seed = mix32(static_cast<uint32_t>(token_ids[m]) + 0x9e3779b9u);
         uint16_t* dst = dst_base + static_cast<size_t>(m) * D;
@@ -600,7 +786,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     // 2. Mount Layer-1 Engram 40.96 GB table (read-only O_DIRECT 4 KiB pages — ZERO SSD writes if engram.bin exists!)
     const std::string engram_path = (fs::path(model_dir) / "engram.bin").string();
     uint64_t total_engram_rows = 0;
-    const size_t entry_bytes = 128u * sizeof(uint16_t);  // 128 BF16 per head = 256 B (16 rows per 4 KiB page)
+    const size_t entry_bytes = 128u * sizeof(uint16_t);
     if (!fs::exists(engram_path)) {
         bool has_shards = (repo.find("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight") != nullptr);
         if (has_shards) {
@@ -623,7 +809,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 
     if (total_engram_rows > 0) {
         EngramConfig ecfg;
-        ecfg.lru_cache_bytes = 8ULL << 30;  // 8 GiB S3-FIFO 4 KiB-page cache on 22 GiB RAM host
+        ecfg.lru_cache_bytes = 8ULL << 30;
         ecfg.qwen4_concat_mode = true;
         ecfg.head_dim = 128;
         ecfg.eos_token_id = cfg_.eos_token_id;
@@ -700,7 +886,6 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
 
         auto& moe = lw.moe;
-        // Dynamically inspect per-layer routed expert BPW (supports mixed 2,2,3 / 3,3,3 / 2,2,4 / etc.)
         Exl3TensorGroup g0_gate, g0_up, g0_down;
         if (!repo.get_exl3_group(lp + "mlp.experts.0.gate_proj", g0_gate) ||
             !repo.get_exl3_group(lp + "mlp.experts.0.up_proj",   g0_up) ||
@@ -776,7 +961,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
     }
 
-    // 4. Load real mtp.layers.0
+    // 4. Load real mtp.layers.0 + mtp.hyper_connection_mixer
     if (repo.find("mtp.layers.0.self_attn.q_proj.trellis") != nullptr) {
         const std::string mp = "mtp.layers.0.";
         mtp_layer_.is_full_attn = true;
@@ -843,6 +1028,15 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.shared_gate_trellis = sg.trellis; moe.shared_gate_suh = sg.suh; moe.shared_gate_svh = sg.svh;
         moe.shared_up_trellis   = su.trellis; moe.shared_up_suh   = su.suh; moe.shared_up_svh   = su.svh;
         moe.shared_down_trellis = sd.trellis; moe.shared_down_suh = sd.suh; moe.shared_down_svh = sd.svh;
+
+        if (repo.find("mtp.hyper_connection_mixer.hc_norm.weight") != nullptr) {
+            mtp_hc_mixer_.hc_norm = upload_fp16_tensor("mtp.hyper_connection_mixer.hc_norm.weight", hc_dim);
+            mtp_hc_mixer_.input_mix_down = upload_fp16_tensor(
+                "mtp.hyper_connection_mixer.input_mix_weight_down.weight", 256 * hc_dim);
+            mtp_hc_mixer_.input_mix_up = upload_fp16_tensor(
+                "mtp.hyper_connection_mixer.input_mix_weight_up.weight", hc_dim * 256);
+            has_mtp_hc_mixer_ = true;
+        }
         has_mtp_layer_ = true;
     }
 
@@ -855,23 +1049,34 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 
 void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream) {
     const int D = cfg_.hidden_size;
-    const int hc_dim = cfg_.hc_count * D;
-    rmsnorm_centered_grouped_fp16(d_streams_, hc.hc_norm, d_hc_normed_, M, cfg_.hc_count, D, cfg_.rms_eps, stream);
-    exl3_gemv_forward(hc.input_mix_down, d_hc_normed_, d_hc_mid_, d_x_rot_, d_partial_, M, stream);
-    silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
-    exl3_gemv_forward(hc.input_mix_up, d_hc_mid_, d_hc_mix_logits_, d_x_rot_, d_partial_, M, stream);
-    hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
-    hc_block_inject_proj_fp16(d_hc_normed_, hc.block_inject_w, d_hc_inject_w_, M, hc_dim, stream);
+    hc_norm_and_inject_proj_fp16(d_streams_, hc.hc_norm, hc.block_inject_w,
+                                 d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+    if (M <= kMaxDecodeM) {
+        exl3_gemv_forward(hc.input_mix_down, d_hc_normed_, d_hc_mid_, d_x_rot_, d_partial_, M, stream);
+        if (D == 2048 && cfg_.hc_count == 4) {
+            exl3_hc_up_silu_gated_mix_fp16(hc.input_mix_up, d_hc_mid_, d_hc_normed_, d_x_norm_,
+                                           0.25f, M, stream);
+        } else {
+            silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
+            exl3_gemv_forward(hc.input_mix_up, d_hc_mid_, d_hc_mix_logits_, d_x_rot_, d_partial_, M, stream);
+            hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
+        }
+    } else {
+        exl3_wmma_forward(hc.input_mix_down, d_hc_normed_, d_hc_mid_, d_x_rot_, d_y_rot_, M, stream);
+        silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
+        exl3_wmma_forward(hc.input_mix_up, d_hc_mid_, d_hc_mix_logits_, d_x_rot_, d_y_rot_, M, stream);
+        hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
+    }
 }
 
-void Qwen4DecodeEngine::run_final_hc_mixer(int M, hipStream_t stream) {
+void Qwen4DecodeEngine::run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream) {
     const int D = cfg_.hidden_size;
     const int hc_dim = cfg_.hc_count * D;
-    rmsnorm_centered_grouped_fp16(d_streams_, final_hc_mixer_.hc_norm, d_hc_normed_,
+    rmsnorm_centered_grouped_fp16(d_streams_, mixer.hc_norm, d_hc_normed_,
                                   M, cfg_.hc_count, D, cfg_.rms_eps, stream);
-    dense_gemv_fp16(d_hc_normed_, final_hc_mixer_.input_mix_down, d_hc_mid_, M, hc_dim, 256, stream);
+    dense_gemv_fp16(d_hc_normed_, mixer.input_mix_down, d_hc_mid_, M, hc_dim, 256, stream);
     silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
-    dense_gemv_fp16(d_hc_mid_, final_hc_mixer_.input_mix_up, d_hc_mix_logits_, M, 256, hc_dim, stream);
+    dense_gemv_fp16(d_hc_mid_, mixer.input_mix_up, d_hc_mix_logits_, M, 256, hc_dim, stream);
     hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
 }
 
@@ -879,7 +1084,6 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
     const auto& lw = layers_[l];
     const int D = cfg_.hidden_size;
 
-    // 0. Layer-1 PLE / Engram gated dilated-3 conv1d fusion (runs BEFORE attn_hyper_connection!)
     if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
         exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, 1, stream);
         exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, 1, stream);
@@ -890,7 +1094,6 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
             1, cfg_.hc_count, D, cfg_.rms_eps, stream);
     }
 
-    // 1. Attention / Linear-Attention Block (exact Qwen4MoeTextGatedResidual)
     run_hc_mix_in(lw.attn_hc, 1, stream);
 
     if (!lw.is_full_attn) {
@@ -901,25 +1104,21 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
         deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
                               d_a_, d_b_, 1, D, cfg_.deltanet.num_v_heads, stream);
         deltanet_recurrent_decode_step(
-            d_qkv_conv_,          // q: [16, 128]
-            d_qkv_conv_ + 2048,   // k: [16, 128]
-            d_qkv_conv_ + 4096,   // v: [32, 128]
+            d_qkv_conv_,
+            d_qkv_conv_ + 2048,
+            d_qkv_conv_ + 4096,
             d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
             d_dn_states_[l], d_dn_out_, cfg_.deltanet, stream);
         exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     } else {
         const auto& fa = lw.full_attn;
         exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_partial_, 1, stream);
-        qsa_split_q_gate_fp16(d_q_raw_, d_q_, d_attn_gate_, 1, cfg_.qsa.num_q_heads, 256, stream);
         exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, 1, stream);
         exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, 1, stream);
-        rmsnorm_centered_fp16(d_q_, fa.q_norm, d_q_, cfg_.qsa.num_q_heads, 256, cfg_.rms_eps, stream);
-        rmsnorm_centered_fp16(d_k_, fa.k_norm, d_k_, cfg_.qsa.num_kv_heads, 256, cfg_.rms_eps, stream);
-        mrope_interleaved_partial_fp16(d_q_, d_k_, d_pos_ids_, 1,
-                                       cfg_.qsa.num_q_heads, cfg_.qsa.num_kv_heads,
-                                       256, 64, cfg_.rope_theta, stream);
-        kv_cache_append_int4_batch_devpos(d_k_, d_v_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
-                                          d_step_meta_, 1, cfg_.qsa, stream);
+        qsa_prep_qkv_append_fused_fp16(
+            d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
+            d_step_meta_, 0, 1, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
+            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
         if (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr) {
             exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, 1, stream);
             qsa_indexer_step_devpos(
@@ -928,16 +1127,15 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
                 d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
                 d_idx_scores_, d_selected_blocks_, cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
         }
-        qsa_sparse_flash_decode_int4_batch_devpos(d_q_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
-                                                  d_selected_blocks_, d_step_meta_, 1,
-                                                  d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-                                                  cfg_.qsa, 32, stream);
-        qsa_apply_sigmoid_gate_fp16(d_attn_out_, d_attn_gate_, cfg_.qsa.num_q_heads * 256, stream);
+        qsa_sparse_flash_decode_int4_batch_devpos(
+            d_q_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+            d_selected_blocks_, d_step_meta_, 1,
+            d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
+            cfg_.qsa, 32, stream, d_attn_gate_);
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     }
     hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, 1, D, stream);
 
-    // 2. Fused 256-Expert MoE Block (exact Qwen4MoeTextGatedResidual)
     run_hc_mix_in(lw.mlp_hc, 1, stream);
     moe_decode_exl3_forward(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, stream);
     hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, 1, D, stream);
@@ -952,7 +1150,6 @@ void Qwen4DecodeEngine::run_layer_batch(
 {
     const int D = cfg_.hidden_size;
 
-    // 0. Layer-1 PLE / Engram gated dilated-3 conv1d fusion (runs BEFORE attn_hyper_connection!)
     if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
         exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, M, stream);
         exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, M, stream);
@@ -979,17 +1176,13 @@ void Qwen4DecodeEngine::run_layer_batch(
     } else {
         const auto& fa = lw.full_attn;
         exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_partial_, M, stream);
-        qsa_split_q_gate_fp16(d_q_raw_, d_q_, d_attn_gate_, M, cfg_.qsa.num_q_heads, 256, stream);
         exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, M, stream);
         exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, M, stream);
-        rmsnorm_centered_fp16(d_q_, fa.q_norm, d_q_, M * cfg_.qsa.num_q_heads, 256, cfg_.rms_eps, stream);
-        rmsnorm_centered_fp16(d_k_, fa.k_norm, d_k_, M * cfg_.qsa.num_kv_heads, 256, cfg_.rms_eps, stream);
-        mrope_interleaved_partial_fp16(d_q_, d_k_, d_pos_ids_, M,
-                                       cfg_.qsa.num_q_heads, cfg_.qsa.num_kv_heads,
-                                       256, 64, cfg_.rope_theta, stream);
+        qsa_prep_qkv_append_fused_fp16(
+            d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
+            use_devpos ? d_step_meta_ : nullptr, pos, M, d_q_, d_attn_gate_, k_pages, v_pages,
+            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
         if (use_devpos) {
-            kv_cache_append_int4_batch_devpos(d_k_, d_v_, d_page_table_, k_pages, v_pages,
-                                              d_step_meta_, M, cfg_.qsa, stream);
             if (fa.has_indexer && idx_k_cache != nullptr && idx_k_tail != nullptr) {
                 exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, M, stream);
                 qsa_indexer_step_devpos(
@@ -998,12 +1191,12 @@ void Qwen4DecodeEngine::run_layer_batch(
                     idx_k_tail, idx_k_cache, d_idx_q_scratch_,
                     d_idx_scores_, d_selected_blocks_, cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
             }
-            qsa_sparse_flash_decode_int4_batch_devpos(d_q_, d_page_table_, k_pages, v_pages,
-                                                      d_selected_blocks_, d_step_meta_, M,
-                                                      d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-                                                      cfg_.qsa, 32, stream);
+            qsa_sparse_flash_decode_int4_batch_devpos(
+                d_q_, d_page_table_, k_pages, v_pages,
+                d_selected_blocks_, d_step_meta_, M,
+                d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
+                cfg_.qsa, 32, stream, d_attn_gate_);
         } else {
-            kv_cache_append_int4_batch(d_k_, d_v_, d_page_table_, k_pages, v_pages, pos, M, cfg_.qsa, stream);
             if (fa.has_indexer && idx_k_cache != nullptr && idx_k_tail != nullptr) {
                 exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, M, stream);
                 qsa_indexer_step_devpos(
@@ -1017,12 +1210,12 @@ void Qwen4DecodeEngine::run_layer_batch(
             int complete_groups = max_seq / cfg_.qsa.indexer_compress_ratio;
             bool has_tail = ((max_seq % cfg_.qsa.indexer_compress_ratio) != 0);
             int num_sel = std::min(complete_groups, cfg_.qsa.indexer_block_budget) + (has_tail ? 1 : 0);
-            qsa_sparse_flash_decode_int4_batch(d_q_, d_page_table_, k_pages, v_pages,
-                                               d_selected_blocks_, num_sel, seq_len, M,
-                                               d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-                                               cfg_.qsa, 32, stream);
+            qsa_sparse_flash_decode_int4_batch(
+                d_q_, d_page_table_, k_pages, v_pages,
+                d_selected_blocks_, num_sel, seq_len, M,
+                d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
+                cfg_.qsa, 32, stream, d_attn_gate_);
         }
-        qsa_apply_sigmoid_gate_fp16(d_attn_out_, d_attn_gate_, M * cfg_.qsa.num_q_heads * 256, stream);
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     }
     hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
@@ -1032,8 +1225,66 @@ void Qwen4DecodeEngine::run_layer_batch(
     hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
 }
 
+void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipStream_t stream, bool use_devpos) {
+    const auto& lw = layers_[l];
+    const int D = cfg_.hidden_size;
+    const QsaStepMeta* meta_ptr = use_devpos ? d_step_meta_ : nullptr;
+
+    if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
+        exl3_wmma_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_y_rot_, M, stream);
+        exl3_wmma_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_y_rot_, M, stream);
+        ple_qwen4_fuse_fp16(
+            d_streams_, d_ple_key_, d_ple_val_,
+            ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
+            ple_.conv1d_w, d_ple_conv_state_,
+            M, cfg_.hc_count, D, cfg_.rms_eps, stream);
+    }
+
+    run_hc_mix_in(lw.attn_hc, M, stream);
+
+    if (!lw.is_full_attn) {
+        const auto& la = lw.linear_attn;
+        exl3_wmma_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_y_rot_, M, stream);
+        exl3_wmma_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_y_rot_, M, stream);
+        deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, M, 8192, stream);
+        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                              d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
+        deltanet_recurrent_decode_batch(
+            d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
+            d_dn_states_[l], d_dn_out_, M, cfg_.deltanet, stream,
+            reinterpret_cast<float*>(d_y_rot_),
+            reinterpret_cast<float*>(d_x_rot_),
+            d_partial_);
+        exl3_wmma_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+    } else {
+        const auto& fa = lw.full_attn;
+        exl3_wmma_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_y_rot_, M, stream);
+        exl3_wmma_forward(fa.k_proj, d_x_norm_, d_k_,     d_x_rot_, d_y_rot_, M, stream);
+        exl3_wmma_forward(fa.v_proj, d_x_norm_, d_v_,     d_x_rot_, d_y_rot_, M, stream);
+        qsa_prep_qkv_append_fused_fp16(
+            d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
+            meta_ptr, start_pos, M, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
+            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+        if (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr) {
+            exl3_wmma_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_y_rot_, M, stream);
+        }
+        qsa_prefill_causal_int4_batch(
+            d_q_, d_attn_gate_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+            (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr),
+            d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_,
+            d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
+            d_idx_scores_, d_selected_blocks_, start_pos, M, d_attn_out_,
+            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, meta_ptr);
+        exl3_wmma_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+    }
+    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+
+    run_hc_mix_in(lw.mlp_hc, M, stream);
+    moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
+    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+}
+
 void Qwen4DecodeEngine::run_segment_0_1(int M, hipStream_t stream) {
-    // Cleanly broadcast the incoming token embedding(s) across all 4 Hyper-Connection streams!
     broadcast_streams_fp16(d_x_, d_streams_, M, cfg_.hc_count, cfg_.hidden_size, stream);
     for (int l = 0; l < cfg_.ple_layer_id; ++l) {
         if (M == 1) {
@@ -1059,67 +1310,124 @@ void Qwen4DecodeEngine::run_segment_2_39(int M, bool run_head, hipStream_t strea
         }
     }
     if (run_head) {
-        run_final_hc_mixer(M, stream);
+        run_final_hc_mixer(final_hc_mixer_, M, stream);
         exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, M, stream);
+        argmax_fp16_batch(d_logits_, M, cfg_.vocab_size, h_pinned_out_tok_,
+                          d_argmax_vals_, d_argmax_ids_, stream);
+    }
+}
+
+void Qwen4DecodeEngine::run_full_40_devpos(int M, bool run_head, hipStream_t stream) {
+    broadcast_streams_fp16(d_x_, d_streams_, M, cfg_.hc_count, cfg_.hidden_size, stream);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
         if (M == 1) {
-            argmax_fp16(d_logits_, cfg_.vocab_size, h_pinned_out_tok_, d_argmax_vals_, d_argmax_ids_, stream);
+            run_layer_devpos(l, stream);
         } else {
-            argmax_fp16_batch(d_logits_, M, cfg_.vocab_size, h_pinned_out_tok_,
-                              d_argmax_vals_, d_argmax_ids_, stream);
+            run_layer_batch(layers_[l], l, 0, M,
+                            d_dn_states_[l], d_conv_states_[l],
+                            d_k_pages_[l], d_v_pages_[l],
+                            d_idx_k_caches_[l], d_idx_k_tails_[l], stream, /*use_devpos=*/true);
+        }
+    }
+    if (run_head) {
+        run_final_hc_mixer(final_hc_mixer_, M, stream);
+        exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, M, stream);
+        argmax_fp16_batch(d_logits_, M, cfg_.vocab_size, h_pinned_out_tok_,
+                          d_argmax_vals_, d_argmax_ids_, stream);
+    }
+}
+
+void Qwen4DecodeEngine::ensure_persistent_graphs_captured() {
+    if (persistent_graphs_captured_) return;
+    // Capture all position-independent M=1..4 unified & split graphs ONCE upfront
+    // so steady-state decode & speculative verify have ZERO graph re-captures!
+    for (int m = 1; m <= kMaxDecodeM; ++m) {
+        graph_full_m_[m].capture(compute_stream_, [&](hipStream_t s) {
+            run_full_40_devpos(m, /*run_head=*/true, s);
+        });
+        graph_full_nohead_m_[m].capture(compute_stream_, [&](hipStream_t s) {
+            run_full_40_devpos(m, /*run_head=*/false, s);
+        });
+        graph_seg0_m_[m].capture(compute_stream_, [&](hipStream_t s) {
+            run_segment_0_1(m, s);
+        });
+        graph_seg1_m_[m].capture(compute_stream_, [&](hipStream_t s) {
+            run_segment_2_39(m, /*run_head=*/true, s);
+        });
+        graph_seg1_nohead_m_[m].capture(compute_stream_, [&](hipStream_t s) {
+            run_segment_2_39(m, /*run_head=*/false, s);
+        });
+        hip_graph_captures_ += 5;
+    }
+    persistent_graphs_captured_ = true;
+}
+
+void Qwen4DecodeEngine::exec_decode_batch_devpos(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int start_pos, int M, bool run_head, bool use_hip_graph)
+{
+    const bool inline_engram = (engram_ == nullptr) ||
+        engram_->try_stage_cached_batch(tok_m2, tok_m1, tok_cur, M, d_engram_vec_, compute_stream_);
+
+    if (!inline_engram) {
+        engram_->prefetch_batch_async(tok_m2, tok_m1, tok_cur, M,
+                                      d_engram_vec_, dma_stream_, engram_ready_ev_);
+    }
+
+    stage_step_meta_and_pos(start_pos, M, compute_stream_);
+    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_,
+                             static_cast<size_t>(M) * cfg_.hidden_size * sizeof(__half),
+                             hipMemcpyHostToDevice, compute_stream_));
+
+    if (use_hip_graph) {
+        ensure_persistent_graphs_captured();
+    }
+
+    if (inline_engram) {
+        if (use_hip_graph) {
+            if (run_head) graph_full_m_[M].launch(compute_stream_);
+            else          graph_full_nohead_m_[M].launch(compute_stream_);
+        } else {
+            run_full_40_devpos(M, run_head, compute_stream_);
+        }
+    } else {
+        if (use_hip_graph) graph_seg0_m_[M].launch(compute_stream_);
+        else               run_segment_0_1(M, compute_stream_);
+
+        engram_->wait_prefetch_submitted();
+        HIP_CHECK(hipStreamWaitEvent(compute_stream_, engram_ready_ev_, 0));
+
+        if (use_hip_graph) {
+            if (run_head) graph_seg1_m_[M].launch(compute_stream_);
+            else          graph_seg1_nohead_m_[M].launch(compute_stream_);
+        } else {
+            run_segment_2_39(M, run_head, compute_stream_);
         }
     }
 }
 
 int32_t Qwen4DecodeEngine::decode_step(
     int32_t tok_m2, int32_t tok_m1, int32_t tok_cur, int pos,
-    bool use_hip_graph, const SamplingParams* sampling, uint64_t step_rng_salt)
+    bool use_hip_graph, const SamplingParams* sampling, uint64_t step_rng_salt,
+    int32_t suppress_tok_id)
 {
-    // 1. Kick off async CPU Engram prefetch + io_uring + PCIe 5.0 DMA at t=0
-    if (engram_ != nullptr) {
-        engram_->prefetch_async(tok_m2, tok_m1, tok_cur, d_engram_vec_, dma_stream_, engram_ready_ev_);
+    exec_decode_batch_devpos(&tok_m2, &tok_m1, &tok_cur, pos, 1, /*run_head=*/true, use_hip_graph);
+
+    if (suppress_tok_id >= 0) {
+        sampling_suppress_token_fp16(d_logits_, suppress_tok_id, cfg_.vocab_size, compute_stream_);
     }
 
-    // 2. Stage device-side position metadata + 4 KiB token embedding
-    stage_step_meta_and_pos(pos, 1, compute_stream_);
-    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_, cfg_.hidden_size * sizeof(__half),
-                             hipMemcpyHostToDevice, compute_stream_));
-
-    // 3. Execute Layer 0 (overlapping with CPU Engram lookup + NVMe io_uring!)
-    //    HIP Graphs are 100% position-independent: captured ONCE and reused across all positions!
-    if (use_hip_graph) {
-        if (!graph_seg0_.is_captured()) {
-            graph_seg0_.capture(compute_stream_, [&](hipStream_t s) { run_segment_0_1(1, s); });
-            graph_seg1_.capture(compute_stream_, [&](hipStream_t s) { run_segment_2_39(1, true, s); });
-            hip_graph_captures_ += 2;
-        }
-        graph_seg0_.launch(compute_stream_);
-    } else {
-        run_segment_0_1(1, compute_stream_);
-    }
-
-    // 4. Sync Layer 1 compute_stream on Engram DMA ready event
-    if (engram_ != nullptr) {
-        engram_->wait_prefetch_submitted();
-        HIP_CHECK(hipStreamWaitEvent(compute_stream_, engram_ready_ev_, 0));
-    }
-
-    // 5. Execute Layers 1..39 + lm_head + argmax
-    if (use_hip_graph) {
-        graph_seg1_.launch(compute_stream_);
-    } else {
-        run_segment_2_39(1, true, compute_stream_);
-    }
-
-    // 6. Optional stochastic / penalized sampling on d_logits_ (runs in ~25 us without recapturing HIP Graph!)
-    if (sampling != nullptr) {
-        const bool need_sampler = (sampling->temperature > 0.0f) ||
-                                  (sampling->presence_penalty != 0.0f) ||
-                                  (sampling->repetition_penalty != 1.0f);
-        if (need_sampler) {
-            sample_logits_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
-                               *sampling, step_rng_salt, h_pinned_out_tok_,
-                               d_argmax_vals_, d_argmax_ids_, compute_stream_);
-        }
+    const bool need_sampler = (sampling != nullptr) &&
+                              ((sampling->temperature > 0.0f) ||
+                               (sampling->presence_penalty != 0.0f) ||
+                               (sampling->repetition_penalty != 1.0f));
+    if (need_sampler) {
+        sample_logits_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
+                           *sampling, step_rng_salt, h_pinned_out_tok_,
+                           d_argmax_vals_, d_argmax_ids_, compute_stream_);
+    } else if (suppress_tok_id >= 0) {
+        argmax_fp16(d_logits_, cfg_.vocab_size, h_pinned_out_tok_,
+                    d_argmax_vals_, d_argmax_ids_, compute_stream_);
     }
 
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
@@ -1129,41 +1437,7 @@ int32_t Qwen4DecodeEngine::decode_step(
 void Qwen4DecodeEngine::prefill_token_nohead(
     int32_t tok_m2, int32_t tok_m1, int32_t tok_cur, int pos, bool use_hip_graph)
 {
-    if (engram_ != nullptr) {
-        engram_->prefetch_async(tok_m2, tok_m1, tok_cur, d_engram_vec_, dma_stream_, engram_ready_ev_);
-    }
-
-    stage_step_meta_and_pos(pos, 1, compute_stream_);
-    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_, cfg_.hidden_size * sizeof(__half),
-                             hipMemcpyHostToDevice, compute_stream_));
-
-    if (use_hip_graph) {
-        if (!graph_seg0_.is_captured()) {
-            graph_seg0_.capture(compute_stream_, [&](hipStream_t s) { run_segment_0_1(1, s); });
-            graph_seg1_.capture(compute_stream_, [&](hipStream_t s) { run_segment_2_39(1, true, s); });
-            hip_graph_captures_ += 2;
-        }
-        if (!graph_prefill_m1_seg1_.is_captured()) {
-            graph_prefill_m1_seg1_.capture(compute_stream_, [&](hipStream_t s) {
-                run_segment_2_39(1, /*run_head=*/false, s);
-            });
-            ++hip_graph_captures_;
-        }
-        graph_seg0_.launch(compute_stream_);
-    } else {
-        run_segment_0_1(1, compute_stream_);
-    }
-
-    if (engram_ != nullptr) {
-        engram_->wait_prefetch_submitted();
-        HIP_CHECK(hipStreamWaitEvent(compute_stream_, engram_ready_ev_, 0));
-    }
-
-    if (use_hip_graph) {
-        graph_prefill_m1_seg1_.launch(compute_stream_);
-    } else {
-        run_segment_2_39(1, /*run_head=*/false, compute_stream_);
-    }
+    exec_decode_batch_devpos(&tok_m2, &tok_m1, &tok_cur, pos, 1, /*run_head=*/false, use_hip_graph);
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
 }
 
@@ -1171,37 +1445,128 @@ void Qwen4DecodeEngine::prefill_chunk_m4(
     const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
     int start_pos, bool use_hip_graph)
 {
-    if (engram_ != nullptr) {
-        engram_->prefetch_batch_async(tok_m2, tok_m1, tok_cur, 4,
+    exec_decode_batch_devpos(tok_m2, tok_m1, tok_cur, start_pos, 4, /*run_head=*/false, use_hip_graph);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+}
+
+int32_t Qwen4DecodeEngine::sample_from_stream_row(
+    int row_idx,
+    const SamplingParams* sampling,
+    uint64_t step_rng_salt,
+    int32_t suppress_tok_id)
+{
+    const int D = cfg_.hidden_size;
+    const int hc_dim = cfg_.hc_count * D;
+    const __half* row_streams = d_streams_ + static_cast<size_t>(row_idx) * hc_dim;
+
+    rmsnorm_centered_grouped_fp16(row_streams, final_hc_mixer_.hc_norm, d_hc_normed_,
+                                  1, cfg_.hc_count, D, cfg_.rms_eps, compute_stream_);
+    dense_gemv_fp16(d_hc_normed_, final_hc_mixer_.input_mix_down, d_hc_mid_, 1, hc_dim, 256, compute_stream_);
+    silu_scale_inplace_fp16(d_hc_mid_, 256, 1.0f / static_cast<float>(cfg_.hc_count), compute_stream_);
+    dense_gemv_fp16(d_hc_mid_, final_hc_mixer_.input_mix_up, d_hc_mix_logits_, 1, 256, hc_dim, compute_stream_);
+    hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, 1, D, compute_stream_);
+    exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, compute_stream_);
+
+    if (suppress_tok_id >= 0) {
+        sampling_suppress_token_fp16(d_logits_, suppress_tok_id, cfg_.vocab_size, compute_stream_);
+    }
+
+    const bool need_sampler = (sampling != nullptr) &&
+                              ((sampling->temperature > 0.0f) ||
+                               (sampling->presence_penalty != 0.0f) ||
+                               (sampling->repetition_penalty != 1.0f));
+    if (need_sampler) {
+        sample_logits_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
+                           *sampling, step_rng_salt, h_pinned_out_tok_,
+                           d_argmax_vals_, d_argmax_ids_, compute_stream_);
+    } else {
+        argmax_fp16(d_logits_, cfg_.vocab_size, h_pinned_out_tok_,
+                    d_argmax_vals_, d_argmax_ids_, compute_stream_);
+    }
+
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    return *h_pinned_out_tok_;
+}
+
+void Qwen4DecodeEngine::prefill_chunk_wmma(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int start_pos, int M, bool use_hip_graph)
+{
+    if (M <= 0) return;
+
+    int bucket = -1;
+    if (use_hip_graph && (((start_pos + M) >> 2) <= cfg_.qsa.indexer_block_budget)) {
+        if (M == 32)       bucket = 0;
+        else if (M == 64)  bucket = 1;
+        else if (M == 128) bucket = 2;
+        else if (M == 256) bucket = 3;
+    }
+
+    const bool can_inline_check = (engram_ == nullptr);
+    // Lazily capture persistent 40-layer WMMA prefill graph BEFORE queueing async stream work
+    if (bucket >= 0 && !prefill_graph_full_captured_[bucket]) {
+        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+        graph_prefill_full_[bucket].capture(compute_stream_, [&](hipStream_t s) {
+            broadcast_streams_fp16(d_x_, d_streams_, M, cfg_.hc_count, cfg_.hidden_size, s);
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                run_layer_prefill_wmma(l, 0, M, s, /*use_devpos=*/true);
+            }
+        });
+        prefill_graph_full_captured_[bucket] = true;
+        ++hip_graph_captures_;
+    }
+
+    const bool inline_engram = can_inline_check ||
+        engram_->try_stage_cached_batch(tok_m2, tok_m1, tok_cur, M, d_engram_vec_, compute_stream_);
+
+    if (!inline_engram && bucket >= 0 && !prefill_graph_split_captured_[bucket]) {
+        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+        graph_prefill_seg0_[bucket].capture(compute_stream_, [&](hipStream_t s) {
+            broadcast_streams_fp16(d_x_, d_streams_, M, cfg_.hc_count, cfg_.hidden_size, s);
+            for (int l = 0; l < cfg_.ple_layer_id; ++l) {
+                run_layer_prefill_wmma(l, 0, M, s, /*use_devpos=*/true);
+            }
+        });
+        graph_prefill_seg1_[bucket].capture(compute_stream_, [&](hipStream_t s) {
+            for (int l = cfg_.ple_layer_id; l < cfg_.num_layers; ++l) {
+                run_layer_prefill_wmma(l, 0, M, s, /*use_devpos=*/true);
+            }
+        });
+        prefill_graph_split_captured_[bucket] = true;
+        hip_graph_captures_ += 2;
+    }
+
+    if (!inline_engram) {
+        engram_->prefetch_batch_async(tok_m2, tok_m1, tok_cur, M,
                                       d_engram_vec_, dma_stream_, engram_ready_ev_);
     }
 
-    stage_step_meta_and_pos(start_pos, 4, compute_stream_);
-    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_, 4 * cfg_.hidden_size * sizeof(__half),
+    stage_step_meta_and_pos(start_pos, M, compute_stream_);
+    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_,
+                             static_cast<size_t>(M) * cfg_.hidden_size * sizeof(__half),
                              hipMemcpyHostToDevice, compute_stream_));
 
-    if (use_hip_graph) {
-        if (!graph_prefill_m4_seg0_.is_captured()) {
-            graph_prefill_m4_seg0_.capture(compute_stream_, [&](hipStream_t s) { run_segment_0_1(4, s); });
-            graph_prefill_m4_seg1_.capture(compute_stream_, [&](hipStream_t s) {
-                run_segment_2_39(4, /*run_head=*/false, s);
-            });
-            hip_graph_captures_ += 2;
+    if (bucket >= 0) {
+        if (inline_engram) {
+            graph_prefill_full_[bucket].launch(compute_stream_);
+        } else {
+            graph_prefill_seg0_[bucket].launch(compute_stream_);
+            engram_->wait_prefetch_submitted();
+            HIP_CHECK(hipStreamWaitEvent(compute_stream_, engram_ready_ev_, 0));
+            graph_prefill_seg1_[bucket].launch(compute_stream_);
         }
-        graph_prefill_m4_seg0_.launch(compute_stream_);
     } else {
-        run_segment_0_1(4, compute_stream_);
-    }
-
-    if (engram_ != nullptr) {
-        engram_->wait_prefetch_submitted();
-        HIP_CHECK(hipStreamWaitEvent(compute_stream_, engram_ready_ev_, 0));
-    }
-
-    if (use_hip_graph) {
-        graph_prefill_m4_seg1_.launch(compute_stream_);
-    } else {
-        run_segment_2_39(4, /*run_head=*/false, compute_stream_);
+        broadcast_streams_fp16(d_x_, d_streams_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
+        for (int l = 0; l < cfg_.ple_layer_id; ++l) {
+            run_layer_prefill_wmma(l, start_pos, M, compute_stream_, /*use_devpos=*/false);
+        }
+        if (!inline_engram) {
+            engram_->wait_prefetch_submitted();
+            HIP_CHECK(hipStreamWaitEvent(compute_stream_, engram_ready_ev_, 0));
+        }
+        for (int l = cfg_.ple_layer_id; l < cfg_.num_layers; ++l) {
+            run_layer_prefill_wmma(l, start_pos, M, compute_stream_, /*use_devpos=*/false);
+        }
     }
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
 }
@@ -1215,37 +1580,92 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
 
-    const int max_total_tokens = static_cast<int>(prompt_ids.size()) + std::max(0, opts.max_new_tokens);
-    if (max_total_tokens > cfg_.max_seq_len) {
-        throw std::runtime_error("generate_with_stats: sequence length exceeds max_seq_len");
-    }
-
     auto t_start = std::chrono::steady_clock::now();
 
     const bool use_pen = (opts.sampling.presence_penalty != 0.0f) ||
                          (opts.sampling.repetition_penalty != 1.0f);
-    if (use_pen && d_seen_mask_ != nullptr) {
-        HIP_CHECK(hipMemsetAsync(d_seen_mask_, 0, cfg_.vocab_size, compute_stream_));
-    }
-    const SamplingParams* samp_ptr =
-        (opts.sampling.temperature > 0.0f || use_pen) ? &opts.sampling : nullptr;
+    const bool is_deterministic = (opts.sampling.temperature <= 0.0f) && !use_pen;
+    const SamplingParams* samp_ptr = (!is_deterministic) ? &opts.sampling : nullptr;
     uint64_t rng_step = 0;
 
+    if (opts.use_hip_graph) {
+        ensure_persistent_graphs_captured();
+    }
+
     const bool use_pc = opts.use_prefix_cache && prefix_cache_.is_enabled();
+    ReconciledPrompt reconciled;
+    if (use_pc) {
+        reconciled = prefix_cache_.reconcile_thinking_effort(prompt_ids);
+    } else {
+        reconciled.effective_ids = prompt_ids;
+    }
+
+    const std::vector<int32_t>& exec_ids = reconciled.effective_ids;
+    res.effort_spliced = reconciled.effort_spliced;
+
+    const int max_total_tokens = static_cast<int>(exec_ids.size()) + std::max(0, opts.max_new_tokens) + 4;
+    if (max_total_tokens > cfg_.max_seq_len) {
+        throw std::runtime_error("generate_with_stats: sequence length exceeds max_seq_len");
+    }
+
+    // Step-0 </think> suppression guard ONLY when splicing onto a raw "off"-rooted cache entry
+    const int32_t step0_suppress_tok =
+        (reconciled.effort_spliced && reconciled.root_was_off && reconciled.target_effort_code > 0)
+            ? 248069  // </think>
+            : -1;
+
     PrefixMatchResult match;
     size_t start_pos = 0;
 
     if (use_pc) {
         page_table_is_identity_ = false;
-        match = prefix_cache_.lookup(prompt_ids, /*allow_exact_match=*/true);
+        match = prefix_cache_.lookup(exec_ids,
+                                     /*allow_exact_match=*/(is_deterministic && step0_suppress_tok < 0),
+                                     /*allow_continuation_replay=*/(is_deterministic && step0_suppress_tok < 0));
+        if (reconciled.effort_spliced) {
+            match.effort_spliced = true;
+            match.logical_cached_tokens = reconciled.logical_cached_tokens;
+        }
+        // Check if deterministic continuation replay covers 100% of requested generation!
+        if (is_deterministic && step0_suppress_tok < 0 && !match.replay_tokens.empty() &&
+            (match.replay_complete ||
+             static_cast<int>(match.replay_tokens.size()) >= opts.max_new_tokens))
+        {
+            match.replay_complete = true;
+            prefix_cache_.restore(match, prompt_ids.size(), d_recurrent_slab_, d_page_table_, compute_stream_);
+            res.cached_tokens = prompt_ids.size();
+            res.prefilled_tokens = 0;
+            res.cache_tier = match.tier;
+            res.continuation_replayed = true;
+
+            auto t_first = std::chrono::steady_clock::now();
+            res.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
+
+            const size_t emit_n = std::min(match.replay_tokens.size(),
+                                           static_cast<size_t>(std::max(0, opts.max_new_tokens)));
+            res.tokens.reserve(emit_n);
+            for (size_t k = 0; k < emit_n; ++k) {
+                int32_t tok = match.replay_tokens[k];
+                if (tok == opts.eos_id || tok == opts.im_end_id) break;
+                res.tokens.push_back(tok);
+                if (on_token) on_token(tok);
+            }
+            auto t_done = std::chrono::steady_clock::now();
+            res.decode_ms = std::chrono::duration<double, std::milli>(t_done - t_first).count();
+            res.total_ms  = std::chrono::duration<double, std::milli>(t_done - t_start).count();
+            return res;
+        }
+
+        match.replay_complete = false;
         prefix_cache_.restore(match, prompt_ids.size(), d_recurrent_slab_, d_page_table_, compute_stream_);
         const int needed_pages = (max_total_tokens + cfg_.qsa.page_tokens - 1) / cfg_.qsa.page_tokens;
         prefix_cache_.ensure_active_pages(needed_pages, d_page_table_, compute_stream_);
         start_pos = match.matched_tokens;
-        res.cached_tokens = start_pos;
+        res.cached_tokens = reconciled.effort_spliced
+            ? std::min(prompt_ids.size(), reconciled.logical_cached_tokens)
+            : std::min(prompt_ids.size(), start_pos);
         res.cache_tier = match.tier;
     } else {
-        // Clean cold start without prefix cache: zero recurrent slab and ensure identity page table
         prefix_cache_.invalidate_live_state();
         if (!page_table_is_identity_) {
             restore_identity_page_table();
@@ -1253,40 +1673,87 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         HIP_CHECK(hipMemsetAsync(d_recurrent_slab_, 0, recurrent_slab_bytes_, compute_stream_));
     }
 
+    if (use_pen && d_seen_mask_ != nullptr) {
+        HIP_CHECK(hipMemsetAsync(d_seen_mask_, 0, cfg_.vocab_size, compute_stream_));
+    }
+
     int pos = static_cast<int>(start_pos);
     int32_t next_tok = 0;
 
-    if (start_pos == prompt_ids.size() && match.has_next_tok) {
+    if (start_pos == exec_ids.size() && match.has_next_tok && is_deterministic && step0_suppress_tok < 0) {
         // 100% exact prompt cache hit — ZERO prefill tokens needed!
         next_tok = match.next_tok;
         res.prefilled_tokens = 0;
         HIP_CHECK(hipStreamSynchronize(compute_stream_));
     } else {
-        // Build sorted checkpoint schedule strictly in (start_pos, prompt_ids.size())
+        // Build sorted checkpoint schedule strictly in (start_pos, exec_ids.size())
         struct CpItem {
             size_t pos;
             bool is_priority;
         };
         std::vector<CpItem> cps;
         if (use_pc) {
-            for (size_t cp : opts.checkpoint_positions) {
-                if (cp > start_pos && cp < prompt_ids.size() &&
-                    cp >= prefix_cache_.config().min_prefix_tokens) {
-                    cps.push_back({cp, true});
+            auto is_standalone_effort_boundary = [&](size_t cp) -> bool {
+                // Standalone "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>[\n]" is 13..15 tokens
+                const size_t scan_lo = (cp > 16) ? (cp - 16) : 0;
+                for (size_t s = scan_lo; s + 6 < cp; ++s) {
+                    if (exec_ids[s] == 248045 && exec_ids[s + 1] == 8678 && exec_ids[s + 2] == 198 &&
+                        exec_ids[s + 3] == 24342 && exec_ids[s + 4] == 286 && exec_ids[s + 5] == 4879) {
+                        return true;
+                    }
                 }
-            }
-            const size_t interval = prefix_cache_.config().checkpoint_interval;
-            if (interval > 0) {
-                size_t next_p = ((start_pos / interval) + 1) * interval;
-                while (next_p < prompt_ids.size()) {
-                    bool near_priority = false;
-                    for (const auto& c : cps) {
-                        if (c.pos + 32 >= next_p && next_p + 32 >= c.pos) {
-                            near_priority = true;
-                            break;
+                return false;
+            };
+
+            const bool prompt_has_think_tail =
+                !exec_ids.empty() && (exec_ids.back() == 248068 || exec_ids.back() == 248069);
+
+            auto add_filtered_boundaries = [&](const std::vector<size_t>& raw_b) {
+                size_t prev_kept = start_pos;
+                for (size_t idx_b = 0; idx_b < raw_b.size(); ++idx_b) {
+                    const size_t cp = raw_b[idx_b];
+                    if (cp <= start_pos || cp >= exec_ids.size() ||
+                        cp < prefix_cache_.config().min_prefix_tokens) {
+                        continue;
+                    }
+                    if (is_standalone_effort_boundary(cp)) {
+                        continue;
+                    }
+                    const bool near_prompt_tail = (cp + 8 >= exec_ids.size());
+                    if (near_prompt_tail) {
+                        if (!prompt_has_think_tail && cp < prev_kept + 48) continue;
+                        cps.push_back({cp, prompt_has_think_tail});
+                        prev_kept = cp;
+                    } else {
+                        cps.push_back({cp, true});
+                        prev_kept = cp;
+                    }
+                }
+            };
+
+            if (!reconciled.effort_spliced && !opts.checkpoint_positions.empty()) {
+                add_filtered_boundaries(opts.checkpoint_positions);
+            } else {
+                std::vector<size_t> auto_b;
+                for (size_t k = 0; k < exec_ids.size(); ++k) {
+                    if (exec_ids[k] == opts.im_end_id) {
+                        size_t bpos = k + 1;
+                        if (bpos < exec_ids.size() && exec_ids[bpos] == 198) ++bpos;
+                        if (bpos >= prefix_cache_.config().min_prefix_tokens && bpos < exec_ids.size()) {
+                            auto_b.push_back(bpos);
                         }
                     }
-                    if (!near_priority && next_p >= prefix_cache_.config().min_prefix_tokens) {
+                }
+                add_filtered_boundaries(auto_b);
+            }
+
+            const size_t interval = prefix_cache_.config().checkpoint_interval;
+            // Only emit periodic interval checkpoints when no semantic ChatML boundaries exist
+            // (unstructured raw completions), preventing mid-system-prompt snapshots from evicting turns!
+            if (interval > 0 && cps.empty()) {
+                size_t next_p = ((start_pos / interval) + 1) * interval;
+                while (next_p < exec_ids.size()) {
+                    if (next_p >= prefix_cache_.config().min_prefix_tokens) {
                         cps.push_back({next_p, false});
                     }
                     next_p += interval;
@@ -1295,7 +1762,6 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             std::sort(cps.begin(), cps.end(), [](const CpItem& a, const CpItem& b) {
                 return a.pos < b.pos;
             });
-            // Deduplicate positions (keeping is_priority=true if any duplicate is priority)
             std::vector<CpItem> dedup;
             for (const auto& c : cps) {
                 if (!dedup.empty() && dedup.back().pos == c.pos) {
@@ -1307,122 +1773,443 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             cps.swap(dedup);
         }
 
-        // 1. Prompt suffix ingestion (all tokens before the final prompt token skip lm_head!)
-        const size_t last_idx = prompt_ids.size() - 1;
+        const size_t full_len = exec_ids.size();
+        const size_t last_idx = full_len - 1;
         size_t i = start_pos;
         size_t cp_idx = 0;
 
-        while (i < last_idx) {
-            size_t seg_end = last_idx;
-            bool hit_cp = false;
-            bool cp_priority = false;
-            if (cp_idx < cps.size() && cps[cp_idx].pos <= last_idx) {
-                seg_end = cps[cp_idx].pos;
-                hit_cp = true;
-                cp_priority = cps[cp_idx].is_priority;
-            }
+        int32_t chunk_t2[kMaxPrefillM];
+        int32_t chunk_t1[kMaxPrefillM];
+        int32_t chunk_t0[kMaxPrefillM];
 
-            // Batched M=4 prefill across [i .. seg_end) — skips lm_head + shares weights 4x!
-            while (opts.use_batched_prefill && (i + 4 <= seg_end)) {
-                int32_t t2[4], t1[4], t0[4];
-                for (int m = 0; m < 4; ++m) {
-                    size_t idx = i + static_cast<size_t>(m);
-                    t2[m] = (idx >= 2) ? prompt_ids[idx - 2] : cfg_.eos_token_id;
-                    t1[m] = (idx >= 1) ? prompt_ids[idx - 1] : cfg_.eos_token_id;
-                    t0[m] = prompt_ids[idx];
+        if (!opts.use_batched_prefill) {
+            // Classic unbatched reference prefill
+            while (i < last_idx) {
+                size_t seg_end = last_idx;
+                bool hit_cp = false;
+                bool cp_priority = false;
+                if (cp_idx < cps.size() && cps[cp_idx].pos <= last_idx) {
+                    seg_end = cps[cp_idx].pos;
+                    hit_cp = true;
+                    cp_priority = cps[cp_idx].is_priority;
                 }
-                load_embed_rows_to_pinned(t0, 4);
-                prefill_chunk_m4(t2, t1, t0, pos, opts.use_hip_graph);
-                pos += 4;
-                i += 4;
+                while (i < seg_end) {
+                    int32_t t2 = (i >= 2) ? exec_ids[i - 2] : cfg_.eos_token_id;
+                    int32_t t1 = (i >= 1) ? exec_ids[i - 1] : cfg_.eos_token_id;
+                    int32_t t0 = exec_ids[i];
+                    load_embed_row_to_pinned(t0);
+                    prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
+                    ++i;
+                }
+                if (hit_cp && i == cps[cp_idx].pos) {
+                    prefix_cache_.save_snapshot(exec_ids.data(), i, d_recurrent_slab_,
+                                                cp_priority, /*has_next_tok=*/false, -1,
+                                                compute_stream_, is_deterministic);
+                    ++cp_idx;
+                }
             }
-
-            // Remaining 1..3 tokens before checkpoint or final prompt token (M=1, no lm_head)
-            while (i < seg_end) {
-                int32_t t2 = (i >= 2) ? prompt_ids[i - 2] : cfg_.eos_token_id;
-                int32_t t1 = (i >= 1) ? prompt_ids[i - 1] : cfg_.eos_token_id;
-                int32_t t0 = prompt_ids[i];
-                load_embed_row_to_pinned(t0);
-                prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
-                ++i;
-            }
-
-            if (hit_cp && i == cps[cp_idx].pos) {
-                prefix_cache_.save_snapshot(prompt_ids.data(), i, d_recurrent_slab_,
-                                            cp_priority, /*has_next_tok=*/false, -1, compute_stream_);
-                ++cp_idx;
-            }
-        }
-
-        // Final prompt token: run full decode_step (including lm_head + argmax/sampling) -> predicts token 0!
-        {
-            int32_t t2 = (last_idx >= 2) ? prompt_ids[last_idx - 2] : cfg_.eos_token_id;
-            int32_t t1 = (last_idx >= 1) ? prompt_ids[last_idx - 1] : cfg_.eos_token_id;
-            int32_t t0 = prompt_ids[last_idx];
+            int32_t t2 = (last_idx >= 2) ? exec_ids[last_idx - 2] : cfg_.eos_token_id;
+            int32_t t1 = (last_idx >= 1) ? exec_ids[last_idx - 1] : cfg_.eos_token_id;
+            int32_t t0 = exec_ids[last_idx];
             load_embed_row_to_pinned(t0);
-            next_tok = decode_step(t2, t1, t0, pos++, opts.use_hip_graph, samp_ptr, rng_step++);
-        }
-        res.prefilled_tokens = prompt_ids.size() - start_pos;
+            next_tok = decode_step(t2, t1, t0, pos++, opts.use_hip_graph,
+                                   samp_ptr, rng_step++, step0_suppress_tok);
+        } else {
+            // Batched WMMA + Persistent HIP-Graph Prefill across ALL prompt tokens [start_pos .. full_len - 1]
+            // (Eliminates the redundant 7.1 ms final-token decode_step by sampling directly from row last_batch_m-1!)
+            int last_batch_m = 0;
+            bool sampled_final_tok = false;
 
-        // Snapshot end-of-prompt state (with cached greedy next_tok for exact prompt retries!)
+            while (i < full_len) {
+                size_t seg_end = full_len;
+                bool hit_cp = false;
+                bool cp_priority = false;
+                if (cp_idx < cps.size() && cps[cp_idx].pos < full_len) {
+                    seg_end = cps[cp_idx].pos;
+                    hit_cp = true;
+                    cp_priority = cps[cp_idx].is_priority;
+                }
+
+                while (seg_end - i >= 56) {
+                    const size_t rem = seg_end - i;
+                    const int cap_rem = static_cast<int>(std::min<size_t>(kMaxPrefillM, rem));
+                    const bool can_wmma_graph =
+                        opts.use_hip_graph &&
+                        (((pos + cap_rem) >> 2) <= cfg_.qsa.indexer_block_budget);
+
+                    int chunk_m = cap_rem;
+                    if (rem >= 256) {
+                        chunk_m = 256;
+                    } else if (rem >= 128) {
+                        chunk_m = (can_wmma_graph && rem < 164) ? 128 : static_cast<int>(rem);
+                    } else if (rem >= 64) {
+                        chunk_m = (can_wmma_graph && rem < 100) ? 64 : static_cast<int>(rem);
+                    }
+
+                    for (int m = 0; m < chunk_m; ++m) {
+                        const size_t idx = i + static_cast<size_t>(m);
+                        chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
+                        chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
+                        chunk_t0[m] = exec_ids[idx];
+                    }
+                    load_embed_rows_to_pinned(chunk_t0, chunk_m);
+                    prefill_chunk_wmma(chunk_t2, chunk_t1, chunk_t0, pos, chunk_m, opts.use_hip_graph);
+                    pos += chunk_m;
+                    i += static_cast<size_t>(chunk_m);
+                    last_batch_m = chunk_m;
+                }
+
+                while (seg_end - i >= 2) {
+                    const int step_m = static_cast<int>(std::min<size_t>(4, seg_end - i));
+                    for (int m = 0; m < step_m; ++m) {
+                        const size_t idx = i + static_cast<size_t>(m);
+                        chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
+                        chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
+                        chunk_t0[m] = exec_ids[idx];
+                    }
+                    load_embed_rows_to_pinned(chunk_t0, step_m);
+                    const bool fuse_final_head =
+                        !hit_cp && (i + static_cast<size_t>(step_m) == full_len) &&
+                        (samp_ptr == nullptr) && (step0_suppress_tok < 0);
+                    exec_decode_batch_devpos(chunk_t2, chunk_t1, chunk_t0, pos, step_m,
+                                             /*run_head=*/fuse_final_head, opts.use_hip_graph);
+                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                    if (fuse_final_head) {
+                        next_tok = h_pinned_out_tok_[step_m - 1];
+                        sampled_final_tok = true;
+                    }
+                    pos += step_m;
+                    i += static_cast<size_t>(step_m);
+                    last_batch_m = step_m;
+                }
+
+                while (i < seg_end) {
+                    int32_t t2 = (i >= 2) ? exec_ids[i - 2] : cfg_.eos_token_id;
+                    int32_t t1 = (i >= 1) ? exec_ids[i - 1] : cfg_.eos_token_id;
+                    int32_t t0 = exec_ids[i];
+                    load_embed_row_to_pinned(t0);
+                    if (!hit_cp && (i + 1 == full_len)) {
+                        next_tok = decode_step(t2, t1, t0, pos++, opts.use_hip_graph,
+                                               samp_ptr, rng_step++, step0_suppress_tok);
+                        sampled_final_tok = true;
+                    } else {
+                        prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
+                        last_batch_m = 1;
+                    }
+                    ++i;
+                }
+
+                if (hit_cp && i == cps[cp_idx].pos) {
+                    prefix_cache_.save_snapshot(exec_ids.data(), i, d_recurrent_slab_,
+                                                cp_priority, /*has_next_tok=*/false, -1,
+                                                compute_stream_, is_deterministic);
+                    ++cp_idx;
+                }
+            }
+
+            if (!sampled_final_tok) {
+                next_tok = sample_from_stream_row(std::max(0, last_batch_m - 1),
+                                                  samp_ptr, rng_step++, step0_suppress_tok);
+            }
+        }
+        res.prefilled_tokens = exec_ids.size() - start_pos;
+
         if (use_pc) {
-            prefix_cache_.save_snapshot(prompt_ids.data(), prompt_ids.size(), d_recurrent_slab_,
+            prefix_cache_.save_snapshot(exec_ids.data(), exec_ids.size(), d_recurrent_slab_,
                                         /*is_priority_boundary=*/false,
-                                        /*has_next_tok=*/true, next_tok, compute_stream_);
+                                        /*has_next_tok=*/is_deterministic, next_tok,
+                                        compute_stream_, is_deterministic);
         }
     }
 
     auto t_first_tok = std::chrono::steady_clock::now();
     res.ttft_ms = std::chrono::duration<double, std::milli>(t_first_tok - t_start).count();
 
-    // 2. Autoregressive decode (persistent position-independent HIP Graphs!)
     res.tokens.reserve(static_cast<size_t>(std::max(0, opts.max_new_tokens)));
-    std::vector<int32_t> live_seq = prompt_ids;
-    live_seq.reserve(prompt_ids.size() + static_cast<size_t>(std::max(0, opts.max_new_tokens)));
+    std::vector<int32_t> live_seq = exec_ids;
+    live_seq.reserve(exec_ids.size() + static_cast<size_t>(std::max(0, opts.max_new_tokens)) + 4);
 
-    int32_t t2 = (prompt_ids.size() >= 2) ? prompt_ids[prompt_ids.size() - 2] : cfg_.eos_token_id;
-    int32_t t1 = prompt_ids.back();
-    int32_t t0 = next_tok;
+    bool hit_stop_token = false;
     bool live_has_next = true;
     int32_t live_next = next_tok;
 
-    for (int step = 0; step < opts.max_new_tokens; ++step) {
-        if (t0 == opts.eos_id || t0 == opts.im_end_id) break;
-        res.tokens.push_back(t0);
-        if (on_token) on_token(t0);
+    const bool use_spec = opts.use_speculative_decode && is_deterministic && opts.use_hip_graph;
 
-        if (step + 1 >= opts.max_new_tokens) {
-            // Avoid an extra wasted decode_step past max_new_tokens!
+    if (!use_spec) {
+        // Classic M=1 autoregressive decode (stochastic sampling or non-graph mode)
+        int32_t t2 = (exec_ids.size() >= 2) ? exec_ids[exec_ids.size() - 2] : cfg_.eos_token_id;
+        int32_t t1 = exec_ids.back();
+        int32_t t0 = next_tok;
+
+        for (int step = 0; step < opts.max_new_tokens; ++step) {
+            if (t0 == opts.eos_id || t0 == opts.im_end_id) {
+                hit_stop_token = true;
+                live_has_next = true;
+                live_next = t0;
+                break;
+            }
+            res.tokens.push_back(t0);
+            if (on_token) on_token(t0);
+
+            if (step + 1 >= opts.max_new_tokens) {
+                live_has_next = true;
+                live_next = t0;
+                break;
+            }
+
+            if (use_pen && d_seen_mask_ != nullptr) {
+                sampling_mark_seen_token(d_seen_mask_, t0, cfg_.vocab_size, compute_stream_);
+            }
+            load_embed_row_to_pinned(t0);
+            int32_t predicted = decode_step(t2, t1, t0, pos++, opts.use_hip_graph, samp_ptr, rng_step++);
+            live_seq.push_back(t0);
+            t2 = t1;
+            t1 = t0;
+            t0 = predicted;
             live_has_next = true;
-            live_next = t0;
-            break;
+            live_next = predicted;
+        }
+    } else if (opts.max_new_tokens > 0) {
+        // Lossless Hybrid Speculative Decoding:
+        //   - Zero-cost context/history suffix + cross-turn learned trigram drafting (< 1 us CPU)
+        //   - Parallel M=2..4 Unified 40-Layer HIP-Graph Verification
+        //   - Instant ~105 us D2D recurrent state rollback + zero-waste pending_valid commit!
+        std::vector<int32_t> pending_valid;
+        pending_valid.reserve(8);
+
+        if (next_tok == opts.eos_id || next_tok == opts.im_end_id) {
+            hit_stop_token = true;
+            live_has_next = true;
+            live_next = next_tok;
+        } else {
+            res.tokens.push_back(next_tok);
+            if (on_token) on_token(next_tok);
+            pending_valid.push_back(next_tok);
         }
 
-        if (use_pen && d_seen_mask_ != nullptr) {
-            sampling_mark_seen_token(d_seen_mask_, t0, cfg_.vocab_size, compute_stream_);
+        int spec_cooldown = 0;
+
+        auto build_window = [&](const int32_t* batch_toks, int M,
+                                int32_t* w2, int32_t* w1, int32_t* w0) {
+            for (int m = 0; m < M; ++m) {
+                w0[m] = batch_toks[m];
+                if (m >= 1) {
+                    w1[m] = batch_toks[m - 1];
+                } else {
+                    w1[m] = !live_seq.empty() ? live_seq.back() : cfg_.eos_token_id;
+                }
+                if (m >= 2) {
+                    w2[m] = batch_toks[m - 2];
+                } else if (m == 1) {
+                    w2[m] = !live_seq.empty() ? live_seq.back() : cfg_.eos_token_id;
+                } else {
+                    w2[m] = (live_seq.size() >= 2) ? live_seq[live_seq.size() - 2] : cfg_.eos_token_id;
+                }
+            }
+        };
+
+        while (!pending_valid.empty() &&
+               static_cast<int>(res.tokens.size()) < opts.max_new_tokens)
+        {
+            const int rem = opts.max_new_tokens - static_cast<int>(res.tokens.size());
+            const int V = static_cast<int>(pending_valid.size());
+
+            // Case 1: Commit >= 2 already-verified tokens in one parallel M=2..4 pass (ZERO rollback risk!)
+            if (V >= 2) {
+                const int M = std::min(V, kMaxDecodeM);
+                int32_t w2[4], w1[4], w0[4];
+                build_window(pending_valid.data(), M, w2, w1, w0);
+                load_embed_rows_to_pinned(w0, M);
+                exec_decode_batch_devpos(w2, w1, w0, pos, M, /*run_head=*/true, /*use_hip_graph=*/true);
+                HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                const int32_t v_new = h_pinned_out_tok_[M - 1];
+
+                pos += M;
+                live_seq.insert(live_seq.end(), pending_valid.begin(), pending_valid.begin() + M);
+                pending_valid.erase(pending_valid.begin(), pending_valid.begin() + M);
+
+                if (pending_valid.empty()) {
+                    if (v_new == opts.eos_id || v_new == opts.im_end_id) {
+                        hit_stop_token = true;
+                        live_has_next = true;
+                        live_next = v_new;
+                        break;
+                    }
+                    res.tokens.push_back(v_new);
+                    if (on_token) on_token(v_new);
+                    pending_valid.push_back(v_new);
+                }
+                continue;
+            }
+
+            // Case 2: V == 1 (normal step with 1 unconsumed verified token t0 = pending_valid[0])
+            const int32_t t0 = pending_valid[0];
+            int32_t drafts[3];
+            const int max_k = std::min(3, rem - 1);
+            const int K = (max_k >= 1)
+                ? draft_tokens_cpu(live_seq, t0, max_k, opts.eos_id, opts.im_end_id,
+                                   /*allow_bigram=*/(spec_cooldown == 0), drafts)
+                : 0;
+            if (spec_cooldown > 0) --spec_cooldown;
+
+            if (K <= 0) {
+                // Fast Unified 40-Layer M=1 HIP Graph step
+                int32_t t2 = (live_seq.size() >= 2) ? live_seq[live_seq.size() - 2] : cfg_.eos_token_id;
+                int32_t t1 = !live_seq.empty() ? live_seq.back() : cfg_.eos_token_id;
+                load_embed_row_to_pinned(t0);
+                int32_t v_new = decode_step(t2, t1, t0, pos++, /*use_hip_graph=*/true);
+                live_seq.push_back(t0);
+                pending_valid.clear();
+
+                if (v_new == opts.eos_id || v_new == opts.im_end_id) {
+                    hit_stop_token = true;
+                    live_has_next = true;
+                    live_next = v_new;
+                    break;
+                }
+                res.tokens.push_back(v_new);
+                if (on_token) on_token(v_new);
+                pending_valid.push_back(v_new);
+                continue;
+            }
+
+            // Parallel M = K + 1 (2..4) Verification with D2D Recurrent State Backup!
+            const int M = K + 1;
+            res.speculative_drafted += static_cast<size_t>(K);
+            spec_drafted_total_ += static_cast<uint64_t>(K);
+
+            HIP_CHECK(hipMemcpyAsync(d_recurrent_backup_, d_recurrent_slab_,
+                                     recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
+
+            int32_t cand_batch[4] = {t0, 0, 0, 0};
+            for (int j = 0; j < K; ++j) cand_batch[j + 1] = drafts[j];
+            int32_t w2[4], w1[4], w0[4];
+            build_window(cand_batch, M, w2, w1, w0);
+            load_embed_rows_to_pinned(w0, M);
+            exec_decode_batch_devpos(w2, w1, w0, pos, M, /*run_head=*/true, /*use_hip_graph=*/true);
+            HIP_CHECK(hipStreamSynchronize(compute_stream_));
+
+            int32_t verified_preds[4];
+            for (int m = 0; m < M; ++m) verified_preds[m] = h_pinned_out_tok_[m];
+
+            int accepted = 0;
+            for (int j = 0; j < K; ++j) {
+                if (verified_preds[j] == drafts[j]) {
+                    ++accepted;
+                } else {
+                    break;
+                }
+            }
+            res.speculative_accepted += static_cast<size_t>(accepted);
+            spec_accepted_total_ += static_cast<uint64_t>(accepted);
+            spec_cooldown = (accepted == 0) ? 3 : 0;
+
+            if (accepted == K) {
+                // 100% draft acceptance -> ZERO rollback, all M tokens committed at once!
+                pos += M;
+                for (int m = 0; m < M; ++m) live_seq.push_back(cand_batch[m]);
+                pending_valid.clear();
+
+                for (int j = 0; j < K; ++j) {
+                    res.tokens.push_back(drafts[j]);
+                    if (on_token) on_token(drafts[j]);
+                }
+
+                const int32_t bonus = verified_preds[K];
+                if (bonus == opts.eos_id || bonus == opts.im_end_id) {
+                    hit_stop_token = true;
+                    live_has_next = true;
+                    live_next = bonus;
+                    break;
+                }
+                if (static_cast<int>(res.tokens.size()) < opts.max_new_tokens) {
+                    res.tokens.push_back(bonus);
+                    if (on_token) on_token(bonus);
+                    pending_valid.push_back(bonus);
+                } else {
+                    live_has_next = true;
+                    live_next = bonus;
+                    break;
+                }
+            } else {
+                // Partial / zero accept: restore clean recurrent state (~105 us D2D) & queue verified tokens!
+                HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                         recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
+
+                for (int j = 0; j < accepted; ++j) {
+                    res.tokens.push_back(drafts[j]);
+                    if (on_token) on_token(drafts[j]);
+                    pending_valid.push_back(drafts[j]);
+                }
+
+                const int32_t corr = verified_preds[accepted];
+                if (corr == opts.eos_id || corr == opts.im_end_id) {
+                    // Flush pending_valid (1..3 tokens, no head needed) so Tier 0 GPU state is 100% up-to-date!
+                    const int M_flush = static_cast<int>(pending_valid.size());
+                    int32_t fw2[4], fw1[4], fw0[4];
+                    build_window(pending_valid.data(), M_flush, fw2, fw1, fw0);
+                    load_embed_rows_to_pinned(fw0, M_flush);
+                    exec_decode_batch_devpos(fw2, fw1, fw0, pos, M_flush, /*run_head=*/false, /*use_hip_graph=*/true);
+                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                    pos += M_flush;
+                    live_seq.insert(live_seq.end(), pending_valid.begin(), pending_valid.end());
+                    pending_valid.clear();
+
+                    hit_stop_token = true;
+                    live_has_next = true;
+                    live_next = corr;
+                    break;
+                }
+
+                if (static_cast<int>(res.tokens.size()) < opts.max_new_tokens) {
+                    res.tokens.push_back(corr);
+                    if (on_token) on_token(corr);
+                    pending_valid.push_back(corr);
+                } else {
+                    break;
+                }
+            }
         }
-        load_embed_row_to_pinned(t0);
-        int32_t predicted = decode_step(t2, t1, t0, pos++, opts.use_hip_graph, samp_ptr, rng_step++);
-        live_seq.push_back(t0);
-        t2 = t1;
-        t1 = t0;
-        t0 = predicted;
-        live_has_next = true;
-        live_next = predicted;
+
+        // If generation ended at max_new_tokens with >= 1 verified tokens in pending_valid,
+        // flush all except the final 1 token into GPU state so live_seq + live_next is 100% consistent!
+        if (!pending_valid.empty()) {
+            if (pending_valid.size() > 1) {
+                const int M_flush = static_cast<int>(pending_valid.size()) - 1;
+                int32_t fw2[4], fw1[4], fw0[4];
+                build_window(pending_valid.data(), M_flush, fw2, fw1, fw0);
+                load_embed_rows_to_pinned(fw0, M_flush);
+                exec_decode_batch_devpos(fw2, fw1, fw0, pos, M_flush, /*run_head=*/false, /*use_hip_graph=*/true);
+                HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                pos += M_flush;
+                live_seq.insert(live_seq.end(), pending_valid.begin(), pending_valid.begin() + M_flush);
+            }
+            live_has_next = true;
+            live_next = pending_valid.back();
+        }
     }
 
     auto t_end = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_first_tok).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
-    // Update Tier 0 live GPU state + save end-of-turn snapshot for multi-turn external API calls!
+    if (is_deterministic && !res.tokens.empty()) {
+        std::vector<int32_t> full_for_ngram = exec_ids;
+        full_for_ngram.insert(full_for_ngram.end(), res.tokens.begin(), res.tokens.end());
+        update_ngram_draft_table(full_for_ngram, exec_ids.size());
+    }
+
     if (use_pc) {
-        if (live_seq.size() > prompt_ids.size() + 4) {
-            prefix_cache_.save_snapshot(live_seq.data(), live_seq.size(), d_recurrent_slab_,
-                                        /*is_priority_boundary=*/false,
-                                        live_has_next, live_next, compute_stream_);
+        if (is_deterministic && !res.tokens.empty()) {
+            prefix_cache_.record_deterministic_continuation(
+                exec_ids.data(), exec_ids.size(), res.tokens, hit_stop_token);
         }
-        prefix_cache_.set_live_state(std::move(live_seq), live_has_next, live_next);
+        if (live_seq.size() > exec_ids.size() + 2) {
+            prefix_cache_.save_snapshot(live_seq.data(), live_seq.size(), d_recurrent_slab_,
+                                        /*is_priority_boundary=*/hit_stop_token,
+                                        live_has_next, live_next, compute_stream_, is_deterministic);
+        }
+        prefix_cache_.set_live_state(std::move(live_seq), live_has_next, live_next, is_deterministic);
     }
 
     return res;
@@ -1443,6 +2230,7 @@ std::vector<int32_t> Qwen4DecodeEngine::generate(
     opts.use_hip_graph = use_hip_graph;
     opts.use_prefix_cache = true;
     opts.use_batched_prefill = true;
+    opts.use_speculative_decode = true;
     return generate_with_stats(prompt_ids, opts, on_token).tokens;
 }
 
@@ -1479,7 +2267,7 @@ void Qwen4DecodeEngine::run_verify_m4(int pos, hipStream_t stream) {
                         d_k_pages_[l], d_v_pages_[l],
                         d_idx_k_caches_[l], d_idx_k_tails_[l], stream, /*use_devpos=*/false);
     }
-    run_final_hc_mixer(4, stream);
+    run_final_hc_mixer(final_hc_mixer_, 4, stream);
     exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 4, stream);
     argmax_fp16_batch(d_logits_, 4, cfg_.vocab_size, h_pinned_out_tok_,
                       d_argmax_vals_, d_argmax_ids_, stream);
@@ -1487,9 +2275,10 @@ void Qwen4DecodeEngine::run_verify_m4(int pos, hipStream_t stream) {
 
 void Qwen4DecodeEngine::run_mtp_draft_1(int pos, hipStream_t stream) {
     const LayerWeightsGpu& mtp = has_mtp_layer_ ? mtp_layer_ : layers_[3];
+    const FinalHyperConnMixerGpu& mixer = has_mtp_hc_mixer_ ? mtp_hc_mixer_ : final_hc_mixer_;
     run_layer_batch(mtp, -1, pos, 1, nullptr, nullptr, d_mtp_k_pages_, d_mtp_v_pages_,
                     d_mtp_idx_k_cache_, d_mtp_idx_k_tail_, stream, /*use_devpos=*/false);
-    run_final_hc_mixer(1, stream);
+    run_final_hc_mixer(mixer, 1, stream);
     exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
     argmax_fp16(d_logits_, cfg_.vocab_size, h_pinned_out_tok_,
                 d_argmax_vals_, d_argmax_ids_, stream);

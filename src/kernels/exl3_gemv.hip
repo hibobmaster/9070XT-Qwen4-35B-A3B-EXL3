@@ -11,6 +11,20 @@ namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831845f;  // 1 / sqrt(128)
 constexpr int kMaxLdsXBytes = 32768;  // 32 KiB max staged x_rot in LDS (fits K<=4096, M<=4)
+constexpr int kGemvCounterBanks = 64;
+__device__ uint32_t g_gemv_sk_done[kGemvCounterBanks][64];
+
+__device__ __forceinline__ int gemv_ptr_bank(const void* p) {
+    uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    return static_cast<int>(((u >> 12) ^ (u >> 18)) & (kGemvCounterBanks - 1));
+}
+
+__device__ __forceinline__ float2 gemv_load_l2_f2(const float* p) {
+    uint64_t u = __hip_atomic_load(
+        reinterpret_cast<uint64_t*>(const_cast<float*>(p)),
+        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    return *reinterpret_cast<const float2*>(&u);
+}
 
 // LDS-only workgroup barrier on gfx1201: avoids unnecessary global_inv (L1D flush)
 // when synchronizing purely shared-memory (LDS) producer/consumer phases.
@@ -522,15 +536,18 @@ void exl3_gemv_single_split_kernel(
 }
 
 // ============================================================================
-// 4. Split-K EXL3 GEMV Kernel (with fused per-split WHT-128 into LDS + prefetch)
+// 4. Single-Launch Split-K EXL3 GEMV Kernel (fused input WHT + inline L2 reduce + output WHT)
+//    Eliminates 150 separate splitk_reduce_wht_kernel launches per decode token!
 // ============================================================================
-template <int BITS, int M_BATCH, bool STAGE_X_LDS, bool FUSE_IN_WHT>
+template <int BITS, int M_BATCH, bool STAGE_X_LDS, bool FUSE_IN_WHT, bool FUSE_OUT_WHT>
 __global__ __launch_bounds__(256)
 void exl3_gemv_splitk_kernel(
     const uint16_t* __restrict__ trellis,
     const __half* __restrict__ x_in,    // [M_BATCH, K]
     const __half* __restrict__ suh,     // [K] if FUSE_IN_WHT
     float* __restrict__ partial_out,    // [M_BATCH, k_splits, N]
+    __half* __restrict__ y_out,         // [M_BATCH, N]
+    const __half* __restrict__ svh,     // [N] if FUSE_OUT_WHT
     int K,
     int N,
     int k_splits)
@@ -622,46 +639,213 @@ void exl3_gemv_splitk_kernel(
             dst[8] = acc_hi[m];
         }
     }
+
+    // Inline self-resetting L2 completion counter: last WG for this 128-col chunk reduces & runs WHT!
+    __syncthreads();
+    __shared__ int s_is_last;
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const int bank = gemv_ptr_bank(partial_out);
+        const uint32_t done = __hip_atomic_fetch_add(
+            &g_gemv_sk_done[bank][blockIdx.x], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == static_cast<uint32_t>(k_splits)) {
+            __hip_atomic_store(&g_gemv_sk_done[bank][blockIdx.x], 0u,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last && warp_id < M_BATCH) {
+        const int m = warp_id;
+        const int col = (blockIdx.x << 7) + (lane_id << 2);
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
+        for (int s = 0; s < k_splits; ++s) {
+            const float* sp = base + static_cast<size_t>(s) * N;
+            const float2 p01 = gemv_load_l2_f2(sp);
+            const float2 p23 = gemv_load_l2_f2(sp + 2);
+            v0 += p01.x;
+            v1 += p01.y;
+            v2 += p23.x;
+            v3 += p23.y;
+        }
+
+        __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
+        if constexpr (FUSE_OUT_WHT) {
+            wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+            const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
+            dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
+            dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
+        } else {
+            dst2[0] = __floats2half2_rn(v0, v1);
+            dst2[1] = __floats2half2_rn(v2, v3);
+        }
+    }
 }
 
-// Reduce split-K partials and optionally fuse WHT-128 + svh scaling.
-template <bool FUSE_OUT_WHT>
-__global__ __launch_bounds__(256)
-void splitk_reduce_wht_kernel(
-    const float* __restrict__ partial,  // [M, k_splits, N]
-    __half* __restrict__ y_out,         // [M, N]
-    const __half* __restrict__ svh,     // [N]
-    int M,
-    int N,
-    int k_splits)
+// ============================================================================
+// 5. Fused Qwen4 Hyper-Connection Up-Proj + Scaled SiLU + Gated Stream Mix
+//    (K = 256, N = 8192 = 4 * 2048, M in [1..4])
+// ============================================================================
+template <int BITS, int M_BATCH>
+__global__ __launch_bounds__(512)
+void exl3_hc_up_silu_gated_mix_kernel(
+    const uint16_t* __restrict__ trellis,
+    const __half* __restrict__ suh,           // [256]
+    const __half* __restrict__ svh,           // [8192]
+    const __half* __restrict__ hc_mid,        // [M_BATCH, 256]
+    const __half* __restrict__ hc_normed,     // [M_BATCH, 4, 2048]
+    __half* __restrict__ x_norm_out,          // [M_BATCH, 2048]
+    float inv_hc_count)
 {
-    const int warp_in_block = threadIdx.x >> 5;
-    const int lane_id = threadIdx.x & 31;
-    const int chunk = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
-    if (chunk >= (N >> 7)) return;
-    const int m = blockIdx.y;
-    if (m >= M) return;
+    constexpr int K = 256;
+    constexpr int D = 2048;
+    constexpr int N = 4 * D;                  // 8192
+    constexpr int tiles_k = K >> 4;           // 16
+    constexpr int tiles_n = N >> 4;           // 512
+    constexpr int kTileU32 = BITS * 8;
 
-    const int col = (chunk << 7) + (lane_id << 2);
-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    const float* base = partial + static_cast<size_t>(m) * k_splits * N + col;
-    for (int s = 0; s < k_splits; ++s) {
-        const float4 p = *reinterpret_cast<const float4*>(base + static_cast<size_t>(s) * N);
-        v0 += p.x;
-        v1 += p.y;
-        v2 += p.z;
-        v3 += p.w;
-    }
+    const int blk = blockIdx.x;               // 0..15 (owns cols blk*128 .. blk*128 + 127)
+    const int tid = threadIdx.x;              // 0..511
+    const int warp_id = tid >> 5;             // 0..15
+    const int lane_id = tid & 31;             // 0..31
+    const int sub_c = warp_id >> 3;           // 0 or 1
+    const int n_warp = warp_id & 7;           // 0..7
 
-    __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
-    if constexpr (FUSE_OUT_WHT) {
+    __shared__ uint32_t s_x_u32[tiles_k * 4 * M_BATCH * 2];
+    __shared__ float s_red[4][M_BATCH][128];
+
+    // 1. Stage silu(hc_mid * inv_hc_count) * suh -> WHT_128 into s_x_u32
+    const int half_idx = (lane_id >> 1) & 1;
+    const int r_pair0  = (lane_id & 1) << 1;
+    const int r_pair1  = r_pair0 + 1;
+    const int local_t  = lane_id >> 2;
+    constexpr int total_tasks = 2 * M_BATCH;  // 2 chunks of 128 per token
+    if (warp_id < total_tasks) {
+        const int c = warp_id / M_BATCH;
+        const int m = warp_id - c * M_BATCH;
+        const int global_k = (c << 7) + (lane_id << 2);
+        const __half2* in2 = reinterpret_cast<const __half2*>(hc_mid + static_cast<size_t>(m) * K + global_k);
+        const __half2* s2  = reinterpret_cast<const __half2*>(suh + global_k);
+        const float2 f01 = __half22float2(in2[0]);
+        const float2 f23 = __half22float2(in2[1]);
+        auto silu_s = [&](float x) {
+            float xs = x * inv_hc_count;
+            return xs / (1.0f + expf(-xs));
+        };
+        __half2 y01 = __hmul2(__floats2half2_rn(silu_s(f01.x), silu_s(f01.y)), s2[0]);
+        __half2 y23 = __hmul2(__floats2half2_rn(silu_s(f23.x), silu_s(f23.y)), s2[1]);
+        float v0 = __half2float(__low2half(y01));
+        float v1 = __half2float(__high2half(y01));
+        float v2 = __half2float(__low2half(y23));
+        float v3 = __half2float(__high2half(y23));
         wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
-        const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
-        dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
-        dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
-    } else {
-        dst2[0] = __floats2half2_rn(v0, v1);
-        dst2[1] = __floats2half2_rn(v2, v3);
+        y01 = __floats2half2_rn(v0, v1);
+        y23 = __floats2half2_rn(v2, v3);
+
+        const int t = (c << 3) + local_t;
+        const int base0 = ((t * 4 + r_pair0) * M_BATCH + m) * 2 + half_idx;
+        const int base1 = ((t * 4 + r_pair1) * M_BATCH + m) * 2 + half_idx;
+        s_x_u32[base0] = *reinterpret_cast<const uint32_t*>(&y01);
+        s_x_u32[base1] = *reinterpret_cast<const uint32_t*>(&y23);
+    }
+    lds_barrier();
+
+    const uint2* s_x_u2 = reinterpret_cast<const uint2*>(s_x_u32);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+    const int r_pair = lane_id & 3;
+    const int c_in_tile = lane_id >> 2;
+
+    // 2. Compute all 4 HC stream slices (2 passes x 2 sub_c groups of 8 warps)
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int stream_c = pass * 2 + sub_c;  // 0..3
+        const int nb = stream_c * 128 + blk * 8 + n_warp;
+        const uint32_t* tile_ptr = trellis_u32 + static_cast<size_t>(nb) * kTileU32;
+
+        float acc_lo[M_BATCH];
+        float acc_hi[M_BATCH];
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            acc_lo[m] = 0.0f;
+            acc_hi[m] = 0.0f;
+        }
+
+        #pragma unroll
+        for (int kb = 0; kb < tiles_k; ++kb) {
+            __half2 f00, f01, f10, f11;
+            dq8_mcg_tile<BITS>(tile_ptr, lane_id, f00, f01, f10, f11);
+            tile_ptr += k_stride_u32;
+            fma_tile_lds<M_BATCH>(s_x_u2, kb, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            acc_lo[m] += __shfl_xor(acc_lo[m], 1, 32);
+            acc_lo[m] += __shfl_xor(acc_lo[m], 2, 32);
+            acc_hi[m] += __shfl_xor(acc_hi[m], 1, 32);
+            acc_hi[m] += __shfl_xor(acc_hi[m], 2, 32);
+        }
+
+        if (r_pair == 0) {
+            const int local_col = n_warp * 16 + c_in_tile;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                s_red[stream_c][m][local_col]     = acc_lo[m];
+                s_red[stream_c][m][local_col + 8] = acc_hi[m];
+            }
+        }
+    }
+    lds_barrier();
+
+    // 3. Output WHT_128 * svh + sigmoid(logit) * hc_normed across 4 * M_BATCH warps (<= 16 warps!)
+    if (warp_id < 4 * M_BATCH) {
+        const int m = warp_id >> 2;
+        const int c = warp_id & 3;
+        const int c4 = lane_id << 2;
+        const int col_d = (blk << 7) + c4;
+        const int col_n = c * D + col_d;
+
+        const float4 p = *reinterpret_cast<const float4*>(&s_red[c][m][c4]);
+        float v0 = p.x, v1 = p.y, v2 = p.z, v3 = p.w;
+        wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+
+        const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col_n);
+        const __half2 l01 = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
+        const __half2 l23 = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
+        const float2 lf01 = __half22float2(l01);
+        const float2 lf23 = __half22float2(l23);
+
+        const __half2* hn2 = reinterpret_cast<const __half2*>(
+            hc_normed + (static_cast<size_t>(m) * 4 + c) * D + col_d);
+        const float2 hf01 = __half22float2(hn2[0]);
+        const float2 hf23 = __half22float2(hn2[1]);
+
+        auto sig = [](float x) { return 1.0f / (1.0f + expf(-x)); };
+        s_red[c][m][c4 + 0] = sig(lf01.x) * hf01.x;
+        s_red[c][m][c4 + 1] = sig(lf01.y) * hf01.y;
+        s_red[c][m][c4 + 2] = sig(lf23.x) * hf23.x;
+        s_red[c][m][c4 + 3] = sig(lf23.y) * hf23.y;
+    }
+    lds_barrier();
+
+    if (warp_id < M_BATCH) {
+        const int m = warp_id;
+        const int c4 = lane_id << 2;
+        const int col_d = (blk << 7) + c4;
+        const float4 r0 = *reinterpret_cast<const float4*>(&s_red[0][m][c4]);
+        const float4 r1 = *reinterpret_cast<const float4*>(&s_red[1][m][c4]);
+        const float4 r2 = *reinterpret_cast<const float4*>(&s_red[2][m][c4]);
+        const float4 r3 = *reinterpret_cast<const float4*>(&s_red[3][m][c4]);
+        __half2* out2 = reinterpret_cast<__half2*>(x_norm_out + static_cast<size_t>(m) * D + col_d);
+        out2[0] = __floats2half2_rn((r0.x + r1.x + r2.x + r3.x) * 0.25f,
+                                    (r0.y + r1.y + r2.y + r3.y) * 0.25f);
+        out2[1] = __floats2half2_rn((r0.z + r1.z + r2.z + r3.z) * 0.25f,
+                                    (r0.w + r1.w + r2.w + r3.w) * 0.25f);
     }
 }
 
@@ -814,28 +998,29 @@ void launch_gemv_typed(
         const bool stage_x_lds = (x_lds_bytes <= kMaxLdsXBytes);
 
         if constexpr (FUSE_IN_WHT) {
-            exl3_gemv_splitk_kernel<BITS, M_BATCH, true, true>
+            exl3_gemv_splitk_kernel<BITS, M_BATCH, true, true, true>
                 <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
-                    d_trellis, d_x_in, d_suh, d_partial, K, N, k_splits);
+                    d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
         } else if (stage_x_lds) {
-            exl3_gemv_splitk_kernel<BITS, M_BATCH, true, false>
-                <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
-                    d_trellis, d_x_in, nullptr, d_partial, K, N, k_splits);
+            if (fuse_out_wht) {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, true, false, true>
+                    <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
+                        d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
+            } else {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, true, false, false>
+                    <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
+                        d_trellis, d_x_in, nullptr, d_partial, d_y_out, nullptr, K, N, k_splits);
+            }
         } else {
-            exl3_gemv_splitk_kernel<BITS, M_BATCH, false, false>
-                <<<dim3(n_blocks, k_splits), dim3(256), 0, stream>>>(
-                    d_trellis, d_x_in, nullptr, d_partial, K, N, k_splits);
-        }
-
-        const int reduce_blocks_x = (n_blocks + 7) >> 3;
-        if (fuse_out_wht) {
-            splitk_reduce_wht_kernel<true>
-                <<<dim3(reduce_blocks_x, M_BATCH), dim3(256), 0, stream>>>(
-                    d_partial, d_y_out, d_svh, M_BATCH, N, k_splits);
-        } else {
-            splitk_reduce_wht_kernel<false>
-                <<<dim3(reduce_blocks_x, M_BATCH), dim3(256), 0, stream>>>(
-                    d_partial, d_y_out, nullptr, M_BATCH, N, k_splits);
+            if (fuse_out_wht) {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, false, false, true>
+                    <<<dim3(n_blocks, k_splits), dim3(256), 0, stream>>>(
+                        d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
+            } else {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, false, false, false>
+                    <<<dim3(n_blocks, k_splits), dim3(256), 0, stream>>>(
+                        d_trellis, d_x_in, nullptr, d_partial, d_y_out, nullptr, K, N, k_splits);
+            }
         }
     }
     HIP_CHECK(hipGetLastError());
@@ -976,6 +1161,54 @@ void exl3_gemv_forward(
     // Fallback for huge K (> 4096 at M=4) where x_rot slice exceeds 32 KiB LDS:
     wht_128_fp16(d_x, d_x_rot, w.suh, nullptr, M, w.K, stream);
     exl3_gemv_raw(w.trellis, d_x_rot, d_y, w.svh, d_partial, M, w.K, w.N, w.bpw, true, stream);
+}
+
+namespace {
+
+template <int BITS>
+void dispatch_hc_up_m(
+    const Exl3LinearGpu& w_up,
+    const __half* d_hc_mid,
+    const __half* d_hc_normed,
+    __half* d_x_norm,
+    float inv_hc_count,
+    int M,
+    hipStream_t stream)
+{
+    dim3 grid(16);
+    dim3 block(512);
+    switch (M) {
+        case 1: exl3_hc_up_silu_gated_mix_kernel<BITS, 1><<<grid, block, 0, stream>>>(w_up.trellis, w_up.suh, w_up.svh, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 2: exl3_hc_up_silu_gated_mix_kernel<BITS, 2><<<grid, block, 0, stream>>>(w_up.trellis, w_up.suh, w_up.svh, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 3: exl3_hc_up_silu_gated_mix_kernel<BITS, 3><<<grid, block, 0, stream>>>(w_up.trellis, w_up.suh, w_up.svh, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 4: exl3_hc_up_silu_gated_mix_kernel<BITS, 4><<<grid, block, 0, stream>>>(w_up.trellis, w_up.suh, w_up.svh, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        default: throw std::invalid_argument("exl3_hc_up_silu_gated_mix_fp16: M must be in [1..4]");
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+}  // namespace
+
+void exl3_hc_up_silu_gated_mix_fp16(
+    const Exl3LinearGpu& w_up,
+    const __half* d_hc_mid,
+    const __half* d_hc_normed,
+    __half* d_x_norm,
+    float inv_hc_count,
+    int M,
+    hipStream_t stream)
+{
+    if (w_up.K != 256 || w_up.N != 8192) {
+        throw std::invalid_argument("exl3_hc_up_silu_gated_mix_fp16: expected K=256, N=8192");
+    }
+    switch (w_up.bpw) {
+        case 2: dispatch_hc_up_m<2>(w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count, M, stream); break;
+        case 3: dispatch_hc_up_m<3>(w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count, M, stream); break;
+        case 4: dispatch_hc_up_m<4>(w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count, M, stream); break;
+        case 6: dispatch_hc_up_m<6>(w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count, M, stream); break;
+        case 8: dispatch_hc_up_m<8>(w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count, M, stream); break;
+        default: throw std::invalid_argument("exl3_hc_up_silu_gated_mix_fp16: unsupported bpw");
+    }
 }
 
 }  // namespace qwen4

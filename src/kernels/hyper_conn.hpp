@@ -154,7 +154,7 @@ void hc_gated_mix_mean_fp16(
     int D,
     hipStream_t stream = nullptr);
 
-// Qwen4MoeTextGatedResidual block_inject_weight projection:
+// Qwen4MoeTextGatedResidual block_inject_weight projection (supports arbitrary M >= 1):
 //   inject_w[m, c] = 2.0 * sigmoid(dot(hc_normed[m], block_inject_w[c]) / 4.0)
 void hc_block_inject_proj_fp16(
     const __half* d_hc_normed,      // [M, hc_dim] (hc_dim = 8192)
@@ -162,6 +162,21 @@ void hc_block_inject_proj_fp16(
     float* d_inject_w,              // [M, 4] FP32
     int M,
     int hc_dim,
+    hipStream_t stream = nullptr);
+
+// Fused Qwen4 Hyper-Connection Grouped Centered RMSNorm + Block Inject Weight Projection (M in 1..256):
+//   1. d_hc_normed[m, g, d] = (d_streams[m, g, d] / rms(d_streams[m, g])) * (1.0 + d_hc_norm_w[g, d])
+//   2. d_inject_w[m, c]     = 2.0 * sigmoid(dot(d_hc_normed[m], d_block_inject_w[c]) / 4.0)
+// Collapses rmsnorm_centered_grouped_fp16 + hc_block_inject_proj_fp16 into ONE launch!
+void hc_norm_and_inject_proj_fp16(
+    const __half* d_streams,        // [M, 4, 2048]
+    const __half* d_hc_norm_w,      // [4, 2048]
+    const __half* d_block_inject_w, // [4, 8192]
+    __half* d_hc_normed,            // [M, 4, 2048]
+    float* d_inject_w,              // [M, 4] FP32
+    int M,
+    int D,                          // 2048
+    float eps = 1e-6f,
     hipStream_t stream = nullptr);
 
 // Qwen4MoeTextGatedResidual stream injection with per-token dynamic weights [M, 4]:

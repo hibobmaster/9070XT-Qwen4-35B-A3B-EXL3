@@ -17,6 +17,7 @@ struct HttpServerConfig {
     bool use_hip_graph = true;
     bool use_prefix_cache = true;
     bool use_batched_prefill = true;
+    bool use_speculative_decode = true;
     int max_concurrent_conns = 32;
     int socket_timeout_sec = 30;
     size_t max_body_bytes = 16ULL << 20; // 16 MiB max external API request body

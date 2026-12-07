@@ -19,7 +19,7 @@ struct EngramConfig {
     int heads_per_ngram = 8;
     int embed_dim = 2048;                       // output embedding dim (2048 FP16 = 4096 B)
     size_t lru_cache_bytes = 8ULL << 30;        // 8 GiB Zipfian S3-FIFO cache on 22 GiB RAM host
-    int uring_queue_depth = 64;
+    int uring_queue_depth = 256;                // Deep NVMe queue depth for M=256 chunked prefill
     bool use_o_direct = true;
 
     // Exact Qwen4MoeTextNGramEmbedding mode (16 heads x 128 BF16 concatenated -> 2048 FP16,
@@ -34,13 +34,14 @@ struct EngramConfig {
     };
     int64_t head_offsets[16] = {
         0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
-        80000960, 90001183, 100001412, 100001659, 120001912, 130002173, 140002444, 150002747
+        80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747
     };
 };
 
 struct EngramStats {
     uint64_t lookups = 0;
     uint64_t cache_hits = 0;
+    uint64_t inline_fast_batches = 0;
     uint64_t nvme_reads = 0;
     uint64_t ghost_hits = 0;
     uint64_t small_promotions = 0;
@@ -123,7 +124,7 @@ public:
     UringBatchReader(const UringBatchReader&) = delete;
     UringBatchReader& operator=(const UringBatchReader&) = delete;
 
-    void open(const std::string& file_path, int queue_depth = 64, bool use_o_direct = true);
+    void open(const std::string& file_path, int queue_depth = 256, bool use_o_direct = true);
     void close();
 
     struct ReadReq {
@@ -132,7 +133,7 @@ public:
         uint32_t length;
     };
 
-    // Submit all requests in a single io_uring_enter syscall and wait for completion.
+    // Submit all requests in batched io_uring_enter syscalls and wait for completion.
     void read_batch(const ReadReq* reqs, int count);
 
     bool is_open() const { return file_fd_ >= 0; }
@@ -160,13 +161,14 @@ private:
 };
 
 // Tiered Engram (PLE) store:
-//   Tier 1: Bounded 4 KiB-aligned S3-FIFO scan-resistant RAM cache (up to 8 GiB = 2M rows)
+//   Tier 1: Bounded 4 KiB-aligned S3-FIFO scan-resistant RAM cache (up to 8 GiB = 2M pages)
 //           with zero-allocation open-addressing hash map (10% Small + 90% Main + Ghost queue)
-//   Tier 2: Batched Linux io_uring O_DIRECT reads from NVMe (deduplicated across M tokens)
-//   Tier 3: AVX2 + F16C row gather -> HIP pinned host staging -> async PCIe 5.0 x16 DMA to GPU
+//   Tier 2: Batched Linux io_uring O_DIRECT reads from NVMe (deduplicated across up to M=256 tokens)
+//   Tier 3: Inline zero-sync AVX2 + F16C RAM-cache fast path (~1.2 us for M=1) + async worker fallback
 class TieredEngramStore {
 public:
-    static constexpr int kMaxBatchM = 4;
+    static constexpr int kMaxBatchM = 256;
+    static constexpr int kMaxHeads  = 32;
 
     TieredEngramStore() = default;
     ~TieredEngramStore();
@@ -181,19 +183,29 @@ public:
     void hash_ngrams(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
                      uint64_t* out_rows, int& out_count) const;
 
-    // Synchronous gather + AVX2/F16C sum into pinned host staging buffer [2048] FP16.
+    // Synchronous gather + AVX2/F16C sum/concat into host buffer [2048] FP16.
     void gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16);
 
-    // Synchronous batched gather for M in [1..4] tokens (single deduplicated io_uring batch!).
+    // Synchronous batched gather for M in [1..kMaxBatchM] tokens (single deduplicated io_uring batch!).
     void gather_batch_to_host(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                               int M, __half* dst_fp16);
+
+    // Zero-sync inline fast path: if all 16*M page keys are already resident in the RAM S3-FIFO cache,
+    // gathers via AVX2+F16C (~1.2 us for M=1) and enqueues H2D copy directly on `compute_stream`,
+    // allowing a single unified 40-layer HIP Graph launch with zero thread synchronization!
+    // Returns false without side effects if any page requires an NVMe read.
+    bool try_stage_cached_batch(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+                                int M, __half* d_gpu_dst, hipStream_t compute_stream);
+
+    // Pre-warm S3-FIFO RAM cache with deduplicated 4 KiB pages for a token stream in bulk io_uring batches.
+    void prewarm_sequence(const int32_t* tokens, size_t len, bool count_in_stats = false);
 
     // Kick off asynchronous single-token prefetch + AVX2/F16C gather + PCIe 5.0 DMA to d_gpu_dst [2048] FP16.
     // Call at t=0 (before Layer 0) so data arrives before Layer 1 PLE!
     void prefetch_async(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
                         __half* d_gpu_dst, hipStream_t dma_stream, hipEvent_t ready_event);
 
-    // Kick off asynchronous batched M-token (M in [1..4]) prefetch + PCIe 5.0 DMA to d_gpu_dst [M, 2048] FP16.
+    // Kick off asynchronous batched M-token (M in [1..kMaxBatchM]) prefetch + PCIe 5.0 DMA to d_gpu_dst [M, 2048] FP16.
     void prefetch_batch_async(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                               int M, __half* d_gpu_dst, hipStream_t dma_stream, hipEvent_t ready_event);
 
@@ -238,7 +250,13 @@ private:
     RingQueue<uint64_t> ghost_q_;
     std::vector<uint32_t> free_slots_;
 
-    // Pinned host staging buffer for zero-copy PCIe 5.0 DMA (sized for kMaxBatchM * row_bytes_)
+    // Pre-allocated batch gather scratch (zero stack overflow & zero runtime mallocs at M=256)
+    std::vector<uint64_t> scratch_rows_;
+    std::vector<const uint16_t*> scratch_ptrs_;
+    std::vector<int> scratch_counts_;
+    std::vector<UringBatchReader::ReadReq> scratch_miss_reqs_;
+
+    // Pinned host staging buffer for zero-copy PCIe 5.0 DMA (sized for kMaxBatchM * out_vec_bytes_ = 1 MiB)
     __half* pinned_out_ = nullptr;
 
     // Background worker thread
@@ -251,9 +269,9 @@ private:
     bool job_done_ = true;
 
     int job_M_ = 1;
-    int32_t job_t2_[kMaxBatchM] = {};
-    int32_t job_t1_[kMaxBatchM] = {};
-    int32_t job_t0_[kMaxBatchM] = {};
+    std::vector<int32_t> job_t2_;
+    std::vector<int32_t> job_t1_;
+    std::vector<int32_t> job_t0_;
     __half* job_gpu_dst_ = nullptr;
     hipStream_t job_stream_ = nullptr;
     hipEvent_t job_event_ = nullptr;

@@ -136,7 +136,8 @@ void qsa_sparse_flash_decode_int4_batch(
     __half* d_out,                    // [M, num_q_heads, head_dim]
     const QsaConfig& cfg,
     int num_splits = 32,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const __half* d_gate = nullptr);  // optional [M, num_q_heads, head_dim] for fused sigmoid gate
 
 // Position-independent (HIP Graph safe!) variants reading start_pos/seq_len/num_selected from d_meta.
 void kv_cache_append_int4_batch_devpos(
@@ -163,7 +164,60 @@ void qsa_sparse_flash_decode_int4_batch_devpos(
     __half* d_out,
     const QsaConfig& cfg,
     int num_splits = 32,
+    hipStream_t stream = nullptr,
+    const __half* d_gate = nullptr);  // optional [M, num_q_heads, head_dim] for fused sigmoid gate
+
+// Fused Qwen4 Full-Attention Q+Gate Split + Centered Q/K RMSNorm + Partial Interleaved M-RoPE
+// + INT4 Paged KV Cache Append (collapses 5 kernel launches into 1, HIP-Graph safe via d_meta!):
+void qsa_prep_qkv_append_fused_fp16(
+    const __half* d_q_raw,            // [M, num_q_heads, 2 * head_dim] (head_dim = 256)
+    const __half* d_k_in,             // [M, num_kv_heads, head_dim]
+    const __half* d_v_in,             // [M, num_kv_heads, head_dim]
+    const __half* d_q_norm_w,         // [head_dim] centered (1+w)
+    const __half* d_k_norm_w,         // [head_dim] centered (1+w)
+    const int32_t* d_pos_ids,         // [M, 3]
+    const int32_t* d_page_table,      // [max_pages]
+    const QsaStepMeta* d_meta,        // nullable -> uses host_start_pos
+    int host_start_pos,
+    int M,
+    __half* d_q_out,                  // [M, num_q_heads, head_dim]
+    __half* d_gate_out,               // [M, num_q_heads, head_dim]
+    Int4Group32* d_k_pages,
+    Int4Group32* d_v_pages,
+    const QsaConfig& cfg,
+    float eps = 1e-6f,
+    float rope_theta = 10000000.0f,
     hipStream_t stream = nullptr);
+
+// Zero-scratch GQA-8 Batched Causal Prefill QSA Attention (M in 1..256, all context lengths 0..384K):
+//   - Updates group-4 QSA indexer tail & idx_k_cache across all M tokens
+//   - Computes exact causal INT4 paged GQA-8 attention (full causal when pos < budget, exact per-token
+//     top-512 QSA sparse blocks when pos >= budget) with 8-token cooperative LDS KV reuse
+//   - Fuses output sigmoid(d_gate) in-place!
+void qsa_prefill_causal_int4_batch(
+    const __half* d_q,                // [M, 16, 256]
+    const __half* d_gate,             // [M, 16, 256] (nullable)
+    const int32_t* d_page_table,      // [max_pages]
+    const Int4Group32* d_k_pages,
+    const Int4Group32* d_v_pages,
+    bool has_indexer,
+    const __half* d_idx_qk,           // [M, 640] (nullable if !has_indexer)
+    const __half* d_idx_q_norm_w,     // [128]
+    const __half* d_idx_k_norm_w,     // [128]
+    const int32_t* d_pos_ids,         // [M, 3]
+    QsaIndexerTailState* d_idx_tail,  // [1]
+    Int8Vec128* d_idx_k_cache,        // [max_compressed_blocks]
+    __half* d_idx_q_batch_scratch,    // [M * 4 * 128] FP16 scratch
+    float* d_scores_scratch,          // [max_compressed_blocks] FP32 scratch
+    int32_t* d_selected_blocks_batch, // [M * (indexer_block_budget + 1)]
+    int start_pos,
+    int M,
+    __half* d_out,                    // [M, 16, 256]
+    const QsaConfig& cfg,
+    float eps = 1e-6f,
+    float rope_theta = 10000000.0f,
+    hipStream_t stream = nullptr,
+    const QsaStepMeta* d_meta = nullptr);
 
 // Exact Qwen4MoeTextQSAIndexer end-to-end GPU step (100% HIP Graph safe, zero host sync!):
 //   1. Centered RMSNorm (1+w) + partial interleaved M-RoPE (64/128 dims) on idx_q [4, 128]

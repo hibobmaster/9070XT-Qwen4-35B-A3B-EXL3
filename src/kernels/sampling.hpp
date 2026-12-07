@@ -43,6 +43,13 @@ void sampling_mark_seen_token(
     int vocab_size,
     hipStream_t stream = nullptr);
 
+// Suppress a specific token_id in d_logits [vocab_size] (sets logit to -65504.0h).
+void sampling_suppress_token_fp16(
+    __half* d_logits,
+    int32_t token_id,
+    int vocab_size,
+    hipStream_t stream = nullptr);
+
 // Exact GPU Top-K / Top-P / Min-P / Temperature / Presence+Repetition Penalty sampler.
 // Uses single-workgroup 4-pass radix-select top-K on d_logits [vocab_size] FP16 (~25 us on gfx1201).
 // Writes sampled token_id to d_out_token (pinned host or device pointer).
