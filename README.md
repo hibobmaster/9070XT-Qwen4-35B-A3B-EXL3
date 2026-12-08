@@ -178,3 +178,10 @@ Python evaluation and integration scripts live in [scripts/](scripts/):
 │   └── vision/              # Image decoders + layer-streamed Qwen4-VL ViT encoder
 └── tests/                   # Parity, performance, API compatibility, and Vision C++ test suites
 ```
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
+
