@@ -9,6 +9,8 @@ namespace qwen4 {
 namespace {
 
 using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+using hc_fp16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+using hc_fp32x8_t = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ float hc_fdot2_h2(__half2 a, __half2 b, float acc) {
     fp16x2_t va = *reinterpret_cast<const fp16x2_t*>(&a);
@@ -33,8 +35,8 @@ __device__ __forceinline__ float silu_f32(float x) {
 }
 
 constexpr int kHcCounterBanks = 64;
-__device__ float g_hc_inj_part[kHcCounterBanks][256][4][4];
-__device__ uint32_t g_hc_inj_done[kHcCounterBanks][256];
+__device__ float g_hc_inj_part[kHcCounterBanks][512][4][4];
+__device__ uint32_t g_hc_inj_done[kHcCounterBanks][512];
 
 __device__ __forceinline__ int hc_ptr_bank(const void* p) {
     uintptr_t u = reinterpret_cast<uintptr_t>(p);
@@ -1035,7 +1037,7 @@ void hc_block_inject_proj_general_kernel(
     }
 }
 
-// Fused Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..256)
+// Fused Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..512)
 __global__ __launch_bounds__(256)
 void hc_norm_and_inject_proj_2k_kernel(
     const __half* __restrict__ streams,        // [M, 4, 2048]
@@ -1048,7 +1050,7 @@ void hc_norm_and_inject_proj_2k_kernel(
     constexpr int D = 2048;
     constexpr int HC_DIM = 8192;
     const int g = blockIdx.x;    // 0..3
-    const int m = blockIdx.y;    // 0..M-1 (M <= 256)
+    const int m = blockIdx.y;    // 0..M-1 (M <= 512)
     const int tid = threadIdx.x; // 0..255
     const int lane = tid & 31;
     const int warp = tid >> 5;   // 0..7
@@ -1257,6 +1259,169 @@ void dense_gemv_general_m_kernel(
                 y[static_cast<size_t>(m_base + m) * N + n] = __float2half_rn(s);
             }
         }
+    }
+}
+
+// Native RDNA 4 (gfx1201) 4-Wave32 64x64x16 FP16 WMMA kernel for large-M dense linear projections:
+// computes Y[M, N] = X[M, K] @ W[N, K]^T (K and N must be multiples of 16).
+__global__ __launch_bounds__(128)
+void dense_gemm_wmma_fp16_kernel(
+    const __half* __restrict__ x,  // [M, K]
+    const __half* __restrict__ w,  // [N, K]
+    __half* __restrict__ y,        // [M, N]
+    int M,
+    int K,
+    int N)
+{
+    const int bm = blockIdx.y * 64;
+    const int bn = blockIdx.x * 64;
+    const int tid = threadIdx.x;        // 0..127
+    const int warp = tid >> 5;          // 0..3
+    const int lane = tid & 31;          // 0..31
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int warp_m = warp >> 1;       // 0..1
+    const int warp_n = warp & 1;        // 0..1
+
+    __shared__ _Float16 s_A[64][18];
+    __shared__ _Float16 s_B[16][66];
+
+    hc_fp32x8_t acc[2][2];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    const int row_idx = tid >> 1;       // 0..63
+    const int col_off = (tid & 1) << 3; // 0 or 8
+    const bool a_in_bounds = (bm + row_idx < M);
+    const bool b_in_bounds = (bn + row_idx < N);
+    const int tiles_k = K >> 4;
+
+    for (int kb = 0; kb < tiles_k; ++kb) {
+        const int k_base = kb << 4;
+        if (a_in_bounds) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(
+                x + static_cast<size_t>(bm + row_idx) * K + k_base + col_off);
+            const _Float16* xp = reinterpret_cast<const _Float16*>(&xv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s_A[row_idx][col_off + k] = xp[k];
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s_A[row_idx][col_off + k] = static_cast<_Float16>(0.0f);
+            }
+        }
+
+        if (b_in_bounds) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(
+                w + static_cast<size_t>(bn + row_idx) * K + k_base + col_off);
+            const _Float16* wp = reinterpret_cast<const _Float16*>(&wv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s_B[col_off + k][row_idx] = wp[k];
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s_B[col_off + k][row_idx] = static_cast<_Float16>(0.0f);
+            }
+        }
+        __syncthreads();
+
+        hc_fp16x8_t a_frag[2], b_frag[2];
+        const int k_off = lane_hi * 8;
+        #pragma unroll
+        for (int im = 0; im < 2; ++im) {
+            const int mr = warp_m * 32 + im * 16 + lane_lo;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                a_frag[im][k] = s_A[mr][k_off + k];
+            }
+        }
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const int nc = warp_n * 32 + in * 16 + lane_lo;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                b_frag[in][k] = s_B[k_off + k][nc];
+            }
+        }
+        #pragma unroll
+        for (int im = 0; im < 2; ++im) {
+            #pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                    a_frag[im], b_frag[in], acc[im][in]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const int out_n = bn + warp_n * 32 + in * 16 + lane_lo;
+            if (out_n < N) {
+                const int out_m_base = bm + warp_m * 32 + im * 16 + lane_hi * 8;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int out_m = out_m_base + e;
+                    if (out_m < M) {
+                        y[static_cast<size_t>(out_m) * N + out_n] = __float2half_rn(acc[im][in][e]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void mtp_add_broadcast_vec8_kernel(
+    __half* __restrict__ streams,
+    const __half* __restrict__ emb_fc,
+    int num_streams,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (idx >= D) return;
+    const uint4 ev = *reinterpret_cast<const uint4*>(emb_fc + static_cast<size_t>(m) * D + idx);
+    const __half2* e2 = reinterpret_cast<const __half2*>(&ev);
+    __half* dst_m = streams + static_cast<size_t>(m) * num_streams * D + idx;
+    for (int s = 0; s < num_streams; ++s) {
+        __half* dst = dst_m + static_cast<size_t>(s) * D;
+        uint4 sv = *reinterpret_cast<const uint4*>(dst);
+        __half2* s2 = reinterpret_cast<__half2*>(&sv);
+        s2[0] = __hadd2(s2[0], e2[0]);
+        s2[1] = __hadd2(s2[1], e2[1]);
+        s2[2] = __hadd2(s2[2], e2[2]);
+        s2[3] = __hadd2(s2[3], e2[3]);
+        *reinterpret_cast<uint4*>(dst) = sv;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void mtp_add_broadcast_scalar_kernel(
+    __half* __restrict__ streams,
+    const __half* __restrict__ emb_fc,
+    int num_streams,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= D) return;
+    const float ev = __half2float(emb_fc[static_cast<size_t>(m) * D + idx]);
+    __half* dst_m = streams + static_cast<size_t>(m) * num_streams * D + idx;
+    for (int s = 0; s < num_streams; ++s) {
+        const float sv = __half2float(dst_m[static_cast<size_t>(s) * D]);
+        dst_m[static_cast<size_t>(s) * D] = __float2half_rn(sv + ev);
     }
 }
 
@@ -1748,7 +1913,7 @@ void hc_norm_and_inject_proj_fp16(
     hipStream_t stream)
 {
     if (M <= 0 || D <= 0) return;
-    if (D == 2048 && M <= 256) {
+    if (D == 2048 && M <= 512) {
         hc_norm_and_inject_proj_2k_kernel<<<dim3(4, M), dim3(256), 0, stream>>>(
             d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
         HIP_CHECK(hipGetLastError());
@@ -1793,9 +1958,37 @@ void dense_gemv_fp16(
         dense_gemv_fp16_kernel<3><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
     } else if (M == 4) {
         dense_gemv_fp16_kernel<4><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M >= 16 && (K & 15) == 0 && (N & 15) == 0 &&
+               (reinterpret_cast<uintptr_t>(d_x) & 15) == 0 &&
+               (reinterpret_cast<uintptr_t>(d_w) & 15) == 0) {
+        dim3 wmma_grid((N + 63) / 64, (M + 63) / 64);
+        dense_gemm_wmma_fp16_kernel<<<wmma_grid, dim3(128), 0, stream>>>(
+            d_x, d_w, d_y, M, K, N);
     } else {
         dense_gemv_general_m_kernel<<<dim3((N + 7) / 8, (M + 3) / 4), block, 0, stream>>>(
             d_x, d_w, d_y, M, K, N);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void mtp_add_broadcast_streams_fp16(
+    __half* d_streams,
+    const __half* d_emb_fc,
+    int M,
+    int num_streams,
+    int D,
+    hipStream_t stream)
+{
+    if (M <= 0 || num_streams <= 0 || D <= 0) return;
+    dim3 block(256);
+    if ((D & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(d_streams) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(d_emb_fc) & 15) == 0) {
+        dim3 grid(((D / 8) + 255) / 256, M);
+        mtp_add_broadcast_vec8_kernel<<<grid, block, 0, stream>>>(d_streams, d_emb_fc, num_streams, D);
+    } else {
+        dim3 grid((D + 255) / 256, M);
+        mtp_add_broadcast_scalar_kernel<<<grid, block, 0, stream>>>(d_streams, d_emb_fc, num_streams, D);
     }
     HIP_CHECK(hipGetLastError());
 }

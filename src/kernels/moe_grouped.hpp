@@ -89,11 +89,11 @@ struct alignas(16) MoeExpertTile {
     int32_t pad;
 };
 
-// Scratch workspace for Expert-Grouped RDNA 4 (gfx1201) WMMA Prefill MoE (max_M up to 256 -> ~23 MiB total).
+// Scratch workspace for Expert-Grouped RDNA 4 (gfx1201) WMMA Prefill MoE (max_M up to 512).
 struct MoePrefillScratch {
-    static constexpr int kMaxPrefillM = 256;
-    static constexpr int kMaxAssign   = kMaxPrefillM * 8;      // 2048
-    static constexpr int kMaxTiles    = 256 + (kMaxAssign / 16); // 384
+    static constexpr int kMaxPrefillM = 512;
+    static constexpr int kMaxAssign   = kMaxPrefillM * 8;      // 4096
+    static constexpr int kMaxTiles    = 256 + (kMaxAssign / 16); // 512
 
     float* router_logits = nullptr;       // [kMaxPrefillM, 256]
     int32_t* topk_ids = nullptr;          // [kMaxPrefillM, 8]

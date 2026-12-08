@@ -16,6 +16,41 @@ struct SamplingParams {
     uint64_t seed = 42ULL;            // deterministic RNG seed per request
 };
 
+// Device-staged per-step sampling metadata for HIP-Graph-safe in-graph sampling & spec verify.
+struct alignas(16) SamplingStepMeta {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
+    float min_p = 0.0f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    uint64_t seed = 42ULL;
+    uint64_t rng_salt = 0ULL;
+    int32_t suppress_token = -1;
+    int32_t greedy_only = 1;
+    int32_t num_cand_tokens = 0;        // up to 4 candidate tokens for transient per-row seen masking
+    int32_t cand_tokens[4] = {-1, -1, -1, -1};
+};
+
+// Sparse top-K draft token probability distribution used by lossless stochastic spec verify.
+struct alignas(16) SpecDraftDist {
+    static constexpr int kMaxK = 64;
+    int32_t draft_token = 0;
+    int32_t count = 0;                  // number of active entries in ids[] / probs[] (1..kMaxK)
+    float p_draft = 1.0f;               // q(draft_token)
+    int32_t pad0 = 0;
+    int32_t ids[kMaxK] = {};
+    float probs[kMaxK] = {};
+};
+
+// Device-resolved result of M = K + 1 parallel target verification (K in 1..3).
+struct alignas(16) SpecVerifyResult {
+    int32_t accepted = 0;               // 0..K drafts accepted
+    int32_t next_token = 0;             // correction token (if accepted < K) or bonus token (if accepted == K)
+    int32_t row_accept[4] = {0, 0, 0, 0};
+    int32_t row_token[4] = {0, 0, 0, 0};
+};
+
 // Fast Wave32 argmax over [vocab_size] FP16 logits (248,320 vocab in ~10 us on RX 9070 XT).
 // Writes winning token_id to d_out_token (can be pinned host memory or GPU memory).
 void argmax_fp16(
@@ -43,6 +78,17 @@ void sampling_mark_seen_token(
     int vocab_size,
     hipStream_t stream = nullptr);
 
+// Mark up to 4 token IDs as seen in d_seen_mask [vocab_size] in a single kernel launch.
+void sampling_mark_seen_batch(
+    uint8_t* d_seen_mask,
+    int32_t t0,
+    int32_t t1,
+    int32_t t2,
+    int32_t t3,
+    int count,
+    int vocab_size,
+    hipStream_t stream = nullptr);
+
 // Suppress a specific token_id in d_logits [vocab_size] (sets logit to -65504.0h).
 void sampling_suppress_token_fp16(
     __half* d_logits,
@@ -62,6 +108,42 @@ void sample_logits_fp16(
     int32_t* d_out_token,
     float* d_block_vals,         // scratch [256] (used when temperature <= 0)
     int32_t* d_block_ids,        // scratch [256] (used when temperature <= 0)
+    hipStream_t stream = nullptr);
+
+// HIP-Graph-safe M=1 in-graph sampler reading runtime SamplingStepMeta from GPU memory (*d_meta).
+// Supports temperature <= 0 (with penalties / suppress_token) as well as Top-K / Top-P / Min-P sampling.
+void sample_logits_devmeta_fp16(
+    const __half* d_logits,
+    const uint8_t* d_seen_mask,  // [vocab_size] (nullable if penalties are off)
+    int vocab_size,
+    const SamplingStepMeta* d_meta,
+    int32_t* d_out_token,
+    hipStream_t stream = nullptr);
+
+// Sample 1 draft token from d_logits [vocab_size] and export its exact sparse top-K distribution
+// into d_out_draft (device or pinned) for lossless stochastic speculative verification.
+// Also honors d_meta->cand_tokens[0..cand_offset] for transient penalty tracking.
+void sample_and_export_draft_dist_fp16(
+    const __half* d_logits,
+    const uint8_t* d_seen_mask,
+    int vocab_size,
+    const SamplingStepMeta* d_meta,
+    int cand_offset,
+    SpecDraftDist* d_out_draft,
+    int32_t* d_out_token,
+    hipStream_t stream = nullptr);
+
+// Lossless GPU speculative verification across M = K + 1 parallel target rows d_logits_batch [K+1, vocab_size].
+// Works identically for deterministic greedy (temp <= 0) and stochastic/penalized sampling.
+// Per-row seen mask transiently includes d_meta->cand_tokens[0..min(m, num_cand_tokens-1)].
+void spec_verify_batch_fp16(
+    const __half* d_logits_batch,
+    int K,                       // 1..3
+    const uint8_t* d_seen_mask,
+    int vocab_size,
+    const SamplingStepMeta* d_meta,
+    const SpecDraftDist* d_drafts,   // [K]
+    SpecVerifyResult* d_out_result,
     hipStream_t stream = nullptr);
 
 }  // namespace qwen4

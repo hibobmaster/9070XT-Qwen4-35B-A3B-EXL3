@@ -163,11 +163,11 @@ private:
 // Tiered Engram (PLE) store:
 //   Tier 1: Bounded 4 KiB-aligned S3-FIFO scan-resistant RAM cache (up to 8 GiB = 2M pages)
 //           with zero-allocation open-addressing hash map (10% Small + 90% Main + Ghost queue)
-//   Tier 2: Batched Linux io_uring O_DIRECT reads from NVMe (deduplicated across up to M=256 tokens)
+//   Tier 2: Batched Linux io_uring O_DIRECT reads from NVMe (deduplicated across up to M=512 tokens)
 //   Tier 3: Inline zero-sync AVX2 + F16C RAM-cache fast path (~1.2 us for M=1) + async worker fallback
 class TieredEngramStore {
 public:
-    static constexpr int kMaxBatchM = 256;
+    static constexpr int kMaxBatchM = 512;
     static constexpr int kMaxHeads  = 32;
 
     TieredEngramStore() = default;
@@ -250,13 +250,13 @@ private:
     RingQueue<uint64_t> ghost_q_;
     std::vector<uint32_t> free_slots_;
 
-    // Pre-allocated batch gather scratch (zero stack overflow & zero runtime mallocs at M=256)
+    // Pre-allocated batch gather scratch (zero stack overflow & zero runtime mallocs at M=512)
     std::vector<uint64_t> scratch_rows_;
     std::vector<const uint16_t*> scratch_ptrs_;
     std::vector<int> scratch_counts_;
     std::vector<UringBatchReader::ReadReq> scratch_miss_reqs_;
 
-    // Pinned host staging buffer for zero-copy PCIe 5.0 DMA (sized for kMaxBatchM * out_vec_bytes_ = 1 MiB)
+    // Pinned host staging buffer for zero-copy PCIe 5.0 DMA (sized for kMaxBatchM * out_vec_bytes_ = 2 MiB)
     __half* pinned_out_ = nullptr;
 
     // Background worker thread

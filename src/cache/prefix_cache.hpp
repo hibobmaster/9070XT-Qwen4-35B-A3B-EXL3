@@ -93,7 +93,8 @@ public:
               size_t recurrent_slab_bytes,
               size_t kv_page_bytes_per_layer,
               std::vector<Int4Group32*> full_attn_k_pages,
-              std::vector<Int4Group32*> full_attn_v_pages);
+              std::vector<Int4Group32*> full_attn_v_pages,
+              std::vector<Int8Vec128*> full_attn_idx_k_caches = {});
 
     void reset();
 
@@ -126,7 +127,8 @@ public:
     void ensure_active_pages(int needed_pages, int32_t* d_page_table, hipStream_t stream);
 
     // Save a Tier 1 pinned-host snapshot of the current GPU recurrent state + active KV pages
-    // at prefix `tokens[0..len-1]`.
+    // at prefix `tokens[0..len-1]`. When `d_recurrent_backup` and `dma_stream` are provided,
+    // stages a ~100 us D2D copy on `stream` and overlaps D2H DMA on `dma_stream` without blocking `stream`.
     void save_snapshot(const int32_t* tokens,
                        size_t len,
                        const void* d_recurrent_slab,
@@ -134,7 +136,12 @@ public:
                        bool has_next_tok,
                        int32_t next_tok,
                        hipStream_t stream,
-                       bool is_deterministic = false);
+                       bool is_deterministic = false,
+                       void* d_recurrent_backup = nullptr,
+                       hipStream_t dma_stream = nullptr);
+
+    // Wait for any in-flight async snapshot D2H DMA on dma_stream to finish before reusing d_recurrent_backup.
+    void wait_pending_snapshot_dma();
 
     // Record lossless deterministic greedy continuation tokens for a prompt prefix.
     void record_deterministic_continuation(const int32_t* prompt_tokens,
@@ -202,6 +209,13 @@ private:
 
     std::vector<Int4Group32*> full_k_pages_;
     std::vector<Int4Group32*> full_v_pages_;
+    std::vector<Int8Vec128*> full_idx_k_caches_;
+    Int4Group32** d_k_layer_ptrs_ = nullptr;
+    Int4Group32** d_v_layer_ptrs_ = nullptr;
+    Int8Vec128** d_idx_layer_ptrs_ = nullptr;
+    hipEvent_t snapshot_ready_ev_ = nullptr;
+    hipEvent_t snapshot_dma_done_ev_ = nullptr;
+    bool snapshot_dma_in_flight_ = false;
 
     // Physical KV page allocator with reference counting
     std::vector<uint32_t> page_refcount_;

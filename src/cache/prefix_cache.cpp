@@ -93,7 +93,37 @@ HybridPrefixCache::~HybridPrefixCache() {
     reset();
 }
 
+void HybridPrefixCache::wait_pending_snapshot_dma() {
+    if (snapshot_dma_in_flight_) {
+        if (snapshot_dma_done_ev_ != nullptr) {
+            HIP_CHECK(hipEventSynchronize(snapshot_dma_done_ev_));
+        }
+        snapshot_dma_in_flight_ = false;
+    }
+}
+
 void HybridPrefixCache::reset() {
+    wait_pending_snapshot_dma();
+    if (snapshot_ready_ev_) {
+        (void)hipEventDestroy(snapshot_ready_ev_);
+        snapshot_ready_ev_ = nullptr;
+    }
+    if (snapshot_dma_done_ev_) {
+        (void)hipEventDestroy(snapshot_dma_done_ev_);
+        snapshot_dma_done_ev_ = nullptr;
+    }
+    if (d_k_layer_ptrs_) {
+        (void)hipFree(d_k_layer_ptrs_);
+        d_k_layer_ptrs_ = nullptr;
+    }
+    if (d_v_layer_ptrs_) {
+        (void)hipFree(d_v_layer_ptrs_);
+        d_v_layer_ptrs_ = nullptr;
+    }
+    if (d_idx_layer_ptrs_) {
+        (void)hipFree(d_idx_layer_ptrs_);
+        d_idx_layer_ptrs_ = nullptr;
+    }
     for (auto& snap : snapshots_) {
         if (snap.pinned_recurrent) {
             (void)hipHostFree(snap.pinned_recurrent);
@@ -112,6 +142,7 @@ void HybridPrefixCache::reset() {
     free_pages_.clear();
     full_k_pages_.clear();
     full_v_pages_.clear();
+    full_idx_k_caches_.clear();
     max_kv_pages_ = 0;
     recurrent_slab_bytes_ = 0;
     kv_page_bytes_per_layer_ = 0;
@@ -129,7 +160,8 @@ void HybridPrefixCache::init(
     size_t recurrent_slab_bytes,
     size_t kv_page_bytes_per_layer,
     std::vector<Int4Group32*> full_attn_k_pages,
-    std::vector<Int4Group32*> full_attn_v_pages)
+    std::vector<Int4Group32*> full_attn_v_pages,
+    std::vector<Int8Vec128*> full_attn_idx_k_caches)
 {
     reset();
     cfg_ = cfg;
@@ -139,6 +171,26 @@ void HybridPrefixCache::init(
     kv_page_bytes_per_layer_ = kv_page_bytes_per_layer;
     full_k_pages_ = std::move(full_attn_k_pages);
     full_v_pages_ = std::move(full_attn_v_pages);
+    full_idx_k_caches_ = std::move(full_attn_idx_k_caches);
+
+    if (!full_k_pages_.empty() && full_k_pages_.size() == full_v_pages_.size()) {
+        const size_t n_lay = full_k_pages_.size();
+        HIP_CHECK(hipMalloc(&d_k_layer_ptrs_, n_lay * sizeof(Int4Group32*)));
+        HIP_CHECK(hipMalloc(&d_v_layer_ptrs_, n_lay * sizeof(Int4Group32*)));
+        HIP_CHECK(hipMemcpy(d_k_layer_ptrs_, full_k_pages_.data(),
+                            n_lay * sizeof(Int4Group32*), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_v_layer_ptrs_, full_v_pages_.data(),
+                            n_lay * sizeof(Int4Group32*), hipMemcpyHostToDevice));
+        if (full_idx_k_caches_.size() == n_lay) {
+            HIP_CHECK(hipMalloc(&d_idx_layer_ptrs_, n_lay * sizeof(Int8Vec128*)));
+            HIP_CHECK(hipMemcpy(d_idx_layer_ptrs_, full_idx_k_caches_.data(),
+                                n_lay * sizeof(Int8Vec128*), hipMemcpyHostToDevice));
+        }
+    }
+    if (cfg_.enabled && max_kv_pages_ > 0) {
+        HIP_CHECK(hipEventCreateWithFlags(&snapshot_ready_ev_, hipEventDisableTiming));
+        HIP_CHECK(hipEventCreateWithFlags(&snapshot_dma_done_ev_, hipEventDisableTiming));
+    }
 
     page_refcount_.assign(static_cast<size_t>(max_kv_pages_), 0u);
     free_pages_.resize(static_cast<size_t>(max_kv_pages_));
@@ -330,6 +382,7 @@ void HybridPrefixCache::release_pages(const std::vector<int32_t>& pages) {
 
 bool HybridPrefixCache::evict_one_snapshot(int protected_idx) {
     if (snapshots_.empty()) return false;
+    wait_pending_snapshot_dma();
 
     // Priority-aware LRU victim selection:
     //   Tier A (evict first): non-priority snapshots with hit_count == 0 (one-off leaf tails)
@@ -380,6 +433,15 @@ int32_t HybridPrefixCache::alloc_phys_page() {
 
 void HybridPrefixCache::copy_kv_page_gpu(int32_t src_phys, int32_t dst_phys, hipStream_t stream) {
     if (src_phys == dst_phys || kv_page_bytes_per_layer_ == 0) return;
+    if (d_k_layer_ptrs_ != nullptr && d_v_layer_ptrs_ != nullptr && !full_k_pages_.empty()) {
+        const int idx_blocks_per_page = (page_tokens_ >= 4) ? (page_tokens_ / 4) : 0;
+        kv_copy_page_all_layers_gpu(
+            d_k_layer_ptrs_, d_v_layer_ptrs_, d_idx_layer_ptrs_,
+            static_cast<int>(full_k_pages_.size()),
+            src_phys, dst_phys, kv_page_bytes_per_layer_, idx_blocks_per_page, stream);
+        ++stats_.cow_page_copies;
+        return;
+    }
     const size_t src_off = static_cast<size_t>(src_phys) * kv_page_bytes_per_layer_;
     const size_t dst_off = static_cast<size_t>(dst_phys) * kv_page_bytes_per_layer_;
     for (size_t i = 0; i < full_k_pages_.size(); ++i) {
@@ -716,6 +778,7 @@ void HybridPrefixCache::restore(
     int32_t* d_page_table,
     hipStream_t stream)
 {
+    wait_pending_snapshot_dma();
     ++stats_.total_requests;
     stats_.total_prompt_tokens += static_cast<uint64_t>(logical_prompt_len);
     ++tick_;
@@ -848,7 +911,9 @@ void HybridPrefixCache::save_snapshot(
     bool has_next_tok,
     int32_t next_tok,
     hipStream_t stream,
-    bool is_deterministic)
+    bool is_deterministic,
+    void* d_recurrent_backup,
+    hipStream_t dma_stream)
 {
     if (!is_enabled() || cfg_.max_snapshots == 0 || !tokens || len < cfg_.min_prefix_tokens) {
         return;
@@ -871,6 +936,9 @@ void HybridPrefixCache::save_snapshot(
         }
     }
 
+    // Ensure previous async DMA (using free_pinned_bufs_ / d_recurrent_backup) finished before mutating them.
+    wait_pending_snapshot_dma();
+
     // Ensure capacity (evict cold leaf snapshots before hot shared system prompts / conversation turns)
     while (snapshots_.size() >= cfg_.max_snapshots) {
         if (!evict_one_snapshot(-1)) return;
@@ -880,9 +948,20 @@ void HybridPrefixCache::save_snapshot(
 
     auto t0 = std::chrono::steady_clock::now();
     if (d_recurrent_slab && pinned_buf && recurrent_slab_bytes_ > 0) {
-        HIP_CHECK(hipMemcpyAsync(pinned_buf, d_recurrent_slab,
-                                 recurrent_slab_bytes_, hipMemcpyDeviceToHost, stream));
-        HIP_CHECK(hipStreamSynchronize(stream));
+        if (d_recurrent_backup && dma_stream && snapshot_ready_ev_ && snapshot_dma_done_ev_) {
+            HIP_CHECK(hipMemcpyAsync(d_recurrent_backup, d_recurrent_slab,
+                                     recurrent_slab_bytes_, hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipEventRecord(snapshot_ready_ev_, stream));
+            HIP_CHECK(hipStreamWaitEvent(dma_stream, snapshot_ready_ev_, 0));
+            HIP_CHECK(hipMemcpyAsync(pinned_buf, d_recurrent_backup,
+                                     recurrent_slab_bytes_, hipMemcpyDeviceToHost, dma_stream));
+            HIP_CHECK(hipEventRecord(snapshot_dma_done_ev_, dma_stream));
+            snapshot_dma_in_flight_ = true;
+        } else {
+            HIP_CHECK(hipMemcpyAsync(pinned_buf, d_recurrent_slab,
+                                     recurrent_slab_bytes_, hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
     stats_.total_save_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -954,6 +1033,7 @@ void HybridPrefixCache::invalidate_live_state() {
 }
 
 void HybridPrefixCache::clear_all() {
+    wait_pending_snapshot_dma();
     invalidate_live_state();
     for (auto& s : snapshots_) {
         release_pages(s.phys_pages);

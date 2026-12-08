@@ -200,6 +200,16 @@ void dense_gemv_fp16(
     int N,
     hipStream_t stream = nullptr);
 
+// Qwen4 MTP stream add-broadcast:
+//   d_streams[m, s, d] += d_emb_fc[m, d]   for all m in [0..M-1], s in [0..num_streams-1], d in [0..D-1]
+void mtp_add_broadcast_streams_fp16(
+    __half* d_streams,        // [M, num_streams, D] (updated in-place)
+    const __half* d_emb_fc,   // [M, D]
+    int M,
+    int num_streams,
+    int D,
+    hipStream_t stream = nullptr);
+
 // Full Attention Q+Gate de-interleave: splits q_raw [M, num_heads, 2 * head_dim] into
 // q [M, num_heads, head_dim] and gate [M, num_heads, head_dim].
 void qsa_split_q_gate_fp16(

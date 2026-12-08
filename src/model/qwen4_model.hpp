@@ -167,7 +167,7 @@ struct GenerateResult {
 class Qwen4DecodeEngine {
 public:
     static constexpr int kMaxDecodeM  = 4;
-    static constexpr int kMaxPrefillM = 256;
+    static constexpr int kMaxPrefillM = 512;
 
     Qwen4DecodeEngine() = default;
     ~Qwen4DecodeEngine();
@@ -249,45 +249,72 @@ private:
                          int32_t* out_drafts) const;
     void update_ngram_draft_table(const std::vector<int32_t>& full_seq, size_t gen_start_idx);
 
-    void load_embed_row_to_pinned(int32_t token_id);
-    void load_embed_rows_to_pinned(const int32_t* token_ids, int M);
+    void load_embed_row_to_pinned(int32_t token_id, int slot = 0);
+    void load_embed_rows_to_pinned(const int32_t* token_ids, int M, int slot = 0);
     void load_prefill_embed_rows_to_pinned(
         const int32_t* token_ids,
         size_t start_seq_idx,
         int M,
         const std::vector<VisualEmbedSpan>& visual_spans,
-        const std::vector<size_t>& exec_span_starts);
-    void stage_step_meta_and_pos(int start_pos, int M, hipStream_t stream);
+        const std::vector<size_t>& exec_span_starts,
+        int slot = 0);
+    void wait_pinned_slot(int slot);
+    void wait_engram_consumed();
+    enum class OutputHeadMode {
+        kNone = 0,
+        kArgmax = 1,
+        kLogitsOnly = 2,
+        kSampleDev = 3
+    };
+
+    void stage_step_meta_and_pos(int start_pos, int M, hipStream_t stream, int slot = 0, int rope_shift = 0);
+    void stage_mtp_meta_and_pos(int mtp_start_pos, int mtp_M, int rope_shift, hipStream_t stream, int slot = 0);
+    void wait_mtp_pinned_slot(int slot);
+    void stage_sampling_meta(const SamplingParams* sampling, uint64_t rng_salt,
+                             int32_t suppress_tok, int num_cand_tokens,
+                             const int32_t* cand_tokens, hipStream_t stream);
     void restore_identity_page_table();
     void ensure_persistent_graphs_captured();
 
     void prefill_chunk_wmma(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
-                            int start_pos, int M, bool use_hip_graph = true);
+                            int start_pos, int M, bool use_hip_graph = true, int slot = 0);
     void prefill_chunk_m4(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                           int start_pos, bool use_hip_graph);
     void prefill_token_nohead(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
                               int pos, bool use_hip_graph);
     void exec_decode_batch_devpos(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
-                                  int start_pos, int M, bool run_head, bool use_hip_graph);
+                                  int start_pos, int M, OutputHeadMode head_mode, bool use_hip_graph);
     int32_t sample_from_stream_row(int row_idx,
                                    const SamplingParams* sampling,
                                    uint64_t step_rng_salt,
-                                   int32_t suppress_tok_id = -1);
+                                   int32_t suppress_tok_id = -1,
+                                   bool use_last_hidden = false);
 
     void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream);
     void run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream);
+    void run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream);
     void run_layer_devpos(int l, hipStream_t stream);
     void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
                          float* dn_state, __half* conv_state,
                          Int4Group32* k_pages, Int4Group32* v_pages,
                          Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
-                         hipStream_t stream, bool use_devpos = false);
+                         hipStream_t stream, bool use_devpos = false,
+                         bool per_tok_qsa = false);
     void run_layer_prefill_wmma(int l, int start_pos, int M, hipStream_t stream, bool use_devpos = false);
     void run_segment_0_1(int M, hipStream_t stream);
-    void run_segment_2_39(int M, bool run_head, hipStream_t stream);
-    void run_full_40_devpos(int M, bool run_head, hipStream_t stream);
+    void run_segment_2_39(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
+    void run_full_40_devpos(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
     void run_verify_m4(int pos, hipStream_t stream);
     void run_mtp_draft_1(int pos, hipStream_t stream);
+    void mtp_combine_streams_fp16(const __half* d_hid_streams, const __half* d_embeds,
+                                  __half* d_out_streams, int M, hipStream_t stream);
+    void mtp_kv_only_kernels(const __half* d_hid_src, const __half* d_emb_src,
+                             int mtp_M, hipStream_t stream);
+    void mtp_kv_only_forward(const __half* d_hid_src, const __half* d_emb_src,
+                             int mtp_start_pos, int mtp_M, int slot, hipStream_t stream);
+    void mtp_sync_after_main(int main_start_pos, int M, hipStream_t stream, int slot = 0);
+    void run_mtp_draft_devpos(const __half* d_hid_src, int cand_offset,
+                              SpecDraftDist* d_out_draft, hipStream_t stream);
     void allocate_runtime_buffers();
     void free_all();
 
@@ -303,21 +330,29 @@ private:
     hipStream_t compute_stream_ = nullptr;
     hipStream_t dma_stream_ = nullptr;
     hipEvent_t engram_ready_ev_ = nullptr;
+    hipEvent_t engram_consumed_ev_ = nullptr;
+    bool engram_consumed_pending_ = false;
 
     // Unified 40-layer + split fallback persistent HIP Graphs for M in 1..4 (captured ONCE!)
     bool persistent_graphs_captured_ = false;
-    HipGraphRunner graph_full_m_[5];         // M=1..4: full 40 layers + lm_head + argmax
     HipGraphRunner graph_full_nohead_m_[5];  // M=1..4: full 40 layers (no lm_head)
     HipGraphRunner graph_seg0_m_[5];         // M=1..4: broadcast_streams + Layer 0
-    HipGraphRunner graph_seg1_m_[5];         // M=1..4: Layers 1..39 + lm_head + argmax
     HipGraphRunner graph_seg1_nohead_m_[5];  // M=1..4: Layers 1..39 (no lm_head)
+    bool sparse_graphs_captured_[5] = {false, false, false, false, false};
+    HipGraphRunner graph_full_sparse_nohead_m_[5];  // M=2..4 (>2048): exact per-token QSA sparse blocks
+    HipGraphRunner graph_seg1_sparse_nohead_m_[5];  // M=2..4 (>2048): Layers 1..39 per-token QSA
+    HipGraphRunner graph_head_argmax_m_[5];  // M=1..4: final_hc_mixer + lm_head + argmax
+    HipGraphRunner graph_head_logits_m_[5];  // M=1..4: final_hc_mixer + lm_head (logits only)
+    HipGraphRunner graph_head_samp_m1_;      // M=1:    final_hc_mixer + lm_head + devmeta sampler
     HipGraphRunner graph_verify_m4_;         // benchmark_mtp_decode fixed-pos graph
     HipGraphRunner graph_mtp_draft_;         // benchmark_mtp_decode 1 x mtp.layers.0 + lm_head
-    bool prefill_graph_full_captured_[4]  = {false, false, false, false};  // buckets: M = {32, 64, 128, 256}
-    bool prefill_graph_split_captured_[4] = {false, false, false, false};
-    HipGraphRunner graph_prefill_full_[4];
-    HipGraphRunner graph_prefill_seg0_[4];
-    HipGraphRunner graph_prefill_seg1_[4];
+    HipGraphRunner graph_mtp_draft_devpos_[2];  // devpos MTP draft graphs (j=0: d_last_hidden_streams_, j=1: d_mtp_chain_hid_)
+    HipGraphRunner graph_mtp_kv_sync_m1_;       // M=1 devpos MTP KV-only sync graph (12 kernels -> 1 launch)
+    bool prefill_graph_full_captured_[5]  = {false, false, false, false, false};  // buckets: M = {32, 64, 128, 256, 512}
+    bool prefill_graph_split_captured_[5] = {false, false, false, false, false};
+    HipGraphRunner graph_prefill_full_[5];
+    HipGraphRunner graph_prefill_seg0_[5];
+    HipGraphRunner graph_prefill_seg1_[5];
     uint64_t hip_graph_captures_ = 0;
 
     // Speculative decoding telemetry + learned cross-turn trigram table (64K entries = 2 MiB host RAM)
@@ -331,10 +366,26 @@ private:
     FinalHyperConnMixerGpu mtp_hc_mixer_{};
     bool has_mtp_layer_ = false;
     bool has_mtp_hc_mixer_ = false;
+    bool has_mtp_fc_ = false;
+    int mtp_rope_shift_ = 0;                 // 0 or 1: RoPE pos offset for mtp.layers.0
+    int mtp_draft_target_k_ = 1;             // tuned 1 or 2 neural draft steps
+    const __half* mtp_pre_fc_norm_emb_ = nullptr;
+    const __half* mtp_pre_fc_norm_hid_ = nullptr;
+    const __half* mtp_fc_emb_ = nullptr;
+    const __half* mtp_fc_hid_ = nullptr;
     Int4Group32* d_mtp_k_pages_ = nullptr;
     Int4Group32* d_mtp_v_pages_ = nullptr;
     Int8Vec128* d_mtp_idx_k_cache_ = nullptr;
     QsaIndexerTailState* d_mtp_idx_k_tail_ = nullptr;
+    __half* d_last_hidden_streams_ = nullptr;          // [4 * D] packed inside d_recurrent_slab_
+    __half* d_mtp_chain_hid_ = nullptr;                // [4 * D] scratch for j=1 chained draft
+    QsaIndexerTailState* d_mtp_tail_after_d0_ = nullptr; // [1] tail backup after j=0 draft
+    int32_t* d_mtp_pos_ids_ = nullptr;                 // [kMaxPrefillM, 3]
+    QsaStepMeta* d_mtp_step_meta_ = nullptr;           // [1]
+    int32_t* h_pinned_mtp_pos_ids_[2] = {nullptr, nullptr};
+    QsaStepMeta* h_pinned_mtp_step_meta_[2] = {nullptr, nullptr};
+    hipEvent_t mtp_copy_done_ev_[2] = {nullptr, nullptr};
+    bool mtp_copy_pending_[2] = {false, false};
     Exl3LinearGpu lm_head_{};
     FinalHyperConnMixerGpu final_hc_mixer_{};
 
@@ -373,6 +424,7 @@ private:
     QsaStepMeta* d_step_meta_ = nullptr;// [1] device-side position metadata
 
     // Contiguous GPU recurrent state slab (~61.5 MiB) + GPU D2D speculative rollback slab (~61.5 MiB)
+    uint8_t* d_sublayer_arena_ = nullptr;
     uint8_t* d_recurrent_slab_ = nullptr;
     uint8_t* d_recurrent_backup_ = nullptr;
     size_t recurrent_slab_bytes_ = 0;
@@ -381,10 +433,18 @@ private:
     float* d_argmax_vals_ = nullptr;
     int32_t* d_argmax_ids_ = nullptr;
     uint8_t* d_seen_mask_ = nullptr;
+    SamplingStepMeta* d_samp_meta_ = nullptr;
+    SamplingStepMeta* h_pinned_samp_meta_ = nullptr;
+    SpecDraftDist* d_draft_dists_ = nullptr;          // [3]
+    SpecDraftDist* h_pinned_draft_dists_ = nullptr;   // [3]
+    SpecVerifyResult* d_verify_res_ = nullptr;        // [1]
+    SpecVerifyResult* h_pinned_verify_res_ = nullptr; // [1]
     int32_t* h_pinned_out_tok_ = nullptr;
-    __half* h_pinned_embed_ = nullptr;      // [kMaxPrefillM, 2048]
-    int32_t* h_pinned_pos_ids_ = nullptr;   // [kMaxPrefillM, 3]
-    QsaStepMeta* h_pinned_step_meta_ = nullptr;
+    __half* h_pinned_embed_[2] = {nullptr, nullptr};     // ping-pong [kMaxPrefillM, 2048]
+    int32_t* h_pinned_pos_ids_[2] = {nullptr, nullptr};  // ping-pong [kMaxPrefillM, 3]
+    QsaStepMeta* h_pinned_step_meta_[2] = {nullptr, nullptr};
+    hipEvent_t embed_copy_done_ev_[2] = {nullptr, nullptr};
+    bool embed_copy_pending_[2] = {false, false};
     std::vector<int32_t> active_pos_ids_3d_;  // [prompt_len * 3] mRoPE (T, H, W)
     int32_t active_rope_delta_ = 0;
 
