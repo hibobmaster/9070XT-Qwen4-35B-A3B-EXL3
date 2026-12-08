@@ -110,15 +110,24 @@ void sample_logits_fp16(
     int32_t* d_block_ids,        // scratch [256] (used when temperature <= 0)
     hipStream_t stream = nullptr);
 
+// 2-stage parallel radix sampling scratch dimensions (supports vocab_size <= 262,144;
+// allocating M * kSampleStageBlocks * kSampleStageMaxK floats+int32s = 256 KiB for M<=4).
+constexpr int kSampleStageBlocks = 128;
+constexpr int kSampleStageMaxK   = 64;
+
 // HIP-Graph-safe M=1 in-graph sampler reading runtime SamplingStepMeta from GPU memory (*d_meta).
 // Supports temperature <= 0 (with penalties / suppress_token) as well as Top-K / Top-P / Min-P sampling.
+// When d_stage_vals and d_stage_ids are provided (size >= kSampleStageBlocks * kSampleStageMaxK),
+// uses 2-stage parallel reduction across all CUs.
 void sample_logits_devmeta_fp16(
     const __half* d_logits,
     const uint8_t* d_seen_mask,  // [vocab_size] (nullable if penalties are off)
     int vocab_size,
     const SamplingStepMeta* d_meta,
     int32_t* d_out_token,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_ids = nullptr);
 
 // Sample 1 draft token from d_logits [vocab_size] and export its exact sparse top-K distribution
 // into d_out_draft (device or pinned) for lossless stochastic speculative verification.
@@ -131,11 +140,15 @@ void sample_and_export_draft_dist_fp16(
     int cand_offset,
     SpecDraftDist* d_out_draft,
     int32_t* d_out_token,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_ids = nullptr);
 
 // Lossless GPU speculative verification across M = K + 1 parallel target rows d_logits_batch [K+1, vocab_size].
 // Works identically for deterministic greedy (temp <= 0) and stochastic/penalized sampling.
 // Per-row seen mask transiently includes d_meta->cand_tokens[0..min(m, num_cand_tokens-1)].
+// When d_stage_vals and d_stage_ids are provided (size >= (K+1) * kSampleStageBlocks * kSampleStageMaxK),
+// Stage 1 fans out across (K+1) * kSampleStageBlocks workgroups.
 void spec_verify_batch_fp16(
     const __half* d_logits_batch,
     int K,                       // 1..3
@@ -144,6 +157,8 @@ void spec_verify_batch_fp16(
     const SamplingStepMeta* d_meta,
     const SpecDraftDist* d_drafts,   // [K]
     SpecVerifyResult* d_out_result,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_ids = nullptr);
 
 }  // namespace qwen4

@@ -216,6 +216,229 @@ __device__ __forceinline__ int sample_from_probs(const float* probs, int valid_n
     return chosen;
 }
 
+__device__ __forceinline__ int resolve_extra_cnt(
+    const SamplingStepMeta& meta, int cand_offset, int row_m)
+{
+    int c = 0;
+    if (cand_offset == -2) {
+        c = min(row_m + 1, max(0, meta.num_cand_tokens));
+    } else if (cand_offset < 0) {
+        c = max(0, meta.num_cand_tokens);
+    } else {
+        c = min(cand_offset, max(0, meta.num_cand_tokens));
+    }
+    if (c > 4) c = 4;
+    if (c < 0) c = 0;
+    return c;
+}
+
+template <int Warps>
+__device__ __forceinline__ void block_argmax_reduce(float& best_v, int32_t& best_i) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor(best_v, off, 32);
+        int32_t oi = __shfl_xor(best_i, off, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float s_wv[Warps];
+    __shared__ int32_t s_wi[Warps];
+    if (lane == 0) { s_wv[warp] = best_v; s_wi[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        best_v = (lane < Warps) ? s_wv[lane] : -FLT_MAX;
+        best_i = (lane < Warps) ? s_wi[lane] : INT32_MAX;
+        #pragma unroll
+        for (int off = (Warps >> 1); off > 0; off >>= 1) {
+            float ov = __shfl_xor(best_v, off, 32);
+            int32_t oi = __shfl_xor(best_i, off, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ int block_radix_topk_regs(
+    const float* rv,
+    const int32_t* ri,
+    const uint32_t* rk,
+    int cnt,
+    int k_sel,
+    float* out_vals,
+    int32_t* out_ids)
+{
+    const int tid = threadIdx.x;
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_pmask;
+    __shared__ int s_rem_k;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_eq_cnt;
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_pmask = 0u;
+        s_rem_k = k_sel;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+        if (tid < 256) s_hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t pmask  = s_pmask;
+        for (int c = 0; c < cnt; ++c) {
+            const uint32_t key = rk[c];
+            if ((key & pmask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rem_k;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                int h = static_cast<int>(s_hist[b]);
+                if (h >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= h;
+            }
+            s_rem_k = rem;
+            s_prefix = prefix | (chosen << shift);
+            s_pmask  = pmask  | (0xFFu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    if (tid == 0) {
+        s_out_cnt = 0u;
+        s_eq_cnt  = 0u;
+    }
+    __syncthreads();
+
+    for (int c = 0; c < cnt; ++c) {
+        if (rk[c] > thresh) {
+            uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+            if (pos < static_cast<uint32_t>(k_sel)) {
+                out_vals[pos] = rv[c];
+                out_ids[pos]  = ri[c];
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t gt_cnt = min(s_out_cnt, static_cast<uint32_t>(k_sel));
+    if (gt_cnt < static_cast<uint32_t>(k_sel)) {
+        const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
+        for (int c = 0; c < cnt; ++c) {
+            if (rk[c] == thresh) {
+                uint32_t slot = atomicAdd(&s_eq_cnt, 1u);
+                if (slot < need) {
+                    out_vals[gt_cnt + slot] = rv[c];
+                    out_ids[gt_cnt + slot]  = ri[c];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    return min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
+}
+
+__device__ __forceinline__ int block_finalize_cand_dist(
+    const SamplingStepMeta& meta,
+    int n,
+    float* s_cand_val,
+    int32_t* s_cand_id,
+    float* s_cand_prob)
+{
+    constexpr int kMaxK = kSampleStageMaxK;
+    __shared__ int s_valid_n;
+    if (threadIdx.x == 0) {
+        if (n <= 0) {
+            s_cand_id[0] = 0;
+            s_cand_prob[0] = 1.0f;
+            s_valid_n = 1;
+        } else {
+            for (int i = 1; i < n; ++i) {
+                float kv = s_cand_val[i];
+                int32_t ki = s_cand_id[i];
+                int j = i - 1;
+                while (j >= 0 && (s_cand_val[j] < kv || (s_cand_val[j] == kv && s_cand_id[j] > ki))) {
+                    s_cand_val[j + 1] = s_cand_val[j];
+                    s_cand_id[j + 1]  = s_cand_id[j];
+                    --j;
+                }
+                s_cand_val[j + 1] = kv;
+                s_cand_id[j + 1]  = ki;
+            }
+
+            if (n == 1) {
+                s_cand_prob[0] = 1.0f;
+                s_valid_n = 1;
+            } else {
+                const float inv_temp = 1.0f / meta.temperature;
+                const float max_v = s_cand_val[0];
+                float probs[kMaxK];
+                float sum_p = 0.0f;
+                for (int i = 0; i < n; ++i) {
+                    float p = expf((s_cand_val[i] - max_v) * inv_temp);
+                    probs[i] = p;
+                    sum_p += p;
+                }
+                const float inv_sum = 1.0f / (sum_p + 1e-20f);
+                for (int i = 0; i < n; ++i) probs[i] *= inv_sum;
+
+                int valid_n = n;
+                if (meta.min_p > 0.0f) {
+                    const float p_thresh = probs[0] * meta.min_p;
+                    valid_n = 1;
+                    for (int i = 1; i < n; ++i) {
+                        if (probs[i] >= p_thresh) valid_n = i + 1;
+                        else break;
+                    }
+                }
+                if (meta.top_p > 0.0f && meta.top_p < 1.0f) {
+                    float cum = 0.0f;
+                    int keep = 1;
+                    for (int i = 0; i < valid_n; ++i) {
+                        cum += probs[i];
+                        keep = i + 1;
+                        if (cum >= meta.top_p) break;
+                    }
+                    valid_n = keep;
+                }
+
+                float kept_sum = 0.0f;
+                for (int i = 0; i < valid_n; ++i) kept_sum += probs[i];
+                if (kept_sum > 0.0f) {
+                    const float inv_kept = 1.0f / kept_sum;
+                    for (int i = 0; i < valid_n; ++i) s_cand_prob[i] = probs[i] * inv_kept;
+                    s_valid_n = valid_n;
+                } else {
+                    s_cand_prob[0] = 1.0f;
+                    s_valid_n = 1;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    return s_valid_n;
+}
+
 // Single-workgroup (512 threads) top-K (<= 64) + temperature + min_p + top_p distribution builder.
 // Writes normalized probabilities over [0..valid_n-1] to s_cand_id/s_cand_prob and returns valid_n
 // across ALL threads in the block.
@@ -229,10 +452,8 @@ __device__ __forceinline__ int block_build_cand_dist(
     float* s_cand_prob)
 {
     constexpr int kThreads = 512;
-    constexpr int kMaxK = 64;
+    constexpr int kMaxK = kSampleStageMaxK;
     const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
     const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
                          (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
 
@@ -241,7 +462,7 @@ __device__ __forceinline__ int block_build_cand_dist(
     // Fast 1-pass deterministic argmax path when temperature <= 0
     if (meta.temperature <= 0.0f) {
         float best_v = -FLT_MAX;
-        int32_t best_i = 0;
+        int32_t best_i = INT32_MAX;
         for (int i = tid; i < vocab_size; i += kThreads) {
             float v = eval_logit(logits, i, seen_mask, meta.cand_tokens, extra_cnt,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
@@ -251,36 +472,11 @@ __device__ __forceinline__ int block_build_cand_dist(
                 best_i = i;
             }
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor(best_v, off, 32);
-            int32_t oi = __shfl_xor(best_i, off, 32);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
-                best_v = ov;
-                best_i = oi;
-            }
-        }
-        __shared__ float s_wv[16];
-        __shared__ int32_t s_wi[16];
-        if (lane == 0) { s_wv[warp] = best_v; s_wi[warp] = best_i; }
-        __syncthreads();
-        if (warp == 0) {
-            best_v = (lane < 16) ? s_wv[lane] : -FLT_MAX;
-            best_i = (lane < 16) ? s_wi[lane] : 0;
-            #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                float ov = __shfl_xor(best_v, off, 32);
-                int32_t oi = __shfl_xor(best_i, off, 32);
-                if (ov > best_v || (ov == best_v && oi < best_i)) {
-                    best_v = ov;
-                    best_i = oi;
-                }
-            }
-            if (lane == 0) {
-                s_cand_id[0] = best_i;
-                s_cand_prob[0] = 1.0f;
-                s_valid_n = 1;
-            }
+        block_argmax_reduce<16>(best_v, best_i);
+        if (tid == 0) {
+            s_cand_id[0] = (best_i >= 0 && best_i < vocab_size) ? best_i : 0;
+            s_cand_prob[0] = 1.0f;
+            s_valid_n = 1;
         }
         __syncthreads();
         return s_valid_n;
@@ -289,6 +485,7 @@ __device__ __forceinline__ int block_build_cand_dist(
     int k_sel = (meta.top_k > 0) ? meta.top_k : kMaxK;
     if (k_sel > kMaxK) k_sel = kMaxK;
     if (k_sel > vocab_size) k_sel = vocab_size;
+    if (k_sel <= 0) k_sel = 1;
 
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_prefix;
@@ -364,7 +561,7 @@ __device__ __forceinline__ int block_build_cand_dist(
     }
     __syncthreads();
 
-    const uint32_t gt_cnt = s_out_cnt;
+    const uint32_t gt_cnt = min(s_out_cnt, static_cast<uint32_t>(k_sel));
     if (gt_cnt < static_cast<uint32_t>(k_sel)) {
         const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
         for (int i = tid; i < vocab_size; i += kThreads) {
@@ -383,90 +580,166 @@ __device__ __forceinline__ int block_build_cand_dist(
     }
     __syncthreads();
 
-    if (tid == 0) {
-        const int n = min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
-        if (n <= 0) {
-            s_cand_id[0] = 0;
+    const int n = min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
+    return block_finalize_cand_dist(meta, n, s_cand_val, s_cand_id, s_cand_prob);
+}
+
+// Stage 1: 128 blocks/row x 256 threads, single coalesced global pass into registers -> top-K per block.
+__global__ __launch_bounds__(256)
+void topk_stage1_devmeta_kernel(
+    const __half* __restrict__ logits_batch,
+    const uint8_t* __restrict__ seen_mask,
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    int cand_offset_mode,
+    float* __restrict__ stage_vals,
+    int32_t* __restrict__ stage_ids)
+{
+    constexpr int kS1Threads = 256;
+    const int b = blockIdx.x;
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x;
+    const SamplingStepMeta meta = *d_meta;
+    const __half* logits = logits_batch + static_cast<size_t>(m) * vocab_size;
+
+    const int extra_cnt = resolve_extra_cnt(meta, cand_offset_mode, m);
+    const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
+                         (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
+
+    const int chunk = (vocab_size + kSampleStageBlocks - 1) / kSampleStageBlocks;
+    const int start = b * chunk;
+    const int end   = min(vocab_size, start + chunk);
+    const int block_len = max(0, end - start);
+    const size_t row_base = static_cast<size_t>(m) * kSampleStageBlocks * kSampleStageMaxK;
+
+    if (meta.temperature <= 0.0f) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = INT32_MAX;
+        for (int idx = start + tid; idx < end; idx += kS1Threads) {
+            float v = eval_logit(logits, idx, seen_mask, meta.cand_tokens, extra_cnt,
+                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
+                                 meta.suppress_token);
+            if (v > best_v) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        block_argmax_reduce<8>(best_v, best_i);
+        if (tid == 0) {
+            stage_vals[row_base + b] = best_v;
+            stage_ids[row_base + b]  = (best_i < vocab_size) ? best_i : vocab_size;
+        }
+        return;
+    }
+
+    int k_sel = (meta.top_k > 0) ? meta.top_k : kSampleStageMaxK;
+    if (k_sel > kSampleStageMaxK) k_sel = kSampleStageMaxK;
+    if (k_sel > vocab_size) k_sel = vocab_size;
+    if (k_sel <= 0) k_sel = 1;
+
+    float rv[8];
+    int32_t ri[8];
+    uint32_t rk[8];
+    int cnt = 0;
+    for (int idx = start + tid; idx < end; idx += kS1Threads) {
+        float v = eval_logit(logits, idx, seen_mask, meta.cand_tokens, extra_cnt,
+                             use_pen, meta.presence_penalty, meta.repetition_penalty,
+                             meta.suppress_token);
+        rv[cnt] = v;
+        ri[cnt] = idx;
+        rk[cnt] = float_to_ordered_u32(v);
+        ++cnt;
+    }
+
+    float* out_v = stage_vals + row_base + static_cast<size_t>(b) * k_sel;
+    int32_t* out_i = stage_ids + row_base + static_cast<size_t>(b) * k_sel;
+
+    if (block_len <= k_sel) {
+        for (int c = 0; c < cnt; ++c) {
+            int pos = tid + c * kS1Threads;
+            out_v[pos] = rv[c];
+            out_i[pos] = ri[c];
+        }
+        if (tid >= block_len && tid < k_sel) {
+            out_v[tid] = -FLT_MAX;
+            out_i[tid] = vocab_size;
+        }
+        return;
+    }
+
+    (void)block_radix_topk_regs(rv, ri, rk, cnt, k_sel, out_v, out_i);
+}
+
+// Stage 2: 1 block per row (512 threads) merging Stage 1 outputs in L2 -> normalized candidate dist.
+__device__ __forceinline__ int stage2_build_cand_dist(
+    int m,
+    int vocab_size,
+    const SamplingStepMeta& meta,
+    const float* __restrict__ stage_vals,
+    const int32_t* __restrict__ stage_ids,
+    int32_t* s_cand_id,
+    float* s_cand_prob)
+{
+    const int tid = threadIdx.x;
+    const size_t row_base = static_cast<size_t>(m) * kSampleStageBlocks * kSampleStageMaxK;
+
+    if (meta.temperature <= 0.0f) {
+        __shared__ int s_valid_n;
+        float best_v = -FLT_MAX;
+        int32_t best_i = INT32_MAX;
+        if (tid < kSampleStageBlocks) {
+            int32_t id = stage_ids[row_base + tid];
+            if (id >= 0 && id < vocab_size) {
+                best_v = stage_vals[row_base + tid];
+                best_i = id;
+            }
+        }
+        block_argmax_reduce<16>(best_v, best_i);
+        if (tid == 0) {
+            s_cand_id[0] = (best_i >= 0 && best_i < vocab_size) ? best_i : 0;
             s_cand_prob[0] = 1.0f;
             s_valid_n = 1;
-        } else {
-            for (int i = 1; i < n; ++i) {
-                float kv = s_cand_val[i];
-                int32_t ki = s_cand_id[i];
-                int j = i - 1;
-                while (j >= 0 && (s_cand_val[j] < kv || (s_cand_val[j] == kv && s_cand_id[j] > ki))) {
-                    s_cand_val[j + 1] = s_cand_val[j];
-                    s_cand_id[j + 1]  = s_cand_id[j];
-                    --j;
-                }
-                s_cand_val[j + 1] = kv;
-                s_cand_id[j + 1]  = ki;
-            }
+        }
+        __syncthreads();
+        return s_valid_n;
+    }
 
-            if (n == 1) {
-                s_cand_prob[0] = 1.0f;
-                s_valid_n = 1;
-            } else {
-                const float inv_temp = 1.0f / meta.temperature;
-                const float max_v = s_cand_val[0];
-                float probs[kMaxK];
-                float sum_p = 0.0f;
-                for (int i = 0; i < n; ++i) {
-                    float p = expf((s_cand_val[i] - max_v) * inv_temp);
-                    probs[i] = p;
-                    sum_p += p;
-                }
-                const float inv_sum = 1.0f / (sum_p + 1e-20f);
-                for (int i = 0; i < n; ++i) probs[i] *= inv_sum;
+    int k_sel = (meta.top_k > 0) ? meta.top_k : kSampleStageMaxK;
+    if (k_sel > kSampleStageMaxK) k_sel = kSampleStageMaxK;
+    if (k_sel > vocab_size) k_sel = vocab_size;
+    if (k_sel <= 0) k_sel = 1;
 
-                int valid_n = n;
-                if (meta.min_p > 0.0f) {
-                    const float p_thresh = probs[0] * meta.min_p;
-                    valid_n = 1;
-                    for (int i = 1; i < n; ++i) {
-                        if (probs[i] >= p_thresh) valid_n = i + 1;
-                        else break;
-                    }
-                }
-                if (meta.top_p > 0.0f && meta.top_p < 1.0f) {
-                    float cum = 0.0f;
-                    int keep = 1;
-                    for (int i = 0; i < valid_n; ++i) {
-                        cum += probs[i];
-                        keep = i + 1;
-                        if (cum >= meta.top_p) break;
-                    }
-                    valid_n = keep;
-                }
+    const int total_cands = kSampleStageBlocks * k_sel;  // <= 8192
+    const float* row_sv = stage_vals + row_base;
+    const int32_t* row_si = stage_ids + row_base;
 
-                float kept_sum = 0.0f;
-                for (int i = 0; i < valid_n; ++i) kept_sum += probs[i];
-                if (kept_sum > 0.0f) {
-                    const float inv_kept = 1.0f / kept_sum;
-                    for (int i = 0; i < valid_n; ++i) s_cand_prob[i] = probs[i] * inv_kept;
-                    s_valid_n = valid_n;
-                } else {
-                    s_cand_prob[0] = 1.0f;
-                    s_valid_n = 1;
-                }
-            }
+    float rv[16];
+    int32_t ri[16];
+    uint32_t rk[16];
+    int cnt = 0;
+    for (int g = tid; g < total_cands; g += 512) {
+        int32_t id = row_si[g];
+        if (id >= 0 && id < vocab_size) {
+            float v = row_sv[g];
+            rv[cnt] = v;
+            ri[cnt] = id;
+            rk[cnt] = float_to_ordered_u32(v);
+            ++cnt;
         }
     }
-    __syncthreads();
-    return s_valid_n;
+
+    __shared__ float s_cand_val[kSampleStageMaxK];
+    const int n = block_radix_topk_regs(rv, ri, rk, cnt, k_sel, s_cand_val, s_cand_id);
+    return block_finalize_cand_dist(meta, n, s_cand_val, s_cand_id, s_cand_prob);
 }
 
-__global__ __launch_bounds__(512)
-void sample_radix_topk_topp_kernel(
-    const __half* __restrict__ logits,
-    const uint8_t* __restrict__ seen_mask,
-    int vocab_size,
-    SamplingStepMeta meta,
-    int32_t* __restrict__ out_token)
+__device__ __forceinline__ void finish_sample_logits_devmeta(
+    const SamplingStepMeta& meta,
+    const int32_t* s_cand_id,
+    const float* s_cand_prob,
+    int valid_n,
+    int32_t* out_token)
 {
-    __shared__ int32_t s_cand_id[64];
-    __shared__ float s_cand_prob[64];
-    const int valid_n = block_build_cand_dist(logits, seen_mask, meta, 0, vocab_size, s_cand_id, s_cand_prob);
     if (threadIdx.x == 0) {
         if (meta.temperature <= 0.0f || valid_n == 1) {
             *out_token = s_cand_id[0];
@@ -477,48 +750,16 @@ void sample_radix_topk_topp_kernel(
     }
 }
 
-__global__ __launch_bounds__(512)
-void sample_logits_devmeta_kernel(
-    const __half* __restrict__ logits,
-    const uint8_t* __restrict__ seen_mask,
-    int vocab_size,
-    const SamplingStepMeta* __restrict__ d_meta,
-    int32_t* __restrict__ out_token)
-{
-    const SamplingStepMeta meta = *d_meta;
-    __shared__ int32_t s_cand_id[64];
-    __shared__ float s_cand_prob[64];
-    const int extra_cnt = (meta.num_cand_tokens > 4) ? 4 : max(0, meta.num_cand_tokens);
-    const int valid_n = block_build_cand_dist(logits, seen_mask, meta, extra_cnt, vocab_size, s_cand_id, s_cand_prob);
-    if (threadIdx.x == 0) {
-        if (meta.temperature <= 0.0f || valid_n == 1) {
-            *out_token = s_cand_id[0];
-        } else {
-            const float u = rng_uniform01(meta.seed, meta.rng_salt);
-            *out_token = s_cand_id[sample_from_probs(s_cand_prob, valid_n, u)];
-        }
-    }
-}
-
-__global__ __launch_bounds__(512)
-void sample_and_export_draft_dist_kernel(
-    const __half* __restrict__ logits,
-    const uint8_t* __restrict__ seen_mask,
-    int vocab_size,
-    const SamplingStepMeta* __restrict__ d_meta,
+__device__ __forceinline__ void finish_export_draft_dist(
+    const SamplingStepMeta& meta,
     int cand_offset,
-    SpecDraftDist* __restrict__ out_draft,
-    int32_t* __restrict__ out_token)
+    const int32_t* s_cand_id,
+    const float* s_cand_prob,
+    int valid_n,
+    SpecDraftDist* out_draft,
+    int32_t* out_token)
 {
-    const SamplingStepMeta meta = *d_meta;
     const int tid = threadIdx.x;
-    __shared__ int32_t s_cand_id[64];
-    __shared__ float s_cand_prob[64];
-    int extra_cnt = (cand_offset >= 0) ? min(cand_offset, meta.num_cand_tokens) : meta.num_cand_tokens;
-    if (extra_cnt > 4) extra_cnt = 4;
-    if (extra_cnt < 0) extra_cnt = 0;
-
-    const int valid_n = block_build_cand_dist(logits, seen_mask, meta, extra_cnt, vocab_size, s_cand_id, s_cand_prob);
     if (tid < valid_n) {
         out_draft->ids[tid]   = s_cand_id[tid];
         out_draft->probs[tid] = s_cand_prob[tid];
@@ -540,29 +781,16 @@ void sample_and_export_draft_dist_kernel(
     }
 }
 
-__global__ __launch_bounds__(512)
-void spec_verify_batch_kernel(
-    const __half* __restrict__ logits_batch,
+__device__ __forceinline__ void finish_spec_verify_row(
+    int m,
     int K,
-    const uint8_t* __restrict__ seen_mask,
-    int vocab_size,
-    const SamplingStepMeta* __restrict__ d_meta,
+    const SamplingStepMeta& meta,
     const SpecDraftDist* __restrict__ drafts,
+    const int32_t* s_cand_id,
+    const float* s_cand_prob,
+    int valid_n,
     SpecVerifyResult* __restrict__ out_res)
 {
-    const int m = blockIdx.x;  // 0..K (M = K + 1 rows)
-    const SamplingStepMeta meta = *d_meta;
-    const __half* row_logits = logits_batch + static_cast<size_t>(m) * vocab_size;
-
-    int extra_cnt = m + 1;
-    if (extra_cnt > meta.num_cand_tokens) extra_cnt = meta.num_cand_tokens;
-    if (extra_cnt > 4) extra_cnt = 4;
-
-    __shared__ int32_t s_cand_id[64];
-    __shared__ float s_cand_prob[64];
-    const int valid_n = block_build_cand_dist(row_logits, seen_mask, meta, extra_cnt, vocab_size,
-                                              s_cand_id, s_cand_prob);
-
     if (threadIdx.x != 0) return;
 
     if (m == K) {
@@ -604,7 +832,7 @@ void spec_verify_batch_kernel(
     }
 
     // Rejected: sample correction token from residual max(0, p(x) - q(x)) / sum
-    float res_w[64];
+    float res_w[kSampleStageMaxK];
     float res_sum = 0.0f;
     const int q_cnt = min(SpecDraftDist::kMaxK, max(0, q.count));
     for (int i = 0; i < valid_n; ++i) {
@@ -633,6 +861,127 @@ void spec_verify_batch_kernel(
         out_res->row_accept[m] = 0;
         out_res->row_token[m]  = s_cand_id[sample_from_probs(s_cand_prob, valid_n, u2)];
     }
+}
+
+__global__ __launch_bounds__(512)
+void sample_radix_topk_topp_kernel(
+    const __half* __restrict__ logits,
+    const uint8_t* __restrict__ seen_mask,
+    int vocab_size,
+    SamplingStepMeta meta,
+    int32_t* __restrict__ out_token)
+{
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int valid_n = block_build_cand_dist(logits, seen_mask, meta, 0, vocab_size, s_cand_id, s_cand_prob);
+    finish_sample_logits_devmeta(meta, s_cand_id, s_cand_prob, valid_n, out_token);
+}
+
+__global__ __launch_bounds__(512)
+void sample_logits_devmeta_kernel(
+    const __half* __restrict__ logits,
+    const uint8_t* __restrict__ seen_mask,
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    int32_t* __restrict__ out_token)
+{
+    const SamplingStepMeta meta = *d_meta;
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int extra_cnt = resolve_extra_cnt(meta, -1, 0);
+    const int valid_n = block_build_cand_dist(logits, seen_mask, meta, extra_cnt, vocab_size, s_cand_id, s_cand_prob);
+    finish_sample_logits_devmeta(meta, s_cand_id, s_cand_prob, valid_n, out_token);
+}
+
+__global__ __launch_bounds__(512)
+void sample_logits_devmeta_stage2_kernel(
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    const float* __restrict__ stage_vals,
+    const int32_t* __restrict__ stage_ids,
+    int32_t* __restrict__ out_token)
+{
+    const SamplingStepMeta meta = *d_meta;
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int valid_n = stage2_build_cand_dist(0, vocab_size, meta, stage_vals, stage_ids, s_cand_id, s_cand_prob);
+    finish_sample_logits_devmeta(meta, s_cand_id, s_cand_prob, valid_n, out_token);
+}
+
+__global__ __launch_bounds__(512)
+void sample_and_export_draft_dist_kernel(
+    const __half* __restrict__ logits,
+    const uint8_t* __restrict__ seen_mask,
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    int cand_offset,
+    SpecDraftDist* __restrict__ out_draft,
+    int32_t* __restrict__ out_token)
+{
+    const SamplingStepMeta meta = *d_meta;
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int extra_cnt = resolve_extra_cnt(meta, cand_offset, 0);
+    const int valid_n = block_build_cand_dist(logits, seen_mask, meta, extra_cnt, vocab_size, s_cand_id, s_cand_prob);
+    finish_export_draft_dist(meta, cand_offset, s_cand_id, s_cand_prob, valid_n, out_draft, out_token);
+}
+
+__global__ __launch_bounds__(512)
+void sample_and_export_draft_dist_stage2_kernel(
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    int cand_offset,
+    const float* __restrict__ stage_vals,
+    const int32_t* __restrict__ stage_ids,
+    SpecDraftDist* __restrict__ out_draft,
+    int32_t* __restrict__ out_token)
+{
+    const SamplingStepMeta meta = *d_meta;
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int valid_n = stage2_build_cand_dist(0, vocab_size, meta, stage_vals, stage_ids, s_cand_id, s_cand_prob);
+    finish_export_draft_dist(meta, cand_offset, s_cand_id, s_cand_prob, valid_n, out_draft, out_token);
+}
+
+__global__ __launch_bounds__(512)
+void spec_verify_batch_kernel(
+    const __half* __restrict__ logits_batch,
+    int K,
+    const uint8_t* __restrict__ seen_mask,
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    const SpecDraftDist* __restrict__ drafts,
+    SpecVerifyResult* __restrict__ out_res)
+{
+    const int m = blockIdx.x;  // 0..K (M = K + 1 rows)
+    const SamplingStepMeta meta = *d_meta;
+    const __half* row_logits = logits_batch + static_cast<size_t>(m) * vocab_size;
+    const int extra_cnt = resolve_extra_cnt(meta, -2, m);
+
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int valid_n = block_build_cand_dist(row_logits, seen_mask, meta, extra_cnt, vocab_size,
+                                              s_cand_id, s_cand_prob);
+    finish_spec_verify_row(m, K, meta, drafts, s_cand_id, s_cand_prob, valid_n, out_res);
+}
+
+__global__ __launch_bounds__(512)
+void spec_verify_batch_stage2_kernel(
+    int K,
+    int vocab_size,
+    const SamplingStepMeta* __restrict__ d_meta,
+    const float* __restrict__ stage_vals,
+    const int32_t* __restrict__ stage_ids,
+    const SpecDraftDist* __restrict__ drafts,
+    SpecVerifyResult* __restrict__ out_res)
+{
+    const int m = blockIdx.x;  // 0..K
+    const SamplingStepMeta meta = *d_meta;
+    __shared__ int32_t s_cand_id[kSampleStageMaxK];
+    __shared__ float s_cand_prob[kSampleStageMaxK];
+    const int valid_n = stage2_build_cand_dist(m, vocab_size, meta, stage_vals, stage_ids,
+                                               s_cand_id, s_cand_prob);
+    finish_spec_verify_row(m, K, meta, drafts, s_cand_id, s_cand_prob, valid_n, out_res);
 }
 
 __global__ __launch_bounds__(32)
@@ -756,10 +1105,20 @@ void sample_logits_devmeta_fp16(
     int vocab_size,
     const SamplingStepMeta* d_meta,
     int32_t* d_out_token,
-    hipStream_t stream)
+    hipStream_t stream,
+    float* d_stage_vals,
+    int32_t* d_stage_ids)
 {
-    sample_logits_devmeta_kernel<<<dim3(1), dim3(512), 0, stream>>>(
-        d_logits, d_seen_mask, vocab_size, d_meta, d_out_token);
+    if (d_stage_vals != nullptr && d_stage_ids != nullptr &&
+        vocab_size > 0 && vocab_size <= kSampleStageBlocks * 256 * 8) {
+        topk_stage1_devmeta_kernel<<<dim3(kSampleStageBlocks, 1), dim3(256), 0, stream>>>(
+            d_logits, d_seen_mask, vocab_size, d_meta, -1, d_stage_vals, d_stage_ids);
+        sample_logits_devmeta_stage2_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            vocab_size, d_meta, d_stage_vals, d_stage_ids, d_out_token);
+    } else {
+        sample_logits_devmeta_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            d_logits, d_seen_mask, vocab_size, d_meta, d_out_token);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
@@ -771,10 +1130,21 @@ void sample_and_export_draft_dist_fp16(
     int cand_offset,
     SpecDraftDist* d_out_draft,
     int32_t* d_out_token,
-    hipStream_t stream)
+    hipStream_t stream,
+    float* d_stage_vals,
+    int32_t* d_stage_ids)
 {
-    sample_and_export_draft_dist_kernel<<<dim3(1), dim3(512), 0, stream>>>(
-        d_logits, d_seen_mask, vocab_size, d_meta, cand_offset, d_out_draft, d_out_token);
+    if (d_stage_vals != nullptr && d_stage_ids != nullptr &&
+        vocab_size > 0 && vocab_size <= kSampleStageBlocks * 256 * 8) {
+        const int mode = (cand_offset >= 0) ? cand_offset : -1;
+        topk_stage1_devmeta_kernel<<<dim3(kSampleStageBlocks, 1), dim3(256), 0, stream>>>(
+            d_logits, d_seen_mask, vocab_size, d_meta, mode, d_stage_vals, d_stage_ids);
+        sample_and_export_draft_dist_stage2_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            vocab_size, d_meta, cand_offset, d_stage_vals, d_stage_ids, d_out_draft, d_out_token);
+    } else {
+        sample_and_export_draft_dist_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+            d_logits, d_seen_mask, vocab_size, d_meta, cand_offset, d_out_draft, d_out_token);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
@@ -786,11 +1156,21 @@ void spec_verify_batch_fp16(
     const SamplingStepMeta* d_meta,
     const SpecDraftDist* d_drafts,
     SpecVerifyResult* d_out_result,
-    hipStream_t stream)
+    hipStream_t stream,
+    float* d_stage_vals,
+    int32_t* d_stage_ids)
 {
     if (K <= 0 || K > 3) return;
-    spec_verify_batch_kernel<<<dim3(K + 1), dim3(512), 0, stream>>>(
-        d_logits_batch, K, d_seen_mask, vocab_size, d_meta, d_drafts, d_out_result);
+    if (d_stage_vals != nullptr && d_stage_ids != nullptr &&
+        vocab_size > 0 && vocab_size <= kSampleStageBlocks * 256 * 8) {
+        topk_stage1_devmeta_kernel<<<dim3(kSampleStageBlocks, K + 1), dim3(256), 0, stream>>>(
+            d_logits_batch, d_seen_mask, vocab_size, d_meta, -2, d_stage_vals, d_stage_ids);
+        spec_verify_batch_stage2_kernel<<<dim3(K + 1), dim3(512), 0, stream>>>(
+            K, vocab_size, d_meta, d_stage_vals, d_stage_ids, d_drafts, d_out_result);
+    } else {
+        spec_verify_batch_kernel<<<dim3(K + 1), dim3(512), 0, stream>>>(
+            d_logits_batch, K, d_seen_mask, vocab_size, d_meta, d_drafts, d_out_result);
+    }
     spec_verify_reduce_kernel<<<dim3(1), dim3(32), 0, stream>>>(K, d_out_result);
     HIP_CHECK(hipGetLastError());
 }

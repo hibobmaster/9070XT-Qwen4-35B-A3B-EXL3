@@ -320,21 +320,24 @@ void qsa_indexer_score_devpos_kernel(
     const int complete_groups = (step_meta != nullptr) ? step_meta->complete_groups : host_complete_groups;
     if (complete_groups <= block_budget) return;  // Fast early exit when all blocks fit in budget!
 
-    __shared__ float s_q[4][128];
-    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
-        s_q[i >> 7][i & 127] = __half2float(idx_q[i]);
+    __shared__ __half2 s_q[4][64];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        s_q[i >> 6][i & 63] = *reinterpret_cast<const __half2*>(idx_q + (i << 1));
     }
     __syncthreads();
 
     const int lane = threadIdx.x & 31;
+    const int lane2 = lane << 1;
     const int base = lane << 2;
     const int warp_start = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     const int warp_stride = gridDim.x * (blockDim.x >> 5);
 
-    const float4 q0v = *reinterpret_cast<const float4*>(&s_q[0][base]);
-    const float4 q1v = *reinterpret_cast<const float4*>(&s_q[1][base]);
-    const float4 q2v = *reinterpret_cast<const float4*>(&s_q[2][base]);
-    const float4 q3v = *reinterpret_cast<const float4*>(&s_q[3][base]);
+    const __half2 q0a = s_q[0][lane2]; const __half2 q0b = s_q[0][lane2 + 1];
+    const __half2 q1a = s_q[1][lane2]; const __half2 q1b = s_q[1][lane2 + 1];
+    const __half2 q2a = s_q[2][lane2]; const __half2 q2b = s_q[2][lane2 + 1];
+    const __half2 q3a = s_q[3][lane2]; const __half2 q3b = s_q[3][lane2 + 1];
+
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
 
     for (int g = warp_start; g < complete_groups; g += warp_stride) {
         int phys_g = g;
@@ -342,51 +345,83 @@ void qsa_indexer_score_devpos_kernel(
             phys_g = (page_table[g >> 2] << 2) | (g & 3);
         }
         const Int8Vec128* kb = &idx_k[phys_g];
-        const float k_scale = __half2float(kb->scale);
+        const float k_scale = __half2float(kb->scale) * kInvSqrt128;
         const uint16_t* q16 = reinterpret_cast<const uint16_t*>(kb->q + base);
         const uint16_t p0 = q16[0];
         const uint16_t p1 = q16[1];
-        const float k0 = static_cast<float>(static_cast<int8_t>(p0 & 0xFFu)) * k_scale;
-        const float k1 = static_cast<float>(static_cast<int8_t>(p0 >> 8))    * k_scale;
-        const float k2 = static_cast<float>(static_cast<int8_t>(p1 & 0xFFu)) * k_scale;
-        const float k3 = static_cast<float>(static_cast<int8_t>(p1 >> 8))    * k_scale;
+        const __half2 ka = __floats2half2_rn(
+            static_cast<float>(static_cast<int8_t>(p0 & 0xFFu)),
+            static_cast<float>(static_cast<int8_t>(p0 >> 8)));
+        const __half2 kb2 = __floats2half2_rn(
+            static_cast<float>(static_cast<int8_t>(p1 & 0xFFu)),
+            static_cast<float>(static_cast<int8_t>(p1 >> 8)));
 
-        float d0 = fmaf(q0v.x, k0, fmaf(q0v.y, k1, fmaf(q0v.z, k2, q0v.w * k3)));
-        float d1 = fmaf(q1v.x, k0, fmaf(q1v.y, k1, fmaf(q1v.z, k2, q1v.w * k3)));
-        float d2 = fmaf(q2v.x, k0, fmaf(q2v.y, k1, fmaf(q2v.z, k2, q2v.w * k3)));
-        float d3 = fmaf(q3v.x, k0, fmaf(q3v.y, k1, fmaf(q3v.z, k2, q3v.w * k3)));
-        d0 = warp_sum(d0) * 0.08838834764831845f;
-        d1 = warp_sum(d1) * 0.08838834764831845f;
-        d2 = warp_sum(d2) * 0.08838834764831845f;
-        d3 = warp_sum(d3) * 0.08838834764831845f;
+        float d0 = qsa_fdot2_h2(q0b, kb2, qsa_fdot2_h2(q0a, ka, 0.0f));
+        float d1 = qsa_fdot2_h2(q1b, kb2, qsa_fdot2_h2(q1a, ka, 0.0f));
+        float d2 = qsa_fdot2_h2(q2b, kb2, qsa_fdot2_h2(q2a, ka, 0.0f));
+        float d3 = qsa_fdot2_h2(q3b, kb2, qsa_fdot2_h2(q3a, ka, 0.0f));
+        d0 = warp_sum(d0) * k_scale;
+        d1 = warp_sum(d1) * k_scale;
+        d2 = warp_sum(d2) * k_scale;
+        d3 = warp_sum(d3) * k_scale;
         if (lane == 0) {
             scores[g] = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
         }
     }
 }
 
-// Device-pos exact top-K selector with automatic iota fast path + unfinished tail block inclusion!
-__global__ __launch_bounds__(512)
-void qsa_indexer_select_devpos_kernel(
+// Shared exact top-K selector (512 threads):
+//   - Fuses ReLU zero-partition + 11-bit MSB histogram in 1 pass (0 LDS atomics on +0.0f)
+//   - Parallel 32-lane Wave32 bin finder + 10-bit Pass 1 & 11-bit Pass 2 (early-exits when c == rem)
+//   - Zero-barrier atomic emit + Wave32-register/LDS bitonic sort when <= 1024 blocks & ties fit,
+//     with exact tile prefix-sum ordered emit fallback otherwise.
+__device__ __forceinline__ uint32_t qsa_warp_find_bin_desc(
+    const uint32_t* __restrict__ s_hist,
+    int lo_bkt,
+    int hi_bkt,
+    int lane,
+    int& io_rem,
+    int& out_chosen_cnt)
+{
+    uint32_t chosen = static_cast<uint32_t>(lo_bkt);
+    int chosen_cnt = 0;
+    for (int chunk_hi = hi_bkt; chunk_hi >= lo_bkt; chunk_hi -= 32) {
+        const int b = chunk_hi - lane;  // lane 0 = highest bin in chunk
+        const uint32_t c = (b >= lo_bkt) ? s_hist[b] : 0u;
+        const uint32_t inc = warp_prefix_sum_u32(c, lane);
+        const uint32_t chunk_sum = __shfl(inc, 31, 32);
+        if (static_cast<int>(chunk_sum) >= io_rem) {
+            const uint32_t prev = inc - c;
+            const bool match = (b >= lo_bkt) &&
+                               (static_cast<int>(prev) < io_rem) &&
+                               (static_cast<int>(inc) >= io_rem);
+            const uint64_t ballot = __ballot(match);
+            const int win_lane = (ballot != 0ULL) ? (__ffsll(static_cast<long long>(ballot)) - 1) : 0;
+            io_rem -= static_cast<int>(__shfl(prev, win_lane, 32));
+            chosen = static_cast<uint32_t>(chunk_hi - win_lane);
+            chosen_cnt = static_cast<int>(__shfl(c, win_lane, 32));
+            break;
+        }
+        io_rem -= static_cast<int>(chunk_sum);
+    }
+    out_chosen_cnt = chosen_cnt;
+    return chosen;
+}
+__device__ __forceinline__ void qsa_block_select_topk(
     const float* __restrict__ scores,
-    const QsaStepMeta* __restrict__ step_meta,
-    int host_complete_groups,
-    int host_max_seq,
+    int complete_groups,
     int block_budget,
-    int M,
+    bool has_tail,
     int32_t* __restrict__ selected_blocks)
 {
     constexpr int kThreads = 512;
     constexpr int kWarps = kThreads >> 5;
+    constexpr uint32_t kZeroOrdered = 0x80000000u;
+
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    const int max_seq = (step_meta != nullptr) ? (step_meta->start_pos + M) : host_max_seq;
-    const int complete_groups = (step_meta != nullptr) ? step_meta->complete_groups : host_complete_groups;
-    const bool has_tail = ((max_seq & 3) != 0);
-
-    // Fast path: all blocks fit within budget -> select [0, 1, ..., complete_groups (+ tail)]
     if (complete_groups <= block_budget) {
         const int total_blks = complete_groups + (has_tail ? 1 : 0);
         for (int i = tid; i < total_blks; i += kThreads) {
@@ -396,21 +431,31 @@ void qsa_indexer_select_devpos_kernel(
     }
 
     const int k_sel = block_budget;
-    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_hist[2048];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_prefix_mask;
     __shared__ int s_rem_k;
-    __shared__ int s_zero_mode;  // 0 = positive-only (>0), 1 = exact 0.0f threshold, 2 = negative (<0)
+    __shared__ int s_zero_mode;   // 0 = positive (>0), 1 = exact +0.0f thresh, 2 = negative (<0)
+    __shared__ int s_fast_done;   // non-zero when exact threshold requires no tie-breaking & k_sel <= 1024
     __shared__ uint32_t s_warp_sums[kWarps];
     __shared__ uint32_t s_warp_eq0[kWarps];
+    __shared__ uint32_t s_out_cnt;
+    __shared__ int32_t s_sel_ids[1024];
 
-    // Fast zero-score partition pass: avoids 512-way single-bank LDS atomic collisions on ReLU 0.0f scores!
-    constexpr uint32_t kZeroOrdered = 0x80000000u;
+    for (int i = tid; i < 2048; i += kThreads) s_hist[i] = 0u;
+    __syncthreads();
+
     uint32_t my_gt0 = 0u, my_eq0 = 0u;
     for (int i = tid; i < complete_groups; i += kThreads) {
         const uint32_t key = float_to_ordered_u32(scores[i]);
-        if (key > kZeroOrdered) ++my_gt0;
-        else if (key == kZeroOrdered) ++my_eq0;
+        if (key > kZeroOrdered) {
+            ++my_gt0;
+            atomicAdd(&s_hist[key >> 21], 1u);
+        } else if (key == kZeroOrdered) {
+            ++my_eq0;
+        } else {
+            atomicAdd(&s_hist[key >> 21], 1u);
+        }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -427,39 +472,62 @@ void qsa_indexer_select_devpos_kernel(
         uint32_t g0 = (lane < kWarps) ? s_warp_sums[lane] : 0u;
         uint32_t e0 = (lane < kWarps) ? s_warp_eq0[lane]  : 0u;
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
+        for (int off = 16; off > 0; off >>= 1) {
             g0 += __shfl_xor(g0, off, 32);
             e0 += __shfl_xor(e0, off, 32);
         }
-        if (lane == 0) {
-            s_prefix_mask = 0u;
-            if (static_cast<int>(g0) >= k_sel) {
+        if (static_cast<int>(g0) >= k_sel) {
+            int rem = k_sel;
+            int chosen_cnt = 0;
+            const uint32_t chosen = qsa_warp_find_bin_desc(s_hist, 1024, 2047, lane, rem, chosen_cnt);
+            if (lane == 0) {
+                s_fast_done = (chosen_cnt == rem && k_sel <= 1024) ? 1 : 0;
+                s_out_cnt = 0u;
                 s_zero_mode = 0;
-                s_prefix = 0u;
-                s_rem_k = k_sel;
-            } else if (static_cast<int>(g0 + e0) >= k_sel) {
+                s_rem_k = rem;
+                s_prefix = chosen << 21;
+                s_prefix_mask = 0xFFE00000u;
+            }
+        } else if (static_cast<int>(g0 + e0) >= k_sel) {
+            if (lane == 0) {
+                s_fast_done = (static_cast<int>(g0 + e0) == k_sel && k_sel <= 1024) ? 1 : 0;
+                s_out_cnt = 0u;
                 s_zero_mode = 1;
                 s_prefix = kZeroOrdered;
+                s_prefix_mask = 0xFFFFFFFFu;
                 s_rem_k = k_sel - static_cast<int>(g0);
-            } else {
+            }
+        } else {
+            int rem = k_sel - static_cast<int>(g0 + e0);
+            int chosen_cnt = 0;
+            const uint32_t chosen = qsa_warp_find_bin_desc(s_hist, 0, 1023, lane, rem, chosen_cnt);
+            if (lane == 0) {
+                s_fast_done = (chosen_cnt == rem && k_sel <= 1024) ? 1 : 0;
+                s_out_cnt = 0u;
                 s_zero_mode = 2;
-                s_prefix = 0u;
-                s_rem_k = k_sel - static_cast<int>(g0 + e0);
+                s_rem_k = rem;
+                s_prefix = chosen << 21;
+                s_prefix_mask = 0xFFE00000u;
             }
         }
     }
     __syncthreads();
 
-    if (s_zero_mode != 1) {
+    if (s_zero_mode != 1 && s_fast_done == 0) {
         const int zmode = s_zero_mode;
+        // Pass 1: bits [20..11] (10 bits -> 1024 bins); Pass 2: bits [10..0] (11 bits -> 2048 bins)
         #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
-            if (tid < 256) s_hist[tid] = 0u;
+        for (int pass = 1; pass <= 2; ++pass) {
+            if (s_fast_done != 0) break;
+            const uint32_t shift = (pass == 1) ? 11u : 0u;
+            const int num_bins   = (pass == 1) ? 1024 : 2048;
+            const uint32_t bmask = static_cast<uint32_t>(num_bins - 1);
+
+            for (int i = tid; i < num_bins; i += kThreads) s_hist[i] = 0u;
             __syncthreads();
 
             const uint32_t prefix = s_prefix;
-            const uint32_t pmask = s_prefix_mask;
+            const uint32_t pmask  = s_prefix_mask;
             for (int i = tid; i < complete_groups; i += kThreads) {
                 const uint32_t key = float_to_ordered_u32(scores[i]);
                 if (zmode == 0) {
@@ -468,31 +536,122 @@ void qsa_indexer_select_devpos_kernel(
                     if (key >= kZeroOrdered) continue;
                 }
                 if ((key & pmask) == prefix) {
-                    atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+                    atomicAdd(&s_hist[(key >> shift) & bmask], 1u);
                 }
             }
             __syncthreads();
 
-            if (tid == 0) {
+            if (warp_id == 0) {
                 int rem = s_rem_k;
-                uint32_t chosen = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    int c = static_cast<int>(s_hist[b]);
-                    if (c >= rem) {
-                        chosen = static_cast<uint32_t>(b);
-                        break;
-                    }
-                    rem -= c;
+                int chosen_cnt = 0;
+                const uint32_t chosen = qsa_warp_find_bin_desc(
+                    s_hist, 0, num_bins - 1, lane, rem, chosen_cnt);
+                if (lane == 0) {
+                    s_rem_k = rem;
+                    s_prefix = prefix | (chosen << shift);
+                    s_prefix_mask = pmask | (bmask << shift);
+                    if (chosen_cnt == rem && k_sel <= 1024) s_fast_done = 1;
                 }
-                s_rem_k = rem;
-                s_prefix = prefix | (chosen << shift);
-                s_prefix_mask = pmask | (0xFFu << shift);
             }
             __syncthreads();
         }
     }
 
     const uint32_t threshold = s_prefix;
+    const int zmode = s_zero_mode;
+
+    if (s_fast_done != 0 && k_sel <= 1024) {
+        // Zero-barrier atomic emit into LDS followed by Wave32 register / LDS bitonic sort
+        for (int i = tid; i < complete_groups; i += kThreads) {
+            const uint32_t key = float_to_ordered_u32(scores[i]);
+            const bool take = (zmode == 0)
+                ? (key > kZeroOrdered && key >= threshold)
+                : (key >= threshold);
+            if (take) {
+                uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (pos < static_cast<uint32_t>(k_sel)) {
+                    s_sel_ids[pos] = i;
+                }
+            }
+        }
+        __syncthreads();
+
+        int P = 1;
+        while (P < k_sel) P <<= 1;
+        const int emitted = min(k_sel, static_cast<int>(s_out_cnt));
+        for (int i = emitted + tid; i < P; i += kThreads) {
+            s_sel_ids[i] = INT32_MAX;
+        }
+        qsa_lds_barrier();
+
+        if (P <= 512) {
+            int32_t xr = (tid < P) ? s_sel_ids[tid] : 0;
+            const int max_wk = min(P, 32);
+            for (int k = 2; k <= max_wk; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int32_t yr = __shfl_xor(xr, j, 32);
+                    const bool up = ((lane & j) == 0);
+                    const bool dir_asc = ((tid & k) == 0);
+                    xr = (up == dir_asc) ? min(xr, yr) : max(xr, yr);
+                }
+            }
+            if (tid < P) s_sel_ids[tid] = xr;
+            qsa_lds_barrier();
+
+            for (int k = 64; k <= P; k <<= 1) {
+                for (int j = k >> 1; j >= 32; j >>= 1) {
+                    for (int t = tid; t < (P >> 1); t += kThreads) {
+                        const int i = ((t & ~(j - 1)) << 1) | (t & (j - 1));
+                        const int ixj = i | j;
+                        const int32_t a = s_sel_ids[i];
+                        const int32_t b = s_sel_ids[ixj];
+                        const bool dir_asc = ((i & k) == 0);
+                        if (dir_asc ? (a > b) : (a < b)) {
+                            s_sel_ids[i] = b;
+                            s_sel_ids[ixj] = a;
+                        }
+                    }
+                    qsa_lds_barrier();
+                }
+                int32_t xl = (tid < P) ? s_sel_ids[tid] : 0;
+                const bool dir_asc = ((tid & k) == 0);
+                #pragma unroll
+                for (int j = 16; j > 0; j >>= 1) {
+                    const int32_t yl = __shfl_xor(xl, j, 32);
+                    const bool up = ((lane & j) == 0);
+                    xl = (up == dir_asc) ? min(xl, yl) : max(xl, yl);
+                }
+                if (tid < P) s_sel_ids[tid] = xl;
+                qsa_lds_barrier();
+            }
+        } else {
+            for (int k = 2; k <= P; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int t = tid; t < (P >> 1); t += kThreads) {
+                        const int i = ((t & ~(j - 1)) << 1) | (t & (j - 1));
+                        const int ixj = i | j;
+                        const int32_t a = s_sel_ids[i];
+                        const int32_t b = s_sel_ids[ixj];
+                        const bool dir_asc = ((i & k) == 0);
+                        if (dir_asc ? (a > b) : (a < b)) {
+                            s_sel_ids[i] = b;
+                            s_sel_ids[ixj] = a;
+                        }
+                    }
+                    qsa_lds_barrier();
+                }
+            }
+        }
+        for (int i = tid; i < k_sel; i += kThreads) {
+            selected_blocks[i] = s_sel_ids[i];
+        }
+        if (tid == 0 && has_tail) {
+            selected_blocks[k_sel] = complete_groups;
+        }
+        return;
+    }
+
+    // Exact ascending tie-breaking fallback when s_eq_total > eq_allowed (or k_sel > 1024)
     const int eq_allowed = s_rem_k;
     int eq_emitted = 0;
     int out_emitted = 0;
@@ -550,6 +709,23 @@ void qsa_indexer_select_devpos_kernel(
     if (tid == 0 && has_tail) {
         selected_blocks[k_sel] = complete_groups;
     }
+}
+
+// Device-pos exact top-K selector with automatic iota fast path + unfinished tail block inclusion!
+__global__ __launch_bounds__(512)
+void qsa_indexer_select_devpos_kernel(
+    const float* __restrict__ scores,
+    const QsaStepMeta* __restrict__ step_meta,
+    int host_complete_groups,
+    int host_max_seq,
+    int block_budget,
+    int M,
+    int32_t* __restrict__ selected_blocks)
+{
+    const int max_seq = (step_meta != nullptr) ? (step_meta->start_pos + M) : host_max_seq;
+    const int complete_groups = (step_meta != nullptr) ? step_meta->complete_groups : host_complete_groups;
+    const bool has_tail = ((max_seq & 3) != 0);
+    qsa_block_select_topk(scores, complete_groups, block_budget, has_tail, selected_blocks);
 }
 
 // Batched WMMA QSA Indexer Scorer (100% HIP-Graph safe!):
@@ -697,183 +873,15 @@ void qsa_indexer_select_batch_devpos_kernel(
     int sel_stride,
     int32_t* __restrict__ selected_batch)    // [M, sel_stride]
 {
-    constexpr int kThreads = 512;
-    constexpr int kWarps = kThreads >> 5;
     const int b = blockIdx.x;
     const int m = b_start + b;
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-
     const int start_pos = (step_meta != nullptr) ? step_meta->start_pos : host_start_pos;
     const int max_seq = start_pos + m + 1;
     const int complete_groups = max_seq >> 2;
     const bool has_tail = ((max_seq & 3) != 0);
     int32_t* selected_blocks = selected_batch + static_cast<size_t>(m) * sel_stride;
-
-    if (complete_groups <= block_budget) {
-        const int total_blks = complete_groups + (has_tail ? 1 : 0);
-        for (int i = tid; i < total_blks; i += kThreads) {
-            selected_blocks[i] = i;
-        }
-        return;
-    }
-
     const float* scores = scores_batch + static_cast<size_t>(b) * score_stride;
-    const int k_sel = block_budget;
-
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_prefix_mask;
-    __shared__ int s_rem_k;
-    __shared__ int s_zero_mode;
-    __shared__ uint32_t s_warp_sums[kWarps];
-    __shared__ uint32_t s_warp_eq0[kWarps];
-
-    constexpr uint32_t kZeroOrdered = 0x80000000u;
-    uint32_t my_gt0 = 0u, my_eq0 = 0u;
-    for (int i = tid; i < complete_groups; i += kThreads) {
-        const uint32_t key = float_to_ordered_u32(scores[i]);
-        if (key > kZeroOrdered) ++my_gt0;
-        else if (key == kZeroOrdered) ++my_eq0;
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        my_gt0 += __shfl_xor(my_gt0, off, 32);
-        my_eq0 += __shfl_xor(my_eq0, off, 32);
-    }
-    if (lane == 0) {
-        s_warp_sums[warp_id] = my_gt0;
-        s_warp_eq0[warp_id]  = my_eq0;
-    }
-    __syncthreads();
-
-    if (warp_id == 0) {
-        uint32_t g0 = (lane < kWarps) ? s_warp_sums[lane] : 0u;
-        uint32_t e0 = (lane < kWarps) ? s_warp_eq0[lane]  : 0u;
-        #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
-            g0 += __shfl_xor(g0, off, 32);
-            e0 += __shfl_xor(e0, off, 32);
-        }
-        if (lane == 0) {
-            s_prefix_mask = 0u;
-            if (static_cast<int>(g0) >= k_sel) {
-                s_zero_mode = 0;
-                s_prefix = 0u;
-                s_rem_k = k_sel;
-            } else if (static_cast<int>(g0 + e0) >= k_sel) {
-                s_zero_mode = 1;
-                s_prefix = kZeroOrdered;
-                s_rem_k = k_sel - static_cast<int>(g0);
-            } else {
-                s_zero_mode = 2;
-                s_prefix = 0u;
-                s_rem_k = k_sel - static_cast<int>(g0 + e0);
-            }
-        }
-    }
-    __syncthreads();
-
-    if (s_zero_mode != 1) {
-        const int zmode = s_zero_mode;
-        #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
-            if (tid < 256) s_hist[tid] = 0u;
-            __syncthreads();
-
-            const uint32_t prefix = s_prefix;
-            const uint32_t pmask = s_prefix_mask;
-            for (int i = tid; i < complete_groups; i += kThreads) {
-                const uint32_t key = float_to_ordered_u32(scores[i]);
-                if (zmode == 0) {
-                    if (key <= kZeroOrdered) continue;
-                } else {
-                    if (key >= kZeroOrdered) continue;
-                }
-                if ((key & pmask) == prefix) {
-                    atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
-                }
-            }
-            __syncthreads();
-
-            if (tid == 0) {
-                int rem = s_rem_k;
-                uint32_t chosen = 0u;
-                for (int bkt = 255; bkt >= 0; --bkt) {
-                    int c = static_cast<int>(s_hist[bkt]);
-                    if (c >= rem) {
-                        chosen = static_cast<uint32_t>(bkt);
-                        break;
-                    }
-                    rem -= c;
-                }
-                s_rem_k = rem;
-                s_prefix = prefix | (chosen << shift);
-                s_prefix_mask = pmask | (0xFFu << shift);
-            }
-            __syncthreads();
-        }
-    }
-
-    const uint32_t threshold = s_prefix;
-    const int eq_allowed = s_rem_k;
-    int eq_emitted = 0;
-    int out_emitted = 0;
-
-    for (int base = 0; base < complete_groups && out_emitted < k_sel; base += kThreads) {
-        const int idx = base + tid;
-        uint32_t is_gt = 0u;
-        uint32_t is_eq = 0u;
-        if (idx < complete_groups) {
-            const uint32_t key = float_to_ordered_u32(scores[idx]);
-            is_gt = (key > threshold) ? 1u : 0u;
-            is_eq = (key == threshold) ? 1u : 0u;
-        }
-
-        uint32_t eq_inc = warp_prefix_sum_u32(is_eq, lane);
-        if (lane == 31) s_warp_sums[warp_id] = eq_inc;
-        __syncthreads();
-        if (warp_id == 0) {
-            uint32_t wv = (lane < kWarps) ? s_warp_sums[lane] : 0u;
-            wv = warp_prefix_sum_u32(wv, lane);
-            if (lane < kWarps) s_warp_sums[lane] = wv;
-        }
-        __syncthreads();
-        const uint32_t eq_warp_off = (warp_id > 0) ? s_warp_sums[warp_id - 1] : 0u;
-        const uint32_t eq_rank = eq_warp_off + eq_inc - is_eq;
-        const int tile_eq_total = static_cast<int>(s_warp_sums[kWarps - 1]);
-
-        const uint32_t take =
-            (is_gt || (is_eq && (eq_emitted + static_cast<int>(eq_rank) < eq_allowed))) ? 1u : 0u;
-        __syncthreads();
-
-        uint32_t sel_inc = warp_prefix_sum_u32(take, lane);
-        if (lane == 31) s_warp_sums[warp_id] = sel_inc;
-        __syncthreads();
-        if (warp_id == 0) {
-            uint32_t wv = (lane < kWarps) ? s_warp_sums[lane] : 0u;
-            wv = warp_prefix_sum_u32(wv, lane);
-            if (lane < kWarps) s_warp_sums[lane] = wv;
-        }
-        __syncthreads();
-        const uint32_t sel_warp_off = (warp_id > 0) ? s_warp_sums[warp_id - 1] : 0u;
-        const uint32_t sel_rank = sel_warp_off + sel_inc - take;
-        const int tile_sel_total = static_cast<int>(s_warp_sums[kWarps - 1]);
-
-        if (take) {
-            const int dst = out_emitted + static_cast<int>(sel_rank);
-            if (dst < k_sel) selected_blocks[dst] = idx;
-        }
-        eq_emitted += tile_eq_total;
-        out_emitted += tile_sel_total;
-        __syncthreads();
-    }
-
-    if (tid == 0 && has_tail) {
-        selected_blocks[k_sel] = complete_groups;
-    }
+    qsa_block_select_topk(scores, complete_groups, block_budget, has_tail, selected_blocks);
 }
 
 // Score every compressed indexer block in parallel (1 Wave32 per compressed block).
@@ -973,7 +981,7 @@ void qsa_indexer_radix_topk_kernel(
         uint32_t g0 = (lane < kWarps) ? s_warp_sums[lane] : 0u;
         uint32_t e0 = (lane < kWarps) ? s_warp_eq0[lane]  : 0u;
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
+        for (int off = 16; off > 0; off >>= 1) {
             g0 += __shfl_xor(g0, off, 32);
             e0 += __shfl_xor(e0, off, 32);
         }
@@ -2511,7 +2519,7 @@ void qsa_prefill_causal_int4_batch(
                 const int max_seq_m = start_pos + m + 1;
                 const int comp_m = max_seq_m >> 2;
                 if (comp_m > block_budget) {
-                    qsa_indexer_score_devpos_kernel<<<dim3(64), dim3(256), 0, stream>>>(
+                    qsa_indexer_score_devpos_kernel<<<dim3(128), dim3(256), 0, stream>>>(
                         d_idx_q_batch_scratch + static_cast<size_t>(m) * 512,
                         d_idx_k_cache, d_page_table, nullptr,
                         comp_m, block_budget, cfg.page_tokens, d_scores_scratch);
@@ -2575,7 +2583,7 @@ void qsa_indexer_step_devpos(
 
     const int host_max_seq = host_start_pos + M;
     const int host_complete = host_max_seq >> 2;
-    qsa_indexer_score_devpos_kernel<<<dim3(64), dim3(256), 0, stream>>>(
+    qsa_indexer_score_devpos_kernel<<<dim3(128), dim3(256), 0, stream>>>(
         d_idx_q_scratch, d_idx_k_cache, d_page_table, d_meta,
         host_complete, cfg.indexer_block_budget, cfg.page_tokens, d_scores_scratch);
 

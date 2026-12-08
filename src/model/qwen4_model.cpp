@@ -107,6 +107,7 @@ void Qwen4DecodeEngine::free_all() {
     graph_mtp_draft_.reset();
     graph_mtp_draft_devpos_[0].reset();
     graph_mtp_draft_devpos_[1].reset();
+    for (int k = 0; k < 4; ++k) graph_mtp_chain_[k].reset();
     graph_mtp_kv_sync_m1_.reset();
     for (int b = 0; b < 5; ++b) {
         graph_prefill_full_[b].reset();
@@ -140,6 +141,7 @@ void Qwen4DecodeEngine::free_all() {
     d_mtp_tail_after_d0_ = nullptr;
     d_mtp_pos_ids_ = nullptr;
     d_mtp_step_meta_ = nullptr;
+    d_mtp_draft_toks_ = nullptr;
     d_hc_normed_ = nullptr;
     d_hc_mid_ = nullptr;
     d_hc_mix_logits_ = nullptr;
@@ -150,6 +152,8 @@ void Qwen4DecodeEngine::free_all() {
     d_idx_qk_ = nullptr;
     d_idx_q_scratch_ = nullptr;
     d_idx_scores_ = nullptr;
+    d_samp_stage_vals_ = nullptr;
+    d_samp_stage_ids_ = nullptr;
     d_seen_mask_ = nullptr;
     d_samp_meta_ = nullptr;
     d_draft_dists_ = nullptr;
@@ -202,6 +206,8 @@ void Qwen4DecodeEngine::free_all() {
     engram_ = nullptr;
     owned_engram_.reset();
     owned_repo_.reset();
+    if (h_mapped_embed_bf16_) { (void)hipHostFree(h_mapped_embed_bf16_); h_mapped_embed_bf16_ = nullptr; }
+    d_mapped_embed_bf16_ = nullptr;
     host_embed_bf16_ = nullptr;
     active_pos_ids_3d_.clear();
     active_rope_delta_ = 0;
@@ -366,9 +372,20 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     if (const char* rs = std::getenv("QWEN4_MTP_ROPE_SHIFT")) {
         mtp_rope_shift_ = std::atoi(rs);
     }
-    mtp_draft_target_k_ = 1;
+    mtp_draft_target_k_ = 2;
+    mtp_adaptive_k_ = true;
     if (const char* tk = std::getenv("QWEN4_MTP_TARGET_K")) {
-        mtp_draft_target_k_ = std::max(1, std::min(2, std::atoi(tk)));
+        if (std::string(tk) == "auto" || std::string(tk) == "AUTO") {
+            mtp_adaptive_k_ = true;
+            mtp_draft_target_k_ = 2;
+        } else {
+            mtp_adaptive_k_ = false;
+            mtp_draft_target_k_ = std::max(1, std::min(3, std::atoi(tk)));
+        }
+    }
+    mtp_case1_recovery_ = true;
+    if (const char* cr = std::getenv("QWEN4_MTP_CASE1_RECOVERY")) {
+        mtp_case1_recovery_ = (std::atoi(cr) != 0);
     }
 
     init_ngram_draft_table();
@@ -442,9 +459,12 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_mtp_step_meta_ = gpu_alloc<QsaStepMeta>(1);
     d_mtp_chain_hid_ = gpu_alloc<__half>(hc_dim);
     d_mtp_tail_after_d0_ = gpu_alloc<QsaIndexerTailState>(1);
+    d_mtp_draft_toks_ = gpu_alloc<int32_t>(3);
 
     d_argmax_vals_ = gpu_alloc<float>(DM * 256);
     d_argmax_ids_  = gpu_alloc<int32_t>(DM * 256);
+    d_samp_stage_vals_ = gpu_alloc<float>(DM * kSampleStageBlocks * kSampleStageMaxK);
+    d_samp_stage_ids_  = gpu_alloc<int32_t>(DM * kSampleStageBlocks * kSampleStageMaxK);
     d_seen_mask_   = gpu_alloc<uint8_t>(cfg_.vocab_size);
     HIP_CHECK(hipMemset(d_seen_mask_, 0, cfg_.vocab_size));
     d_samp_meta_   = gpu_alloc<SamplingStepMeta>(1);
@@ -1145,9 +1165,29 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         return {dt, dsuh, dsvh, g.K, g.N, g.bpw};
     };
 
-    // 1. Zero-copy mmap embed_tokens (1.02 GiB stays on host, 4 KiB DMA/token)
+    // 1. Zero-copy mmap embed_tokens + optional GPU-mapped pinned copy for zero-sync chained MTP draft gather
     if (const TensorMeta* emb = repo.find("model.language_model.embed_tokens.weight")) {
         host_embed_bf16_ = static_cast<const uint16_t*>(repo.data_ptr(*emb));
+        if (host_embed_bf16_ != nullptr && emb->nbytes > 0) {
+            hipError_t he = hipHostMalloc(reinterpret_cast<void**>(&h_mapped_embed_bf16_),
+                                          emb->nbytes, hipHostMallocMapped);
+            if (he == hipSuccess && h_mapped_embed_bf16_ != nullptr) {
+                void* dev_ptr = nullptr;
+                if (hipHostGetDevicePointer(&dev_ptr, h_mapped_embed_bf16_, 0) == hipSuccess) {
+                    d_mapped_embed_bf16_ = static_cast<uint16_t*>(dev_ptr);
+                    std::memcpy(h_mapped_embed_bf16_, host_embed_bf16_, emb->nbytes);
+                } else {
+                    (void)hipGetLastError();
+                    (void)hipHostFree(h_mapped_embed_bf16_);
+                    h_mapped_embed_bf16_ = nullptr;
+                    d_mapped_embed_bf16_ = nullptr;
+                }
+            } else {
+                (void)hipGetLastError();
+                h_mapped_embed_bf16_ = nullptr;
+                d_mapped_embed_bf16_ = nullptr;
+            }
+        }
     }
 
     // 2. Mount Layer-1 Engram 40.96 GB table (read-only O_DIRECT 4 KiB pages — ZERO SSD writes if engram.bin exists!)
@@ -1693,7 +1733,8 @@ void Qwen4DecodeEngine::run_output_head(int M, OutputHeadMode head_mode, hipStre
                           d_argmax_vals_, d_argmax_ids_, stream);
     } else if (head_mode == OutputHeadMode::kSampleDev && M == 1) {
         sample_logits_devmeta_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
-                                   d_samp_meta_, h_pinned_out_tok_, stream);
+                                   d_samp_meta_, h_pinned_out_tok_, stream,
+                                   d_samp_stage_vals_, d_samp_stage_ids_);
     }
 }
 
@@ -1830,7 +1871,7 @@ void Qwen4DecodeEngine::mtp_sync_after_main(
 
 void Qwen4DecodeEngine::run_mtp_draft_devpos(
     const __half* d_hid_src, int cand_offset,
-    SpecDraftDist* d_out_draft, hipStream_t stream)
+    SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream)
 {
     const FinalHyperConnMixerGpu& mixer = has_mtp_hc_mixer_ ? mtp_hc_mixer_ : final_hc_mixer_;
     mtp_combine_streams_fp16(d_hid_src, d_x_, d_streams_, 1, stream);
@@ -1841,7 +1882,8 @@ void Qwen4DecodeEngine::run_mtp_draft_devpos(
     exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
     sample_and_export_draft_dist_fp16(
         d_logits_, d_seen_mask_, cfg_.vocab_size,
-        d_samp_meta_, cand_offset, d_out_draft, h_pinned_out_tok_, stream);
+        d_samp_meta_, cand_offset, d_out_draft, d_out_tok, stream,
+        d_samp_stage_vals_, d_samp_stage_ids_);
 }
 
 void Qwen4DecodeEngine::ensure_persistent_graphs_captured() {
@@ -1877,17 +1919,46 @@ void Qwen4DecodeEngine::ensure_persistent_graphs_captured() {
     ++hip_graph_captures_;
     if (has_mtp_layer_ && has_mtp_fc_) {
         graph_mtp_draft_devpos_[0].capture(compute_stream_, [&](hipStream_t s) {
-            run_mtp_draft_devpos(d_last_hidden_streams_, 1, d_draft_dists_ + 0, s);
+            run_mtp_draft_devpos(d_last_hidden_streams_, 1, d_draft_dists_ + 0, h_pinned_out_tok_, s);
+        });
+        graph_mtp_draft_devpos_[1].capture(compute_stream_, [&](hipStream_t s) {
+            run_mtp_draft_devpos(d_mtp_chain_hid_, 2, d_draft_dists_ + 1, h_pinned_out_tok_, s);
         });
         graph_mtp_kv_sync_m1_.capture(compute_stream_, [&](hipStream_t s) {
             mtp_kv_only_kernels(d_streams_, d_x_ + cfg_.hidden_size, 1, s);
         });
-        hip_graph_captures_ += 2;
-        if (mtp_draft_target_k_ >= 2) {
-            graph_mtp_draft_devpos_[1].capture(compute_stream_, [&](hipStream_t s) {
-                run_mtp_draft_devpos(d_mtp_chain_hid_, 2, d_draft_dists_ + 1, s);
-            });
-            ++hip_graph_captures_;
+        hip_graph_captures_ += 3;
+        if (d_mapped_embed_bf16_ != nullptr && d_mtp_draft_toks_ != nullptr) {
+            const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
+            for (int K_cap = 1; K_cap <= 3; ++K_cap) {
+                graph_mtp_chain_[K_cap].capture(compute_stream_, [&](hipStream_t s) {
+                    run_mtp_draft_devpos(d_last_hidden_streams_, 1, d_draft_dists_ + 0, d_mtp_draft_toks_ + 0, s);
+                    if (K_cap >= 2) {
+                        HIP_CHECK(hipMemcpyAsync(d_mtp_tail_after_d0_, d_mtp_idx_k_tail_,
+                                                 sizeof(QsaIndexerTailState), hipMemcpyDeviceToDevice, s));
+                        HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_, hid_bytes, hipMemcpyDeviceToDevice, s));
+                        mtp_chain_prep_next_step_gpu(
+                            d_step_meta_, d_pos_ids_, d_samp_meta_, d_mtp_draft_toks_ + 0,
+                            1, cfg_.qsa.indexer_block_budget, s);
+                        embed_gather_bf16_to_fp16_gpu(
+                            d_mapped_embed_bf16_, d_mtp_draft_toks_ + 0, cfg_.vocab_size, cfg_.hidden_size, d_x_, s);
+                        run_mtp_draft_devpos(d_mtp_chain_hid_, 2, d_draft_dists_ + 1, d_mtp_draft_toks_ + 1, s);
+                    }
+                    if (K_cap >= 3) {
+                        HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_, hid_bytes, hipMemcpyDeviceToDevice, s));
+                        mtp_chain_prep_next_step_gpu(
+                            d_step_meta_, d_pos_ids_, d_samp_meta_, d_mtp_draft_toks_ + 1,
+                            2, cfg_.qsa.indexer_block_budget, s);
+                        embed_gather_bf16_to_fp16_gpu(
+                            d_mapped_embed_bf16_, d_mtp_draft_toks_ + 1, cfg_.vocab_size, cfg_.hidden_size, d_x_, s);
+                        run_mtp_draft_devpos(d_mtp_chain_hid_, 3, d_draft_dists_ + 2, d_mtp_draft_toks_ + 2, s);
+                    }
+                    HIP_CHECK(hipMemcpyAsync(h_pinned_out_tok_, d_mtp_draft_toks_,
+                                             static_cast<size_t>(K_cap) * sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, s));
+                });
+                ++hip_graph_captures_;
+            }
         }
     }
     persistent_graphs_captured_ = true;
@@ -2676,6 +2747,11 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         }
 
         int spec_cooldown = 0;
+        float mtp_accept_ema = 0.72f;
+        int mtp_zero_streak = 0;
+        bool has_recovery_draft = false;
+        int32_t recovery_draft = -1;
+        bool was_recovery_spec = false;
 
         auto build_window = [&](const int32_t* batch_toks, int M,
                                 int32_t* w2, int32_t* w1, int32_t* w0) {
@@ -2706,8 +2782,128 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             const int rem = opts.max_new_tokens - static_cast<int>(res.tokens.size());
             const int V = static_cast<int>(pending_valid.size());
 
-            // Case 1: Commit >= 2 already-verified tokens in one parallel M=2..4 pass (ZERO rollback risk!)
+            // Case 1: Commit >= 2 already-verified tokens in one parallel M=2..4 pass (with optional 1-token speculative recovery!)
             if (V >= 2) {
+                const bool do_recovery = has_recovery_draft && (V < kMaxDecodeM) && (rem >= 2);
+                const int32_t rec_tok = recovery_draft;
+                has_recovery_draft = false;
+
+                if (do_recovery) {
+                    const int M = V + 1;
+                    int32_t rec_batch[4] = {0, 0, 0, 0};
+                    for (int i = 0; i < V; ++i) rec_batch[i] = pending_valid[i];
+                    rec_batch[V] = rec_tok;
+
+                    res.speculative_drafted += 1;
+                    spec_drafted_total_ += 1;
+
+                    int32_t w2[4], w1[4], w0[4];
+                    build_window(rec_batch, M, w2, w1, w0);
+                    load_embed_rows_to_pinned(w0, M);
+
+                    int rec_acc = 0;
+                    int32_t rec_next = 0;
+                    if (is_deterministic) {
+                        exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kArgmax, /*use_hip_graph=*/true);
+                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                        rec_acc = (h_pinned_out_tok_[V - 1] == rec_tok) ? 1 : 0;
+                        rec_next = h_pinned_out_tok_[V - 1 + rec_acc];
+                    } else {
+                        const int32_t cands_rec[2] = {pending_valid[V - 1], rec_tok};
+                        stage_sampling_meta(samp_ptr, rng_step, -1, 2, cands_rec, compute_stream_);
+                        exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kLogitsOnly, /*use_hip_graph=*/true);
+                        spec_verify_batch_fp16(
+                            d_logits_ + static_cast<size_t>(V - 1) * cfg_.vocab_size, 1,
+                            d_seen_mask_, cfg_.vocab_size, d_samp_meta_, d_draft_dists_ + 1,
+                            d_verify_res_, compute_stream_, d_samp_stage_vals_, d_samp_stage_ids_);
+                        HIP_CHECK(hipMemcpyAsync(h_pinned_verify_res_, d_verify_res_,
+                                                 sizeof(SpecVerifyResult), hipMemcpyDeviceToHost, compute_stream_));
+                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                        rec_acc = h_pinned_verify_res_->accepted;
+                        rec_next = h_pinned_verify_res_->next_token;
+                        rng_step += static_cast<uint64_t>(rec_acc + 1);
+                    }
+
+                    res.speculative_accepted += static_cast<size_t>(rec_acc);
+                    spec_accepted_total_ += static_cast<uint64_t>(rec_acc);
+                    mtp_accept_ema = 0.82f * mtp_accept_ema + 0.18f * static_cast<float>(rec_acc);
+                    if (rec_acc == 0) ++mtp_zero_streak;
+                    else mtp_zero_streak = 0;
+
+                    if (rec_acc == 1) {
+                        if (use_pen && d_seen_mask_ != nullptr) {
+                            sampling_mark_seen_token(d_seen_mask_, rec_tok, cfg_.vocab_size, compute_stream_);
+                        }
+                        mtp_sync_after_main(pos, M, compute_stream_, 0);
+                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                        pos += M;
+                        live_seq.insert(live_seq.end(), rec_batch, rec_batch + M);
+                        pending_valid.clear();
+                        was_recovery_spec = false;
+
+                        res.tokens.push_back(rec_tok);
+                        if (on_token) on_token(rec_tok);
+
+                        if (rec_next == opts.eos_id || rec_next == opts.im_end_id) {
+                            hit_stop_token = true;
+                            live_has_next = true;
+                            live_next = rec_next;
+                            break;
+                        }
+                        if (opts.should_abort && opts.should_abort()) {
+                            aborted = true;
+                            live_has_next = true;
+                            live_next = rec_next;
+                            break;
+                        }
+                        if (static_cast<int>(res.tokens.size()) < opts.max_new_tokens) {
+                            res.tokens.push_back(rec_next);
+                            if (on_token) on_token(rec_next);
+                            pending_valid.push_back(rec_next);
+                        } else {
+                            live_has_next = true;
+                            live_next = rec_next;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // Rejected recovery draft: restore clean pre-pos state and emit verified correction token!
+                    HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                             recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
+                    was_recovery_spec = true;
+                    if (rec_next == opts.eos_id || rec_next == opts.im_end_id) {
+                        const int M_flush = static_cast<int>(pending_valid.size());
+                        int32_t fw2[4], fw1[4], fw0[4];
+                        build_window(pending_valid.data(), M_flush, fw2, fw1, fw0);
+                        load_embed_rows_to_pinned(fw0, M_flush);
+                        exec_decode_batch_devpos(fw2, fw1, fw0, pos, M_flush, OutputHeadMode::kNone, /*use_hip_graph=*/true);
+                        mtp_sync_after_main(pos, M_flush, compute_stream_, 0);
+                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                        pos += M_flush;
+                        live_seq.insert(live_seq.end(), pending_valid.begin(), pending_valid.end());
+                        pending_valid.clear();
+
+                        hit_stop_token = true;
+                        live_has_next = true;
+                        live_next = rec_next;
+                        break;
+                    }
+                    if (opts.should_abort && opts.should_abort()) {
+                        aborted = true;
+                        break;
+                    }
+                    if (static_cast<int>(res.tokens.size()) < opts.max_new_tokens) {
+                        res.tokens.push_back(rec_next);
+                        if (on_token) on_token(rec_next);
+                        pending_valid.push_back(rec_next);
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+
+                was_recovery_spec = false;
                 const int M = std::min(V, kMaxDecodeM);
                 int32_t w2[4], w1[4], w0[4];
                 build_window(pending_valid.data(), M, w2, w1, w0);
@@ -2734,7 +2930,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kLogitsOnly, /*use_hip_graph=*/true);
                     sample_logits_devmeta_fp16(
                         d_logits_ + static_cast<size_t>(M - 1) * cfg_.vocab_size,
-                        d_seen_mask_, cfg_.vocab_size, d_samp_meta_, h_pinned_out_tok_, compute_stream_);
+                        d_seen_mask_, cfg_.vocab_size, d_samp_meta_, h_pinned_out_tok_, compute_stream_,
+                        d_samp_stage_vals_, d_samp_stage_ids_);
                     mtp_sync_after_main(pos, M, compute_stream_, 0);
                     HIP_CHECK(hipStreamSynchronize(compute_stream_));
                     v_new = h_pinned_out_tok_[0];
@@ -2788,7 +2985,18 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                                          recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
                 backup_done = true;
 
-                // Draft j = 0 at MTP KV slot (pos - 1): input (d_last_hidden_streams_, embed(t0)) -> d0
+                int target_k = mtp_adaptive_k_
+                    ? ((mtp_zero_streak >= 2 || mtp_accept_ema < 0.42f) ? 1 : (mtp_accept_ema >= 0.62f ? 3 : 2))
+                    : mtp_draft_target_k_;
+                target_k = std::max(1, std::min(target_k, max_k));
+
+                if (engram_ != nullptr) {
+                    int32_t t2 = (live_seq.size() >= 2) ? live_seq[live_seq.size() - 2] : cfg_.eos_token_id;
+                    int32_t t1 = !live_seq.empty() ? live_seq.back() : cfg_.eos_token_id;
+                    engram_->prewarm_window_async(&t2, &t1, &t0, 1);
+                }
+
+                // Draft j = 0 at MTP KV slot (pos - 1): input (d_last_hidden_streams_, embed(t0)) -> d0..d_{K-1}
                 const int32_t cands0[1] = {t0};
                 load_embed_row_to_pinned(t0);
                 wait_pinned_slot(0);
@@ -2802,48 +3010,76 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     embed_copy_pending_[0] = true;
                 }
                 ensure_persistent_graphs_captured();
-                graph_mtp_draft_devpos_[0].launch(compute_stream_);
-                HIP_CHECK(hipStreamSynchronize(compute_stream_));
 
-                const int32_t d0 = h_pinned_out_tok_[0];
-                if (d0 == opts.eos_id || d0 == opts.im_end_id) {
-                    mtp_already_synced_t0 = true;
-                    used_mtp = false;
-                } else {
-                    drafts[0] = d0;
-                    K = 1;
-                    if (mtp_draft_target_k_ >= 2 && max_k >= 2) {
-                        const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
-                        HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_,
-                                                 hid_bytes, hipMemcpyDeviceToDevice, compute_stream_));
-                        HIP_CHECK(hipMemcpyAsync(d_mtp_tail_after_d0_, d_mtp_idx_k_tail_,
-                                                 sizeof(QsaIndexerTailState),
-                                                 hipMemcpyDeviceToDevice, compute_stream_));
+                if (d_mapped_embed_bf16_ != nullptr && d_mtp_draft_toks_ != nullptr) {
+                    graph_mtp_chain_[target_k].launch(compute_stream_);
+                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+                    if (target_k >= 2) mtp_d1_ran = 1;
 
-                        const int32_t cands1[2] = {t0, d0};
-                        load_embed_row_to_pinned(d0);
-                        wait_pinned_slot(0);
-                        HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_[0],
-                                                 static_cast<size_t>(cfg_.hidden_size) * sizeof(__half),
-                                                 hipMemcpyHostToDevice, compute_stream_));
-                        stage_step_meta_and_pos(pos, 1, compute_stream_, 0, mtp_rope_shift_);
-                        stage_sampling_meta(samp_ptr, rng_step, -1, 2, cands1, compute_stream_);
-                        if (embed_copy_done_ev_[0]) {
-                            HIP_CHECK(hipEventRecord(embed_copy_done_ev_[0], compute_stream_));
-                            embed_copy_pending_[0] = true;
-                        }
-                        graph_mtp_draft_devpos_[1].launch(compute_stream_);
-                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
-
-                        const int32_t d1 = h_pinned_out_tok_[0];
-                        if (d1 == opts.eos_id || d1 == opts.im_end_id) {
+                    const int32_t d0 = h_pinned_out_tok_[0];
+                    if (d0 == opts.eos_id || d0 == opts.im_end_id) {
+                        if (mtp_d1_ran) {
                             HIP_CHECK(hipMemcpyAsync(d_mtp_idx_k_tail_, d_mtp_tail_after_d0_,
                                                      sizeof(QsaIndexerTailState),
                                                      hipMemcpyDeviceToDevice, compute_stream_));
-                        } else {
-                            drafts[1] = d1;
-                            K = 2;
-                            mtp_d1_ran = 1;
+                            mtp_d1_ran = 0;
+                        }
+                        mtp_already_synced_t0 = true;
+                        used_mtp = false;
+                    } else {
+                        drafts[0] = d0;
+                        K = 1;
+                        for (int j = 1; j < target_k; ++j) {
+                            const int32_t dj = h_pinned_out_tok_[j];
+                            if (dj == opts.eos_id || dj == opts.im_end_id) break;
+                            drafts[j] = dj;
+                            K = j + 1;
+                        }
+                    }
+                } else {
+                    graph_mtp_draft_devpos_[0].launch(compute_stream_);
+                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+
+                    const int32_t d0 = h_pinned_out_tok_[0];
+                    if (d0 == opts.eos_id || d0 == opts.im_end_id) {
+                        mtp_already_synced_t0 = true;
+                        used_mtp = false;
+                    } else {
+                        drafts[0] = d0;
+                        K = 1;
+                        if (target_k >= 2) {
+                            const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
+                            HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_,
+                                                     hid_bytes, hipMemcpyDeviceToDevice, compute_stream_));
+                            HIP_CHECK(hipMemcpyAsync(d_mtp_tail_after_d0_, d_mtp_idx_k_tail_,
+                                                     sizeof(QsaIndexerTailState),
+                                                     hipMemcpyDeviceToDevice, compute_stream_));
+
+                            const int32_t cands1[2] = {t0, d0};
+                            load_embed_row_to_pinned(d0);
+                            wait_pinned_slot(0);
+                            HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_[0],
+                                                     static_cast<size_t>(cfg_.hidden_size) * sizeof(__half),
+                                                     hipMemcpyHostToDevice, compute_stream_));
+                            stage_step_meta_and_pos(pos, 1, compute_stream_, 0, mtp_rope_shift_);
+                            stage_sampling_meta(samp_ptr, rng_step, -1, 2, cands1, compute_stream_);
+                            if (embed_copy_done_ev_[0]) {
+                                HIP_CHECK(hipEventRecord(embed_copy_done_ev_[0], compute_stream_));
+                                embed_copy_pending_[0] = true;
+                            }
+                            graph_mtp_draft_devpos_[1].launch(compute_stream_);
+                            HIP_CHECK(hipStreamSynchronize(compute_stream_));
+
+                            const int32_t d1 = h_pinned_out_tok_[0];
+                            if (d1 == opts.eos_id || d1 == opts.im_end_id) {
+                                HIP_CHECK(hipMemcpyAsync(d_mtp_idx_k_tail_, d_mtp_tail_after_d0_,
+                                                         sizeof(QsaIndexerTailState),
+                                                         hipMemcpyDeviceToDevice, compute_stream_));
+                            } else {
+                                drafts[1] = d1;
+                                K = 2;
+                                mtp_d1_ran = 1;
+                            }
                         }
                     }
                 }
@@ -2930,7 +3166,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 stage_sampling_meta(samp_ptr, rng_step, -1, M, cand_batch, compute_stream_);
                 exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kLogitsOnly, /*use_hip_graph=*/true);
                 spec_verify_batch_fp16(d_logits_, K, d_seen_mask_, cfg_.vocab_size,
-                                       d_samp_meta_, d_draft_dists_, d_verify_res_, compute_stream_);
+                                       d_samp_meta_, d_draft_dists_, d_verify_res_, compute_stream_,
+                                       d_samp_stage_vals_, d_samp_stage_ids_);
                 HIP_CHECK(hipMemcpyAsync(h_pinned_verify_res_, d_verify_res_,
                                          sizeof(SpecVerifyResult), hipMemcpyDeviceToHost, compute_stream_));
                 HIP_CHECK(hipStreamSynchronize(compute_stream_));
@@ -2942,6 +3179,13 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             res.speculative_accepted += static_cast<size_t>(accepted);
             spec_accepted_total_ += static_cast<uint64_t>(accepted);
             spec_cooldown = (accepted == 0) ? 3 : 0;
+            if (used_mtp && K > 0) {
+                const float inst_rate = static_cast<float>(accepted) / static_cast<float>(K);
+                mtp_accept_ema = 0.82f * mtp_accept_ema + 0.18f * inst_rate;
+                mtp_zero_streak = (accepted == 0) ? (mtp_zero_streak + 1) : 0;
+            } else if (accepted > 0) {
+                mtp_zero_streak = 0;
+            }
 
             if (accepted == K) {
                 // 100% draft acceptance -> ZERO rollback, all M tokens committed at once!
@@ -3010,10 +3254,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     break;
                 }
             } else {
-                // Partial / zero accept: restore clean recurrent state (~105 us D2D) & queue verified tokens!
-                HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
-                                         recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
-
+                // Partial / zero accept: queue verified tokens and optionally prepare 1-token recovery draft before rollback!
                 for (int j = 0; j < accepted; ++j) {
                     if (opts.should_abort && opts.should_abort()) {
                         aborted = true;
@@ -3023,10 +3264,16 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     if (on_token) on_token(drafts[j]);
                     pending_valid.push_back(drafts[j]);
                 }
-                if (aborted) break;
+                if (aborted) {
+                    HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                             recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
+                    break;
+                }
 
                 const int32_t corr = next_verified;
                 if (corr == opts.eos_id || corr == opts.im_end_id) {
+                    HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                             recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
                     // Flush pending_valid (1..3 tokens, no head needed) so Tier 0 GPU state is 100% up-to-date!
                     const int M_flush = static_cast<int>(pending_valid.size());
                     int32_t fw2[4], fw1[4], fw0[4];
@@ -3045,6 +3292,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     break;
                 }
                 if (opts.should_abort && opts.should_abort()) {
+                    HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                             recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
                     aborted = true;
                     break;
                 }
@@ -3054,8 +3303,63 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     if (on_token) on_token(corr);
                     pending_valid.push_back(corr);
                 } else {
+                    HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                             recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
                     break;
                 }
+
+                const int V_after = static_cast<int>(pending_valid.size());
+                const int rem_after = opts.max_new_tokens - static_cast<int>(res.tokens.size());
+                const bool want_recovery = mtp_case1_recovery_ && used_mtp && has_mtp_layer_ && has_mtp_fc_ &&
+                                           !was_recovery_spec && (accepted <= 1) &&
+                                           (V_after >= 2 && V_after < kMaxDecodeM) && (rem_after >= 2) &&
+                                           (mtp_accept_ema >= 0.65f);
+                if (want_recovery) {
+                    const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
+                    HIP_CHECK(hipMemcpyAsync(
+                        d_mtp_chain_hid_,
+                        reinterpret_cast<const uint8_t*>(d_streams_) + static_cast<size_t>(accepted) * hid_bytes,
+                        hid_bytes, hipMemcpyDeviceToDevice, compute_stream_));
+                    if (use_pen && d_seen_mask_ != nullptr) {
+                        sampling_mark_seen_batch(
+                            d_seen_mask_,
+                            pending_valid[0], (V_after > 1) ? pending_valid[1] : -1,
+                            (V_after > 2) ? pending_valid[2] : -1, -1,
+                            V_after, cfg_.vocab_size, compute_stream_);
+                    }
+                    if (mtp_d1_ran) {
+                        HIP_CHECK(hipMemcpyAsync(d_mtp_idx_k_tail_, d_mtp_tail_after_d0_,
+                                                 sizeof(QsaIndexerTailState),
+                                                 hipMemcpyDeviceToDevice, compute_stream_));
+                    }
+                    if (accepted == 1) {
+                        mtp_kv_only_forward(d_streams_, d_x_ + cfg_.hidden_size, pos, 1, 0, compute_stream_);
+                    }
+                    load_embed_row_to_pinned(corr);
+                    wait_pinned_slot(0);
+                    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_[0],
+                                             static_cast<size_t>(cfg_.hidden_size) * sizeof(__half),
+                                             hipMemcpyHostToDevice, compute_stream_));
+                    stage_step_meta_and_pos(pos + accepted, 1, compute_stream_, 0, mtp_rope_shift_);
+                    stage_sampling_meta(samp_ptr, rng_step, -1, 0, nullptr, compute_stream_);
+                    if (embed_copy_done_ev_[0]) {
+                        HIP_CHECK(hipEventRecord(embed_copy_done_ev_[0], compute_stream_));
+                        embed_copy_pending_[0] = true;
+                    }
+                    ensure_persistent_graphs_captured();
+                    graph_mtp_draft_devpos_[1].launch(compute_stream_);
+                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+
+                    const int32_t d_extra = h_pinned_out_tok_[0];
+                    if (d_extra != opts.eos_id && d_extra != opts.im_end_id) {
+                        has_recovery_draft = true;
+                        recovery_draft = d_extra;
+                    }
+                }
+
+                // Restore clean pre-pos recurrent state (~105 us D2D)
+                HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
+                                         recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
             }
         }
 

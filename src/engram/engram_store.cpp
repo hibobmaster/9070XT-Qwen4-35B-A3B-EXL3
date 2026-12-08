@@ -591,6 +591,7 @@ void TieredEngramStore::sum_rows_avx2_f16c(
 }
 
 void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16) {
+    wait_prefetch_submitted();
     const uint16_t* row_ptrs[kMaxHeads];
     UringBatchReader::ReadReq miss_reqs[kMaxHeads];
     int n_miss = 0;
@@ -640,13 +641,10 @@ void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, 
     }
 }
 
-void TieredEngramStore::gather_batch_to_host(
+void TieredEngramStore::populate_batch_slots(
     const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
-    int M, __half* dst_fp16)
+    int M, bool count_in_stats, bool record_ptrs)
 {
-    if (M <= 0) return;
-    if (M > kMaxBatchM) M = kMaxBatchM;
-
     int n_miss = 0;
 
     if (++cur_epoch_ == 0) {
@@ -665,23 +663,27 @@ void TieredEngramStore::gather_batch_to_host(
         int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
         hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
         for (int i = 0; i < cnt_m; ++i) {
-            ++stats_.lookups;
+            if (count_in_stats) ++stats_.lookups;
             const uint64_t row_id = rows_m[i];
             const uint64_t page_key = row_id / entries_per_page;
             const size_t byte_off = (row_id % entries_per_page) * entry_bytes;
             uint32_t slot = key_to_slot_.find(page_key);
             if (slot != FlatKeyMap::kNotFound) {
-                ++stats_.cache_hits;
+                if (count_in_stats) ++stats_.cache_hits;
                 if (slot_freq_[slot] < 3) ++slot_freq_[slot];
                 slot_epoch_[slot] = cur_epoch_;
-                ptrs_m[i] = reinterpret_cast<const uint16_t*>(
-                    cache_slab_ + static_cast<size_t>(slot) * row_bytes_ + byte_off);
+                if (record_ptrs) {
+                    ptrs_m[i] = reinterpret_cast<const uint16_t*>(
+                        cache_slab_ + static_cast<size_t>(slot) * row_bytes_ + byte_off);
+                }
             } else {
                 // Inserting immediately into key_to_slot_ automatically deduplicates
                 // identical 4 KiB page misses across all heads and all M tokens!
                 uint32_t new_slot = allocate_slot_s3fifo(page_key);
                 uint8_t* dst_slot = cache_slab_ + static_cast<size_t>(new_slot) * row_bytes_;
-                ptrs_m[i] = reinterpret_cast<const uint16_t*>(dst_slot + byte_off);
+                if (record_ptrs) {
+                    ptrs_m[i] = reinterpret_cast<const uint16_t*>(dst_slot + byte_off);
+                }
                 scratch_miss_reqs_[static_cast<size_t>(n_miss++)] = {
                     page_key * row_bytes_, dst_slot, static_cast<uint32_t>(row_bytes_)
                 };
@@ -696,6 +698,15 @@ void TieredEngramStore::gather_batch_to_host(
         stats_.nvme_reads += static_cast<uint64_t>(n_miss);
         stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
+}
+
+void TieredEngramStore::gather_batch_to_host_impl(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, __half* dst_fp16)
+{
+    if (M <= 0) return;
+    if (M > kMaxBatchM) M = kMaxBatchM;
+    populate_batch_slots(tok_m2, tok_m1, tok_cur, M, /*count_in_stats=*/true, /*record_ptrs=*/true);
 
     for (int m = 0; m < M; ++m) {
         const uint16_t* const* ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
@@ -710,11 +721,28 @@ void TieredEngramStore::gather_batch_to_host(
     }
 }
 
+void TieredEngramStore::prewarm_batch_to_cache(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur, int M)
+{
+    if (M <= 0) return;
+    if (M > kMaxBatchM) M = kMaxBatchM;
+    populate_batch_slots(tok_m2, tok_m1, tok_cur, M, /*count_in_stats=*/false, /*record_ptrs=*/false);
+}
+
+void TieredEngramStore::gather_batch_to_host(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, __half* dst_fp16)
+{
+    wait_prefetch_submitted();
+    gather_batch_to_host_impl(tok_m2, tok_m1, tok_cur, M, dst_fp16);
+}
+
 bool TieredEngramStore::try_stage_cached_batch(
     const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
     int M, __half* d_gpu_dst, hipStream_t compute_stream)
 {
     if (M <= 0 || M > kMaxBatchM) return false;
+    wait_prefetch_submitted();
 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
@@ -788,6 +816,7 @@ bool TieredEngramStore::try_stage_cached_batch(
 
 void TieredEngramStore::prewarm_sequence(const int32_t* tokens, size_t len, bool count_in_stats) {
     if (!tokens || len == 0) return;
+    wait_prefetch_submitted();
 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
@@ -878,6 +907,28 @@ void TieredEngramStore::prefetch_batch_async(
     job_gpu_dst_ = d_gpu_dst;
     job_stream_ = dma_stream;
     job_event_ = ready_event;
+    job_prewarm_only_ = false;
+    has_job_ = true;
+    job_done_ = false;
+    lk.unlock();
+    cv_req_.notify_one();
+}
+
+void TieredEngramStore::prewarm_window_async(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur, int M)
+{
+    if (M <= 0) return;
+    if (M > kMaxBatchM) M = kMaxBatchM;
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&] { return job_done_; });
+    job_M_ = M;
+    std::memcpy(job_t2_.data(), tok_m2, static_cast<size_t>(M) * sizeof(int32_t));
+    std::memcpy(job_t1_.data(), tok_m1, static_cast<size_t>(M) * sizeof(int32_t));
+    std::memcpy(job_t0_.data(), tok_cur, static_cast<size_t>(M) * sizeof(int32_t));
+    job_gpu_dst_ = nullptr;
+    job_stream_ = nullptr;
+    job_event_ = nullptr;
+    job_prewarm_only_ = true;
     has_job_ = true;
     job_done_ = false;
     lk.unlock();
@@ -899,6 +950,7 @@ void TieredEngramStore::worker_loop() {
         __half* dst = nullptr;
         hipStream_t stream = nullptr;
         hipEvent_t ev = nullptr;
+        bool prewarm_only = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_req_.wait(lk, [&] { return stop_ || has_job_; });
@@ -910,15 +962,20 @@ void TieredEngramStore::worker_loop() {
             dst = job_gpu_dst_;
             stream = job_stream_;
             ev = job_event_;
+            prewarm_only = job_prewarm_only_;
             has_job_ = false;
         }
 
-        gather_batch_to_host(t2.data(), t1.data(), t0.data(), M, pinned_out_);
+        if (prewarm_only) {
+            prewarm_batch_to_cache(t2.data(), t1.data(), t0.data(), M);
+        } else {
+            gather_batch_to_host_impl(t2.data(), t1.data(), t0.data(), M, pinned_out_);
 
-        // Async 4 KiB..1 MiB DMA over PCIe 5.0 x16 + signal Layer 1 PLE event
-        HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, static_cast<size_t>(M) * out_vec_bytes_,
-                                 hipMemcpyHostToDevice, stream));
-        if (ev) HIP_CHECK(hipEventRecord(ev, stream));
+            // Async 4 KiB..1 MiB DMA over PCIe 5.0 x16 + signal Layer 1 PLE event
+            HIP_CHECK(hipMemcpyAsync(dst, pinned_out_, static_cast<size_t>(M) * out_vec_bytes_,
+                                     hipMemcpyHostToDevice, stream));
+            if (ev) HIP_CHECK(hipEventRecord(ev, stream));
+        }
 
         {
             std::lock_guard<std::mutex> lk(mu_);

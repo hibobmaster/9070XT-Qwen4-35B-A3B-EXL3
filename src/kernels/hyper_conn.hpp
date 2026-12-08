@@ -6,6 +6,9 @@
 
 namespace qwen4 {
 
+struct QsaStepMeta;
+struct SamplingStepMeta;
+
 // Row-wise RMSNorm: out[m, d] = (in[m, d] / sqrt(mean(in[m]^2) + eps)) * weight[d]
 // Supports arbitrary D up to 4096 (multiples of 4).
 void rmsnorm_fp16(
@@ -245,6 +248,26 @@ void ple_qwen4_fuse_fp16(
     int hc_count,
     int D,
     float eps = 1e-6f,
+    hipStream_t stream = nullptr);
+
+// Zero-sync GPU gather + BF16->FP16 conversion from mapped host pinned embed_tokens table.
+void embed_gather_bf16_to_fp16_gpu(
+    const uint16_t* d_embed_bf16,  // [vocab_size, D] mapped pinned host table
+    const int32_t* d_tok_id,       // [1] device token ID
+    int vocab_size,
+    int D,
+    __half* d_out_fp16,            // [D]
+    hipStream_t stream = nullptr);
+
+// Advance GPU QsaStepMeta, 3D pos_ids, and SamplingStepMeta transient cand_tokens between
+// chained MTP draft steps inside a single fused HIP Graph.
+void mtp_chain_prep_next_step_gpu(
+    QsaStepMeta* d_step_meta,
+    int32_t* d_pos_ids,            // [3]
+    SamplingStepMeta* d_samp_meta,
+    const int32_t* d_prev_tok,     // [1]
+    int next_j,
+    int block_budget,
     hipStream_t stream = nullptr);
 
 }  // namespace qwen4

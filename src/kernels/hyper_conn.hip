@@ -1,4 +1,6 @@
 #include "kernels/hyper_conn.hpp"
+#include "kernels/qsa_attention.hpp"
+#include "kernels/sampling.hpp"
 #include "core/hip_utils.hpp"
 
 #include <cmath>
@@ -2044,6 +2046,95 @@ void ple_qwen4_fuse_fp16(
         d_streams, d_key, d_value, d_norm_query_w,
         d_norm_key_w, d_norm_conv_w, d_conv_weight, d_conv_state,
         M, hc_count, D, eps);
+    HIP_CHECK(hipGetLastError());
+}
+
+namespace {
+
+__global__ __launch_bounds__(256)
+void embed_gather_bf16_to_fp16_kernel(
+    const uint16_t* __restrict__ embed_bf16,
+    const int32_t* __restrict__ tok_id_ptr,
+    int vocab_size,
+    int D,
+    __half* __restrict__ out_fp16)
+{
+    int32_t tok = *tok_id_ptr;
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+    const uint16_t* src = embed_bf16 + static_cast<size_t>(tok) * D;
+    for (int i = threadIdx.x * 2; i + 1 < D; i += blockDim.x * 2) {
+        const uint32_t pair = *reinterpret_cast<const uint32_t*>(src + i);
+        const float f0 = __uint_as_float((pair & 0xFFFFu) << 16);
+        const float f1 = __uint_as_float(pair & 0xFFFF0000u);
+        *reinterpret_cast<__half2*>(out_fp16 + i) = __floats2half2_rn(f0, f1);
+    }
+    if ((D & 1) != 0 && threadIdx.x == 0) {
+        const float fl = __uint_as_float(static_cast<uint32_t>(src[D - 1]) << 16);
+        out_fp16[D - 1] = __float2half_rn(fl);
+    }
+}
+
+__global__ __launch_bounds__(32)
+void mtp_chain_prep_next_step_kernel(
+    QsaStepMeta* __restrict__ step_meta,
+    int32_t* __restrict__ pos_ids,
+    SamplingStepMeta* __restrict__ samp_meta,
+    const int32_t* __restrict__ prev_tok_ptr,
+    int next_j,
+    int block_budget)
+{
+    if (threadIdx.x != 0) return;
+    if (step_meta != nullptr) {
+        const int next_pos = step_meta->start_pos + 1;
+        const int next_seq_len = next_pos + 1;
+        const int comp_groups = next_seq_len >> 2;
+        const bool has_tail = ((next_seq_len & 3) != 0);
+        const int num_sel = min(comp_groups, block_budget) + (has_tail ? 1 : 0);
+        step_meta->start_pos       = next_pos;
+        step_meta->start_seq_len   = next_seq_len;
+        step_meta->complete_groups = comp_groups;
+        step_meta->num_selected    = num_sel;
+    }
+    if (pos_ids != nullptr) {
+        pos_ids[0] += 1;
+        pos_ids[1] += 1;
+        pos_ids[2] += 1;
+    }
+    if (samp_meta != nullptr && prev_tok_ptr != nullptr && next_j >= 0 && next_j < 4) {
+        samp_meta->cand_tokens[next_j] = *prev_tok_ptr;
+        if (samp_meta->num_cand_tokens < next_j + 1) {
+            samp_meta->num_cand_tokens = next_j + 1;
+        }
+    }
+}
+
+}  // namespace
+
+void embed_gather_bf16_to_fp16_gpu(
+    const uint16_t* d_embed_bf16,
+    const int32_t* d_tok_id,
+    int vocab_size,
+    int D,
+    __half* d_out_fp16,
+    hipStream_t stream)
+{
+    if (!d_embed_bf16 || !d_tok_id || !d_out_fp16 || D <= 0) return;
+    embed_gather_bf16_to_fp16_kernel<<<dim3(1), dim3(256), 0, stream>>>(
+        d_embed_bf16, d_tok_id, vocab_size, D, d_out_fp16);
+    HIP_CHECK(hipGetLastError());
+}
+
+void mtp_chain_prep_next_step_gpu(
+    QsaStepMeta* d_step_meta,
+    int32_t* d_pos_ids,
+    SamplingStepMeta* d_samp_meta,
+    const int32_t* d_prev_tok,
+    int next_j,
+    int block_budget,
+    hipStream_t stream)
+{
+    mtp_chain_prep_next_step_kernel<<<dim3(1), dim3(32), 0, stream>>>(
+        d_step_meta, d_pos_ids, d_samp_meta, d_prev_tok, next_j, block_budget);
     HIP_CHECK(hipGetLastError());
 }
 

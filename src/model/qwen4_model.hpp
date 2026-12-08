@@ -314,7 +314,7 @@ private:
                              int mtp_start_pos, int mtp_M, int slot, hipStream_t stream);
     void mtp_sync_after_main(int main_start_pos, int M, hipStream_t stream, int slot = 0);
     void run_mtp_draft_devpos(const __half* d_hid_src, int cand_offset,
-                              SpecDraftDist* d_out_draft, hipStream_t stream);
+                              SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream);
     void allocate_runtime_buffers();
     void free_all();
 
@@ -323,6 +323,8 @@ private:
     std::unique_ptr<TieredEngramStore> owned_engram_;
     std::unique_ptr<SafetensorsRepo> owned_repo_;
     const uint16_t* host_embed_bf16_ = nullptr;  // zero-copy mmap [vocab_size, 2048] BF16
+    uint16_t* h_mapped_embed_bf16_ = nullptr;    // hipHostMallocMapped [vocab_size, 2048] BF16
+    uint16_t* d_mapped_embed_bf16_ = nullptr;    // GPU-accessible device pointer to mapped embed
 
     HybridPrefixCache prefix_cache_;
     bool page_table_is_identity_ = true;
@@ -347,6 +349,7 @@ private:
     HipGraphRunner graph_verify_m4_;         // benchmark_mtp_decode fixed-pos graph
     HipGraphRunner graph_mtp_draft_;         // benchmark_mtp_decode 1 x mtp.layers.0 + lm_head
     HipGraphRunner graph_mtp_draft_devpos_[2];  // devpos MTP draft graphs (j=0: d_last_hidden_streams_, j=1: d_mtp_chain_hid_)
+    HipGraphRunner graph_mtp_chain_[4];         // fused K=1..3 chained MTP draft graphs (indices 1..3)
     HipGraphRunner graph_mtp_kv_sync_m1_;       // M=1 devpos MTP KV-only sync graph (12 kernels -> 1 launch)
     bool prefill_graph_full_captured_[5]  = {false, false, false, false, false};  // buckets: M = {32, 64, 128, 256, 512}
     bool prefill_graph_split_captured_[5] = {false, false, false, false, false};
@@ -368,7 +371,10 @@ private:
     bool has_mtp_hc_mixer_ = false;
     bool has_mtp_fc_ = false;
     int mtp_rope_shift_ = 0;                 // 0 or 1: RoPE pos offset for mtp.layers.0
-    int mtp_draft_target_k_ = 1;             // tuned 1 or 2 neural draft steps
+    int mtp_draft_target_k_ = 2;             // tuned 1..3 neural draft steps when adaptive is off
+    bool mtp_adaptive_k_ = true;             // confidence-gated adaptive K (1..3)
+    bool mtp_case1_recovery_ = true;         // speculative recovery on Case 1 flush after rejection
+    int32_t* d_mtp_draft_toks_ = nullptr;    // [3] device buffer for fused chained draft tokens
     const __half* mtp_pre_fc_norm_emb_ = nullptr;
     const __half* mtp_pre_fc_norm_hid_ = nullptr;
     const __half* mtp_fc_emb_ = nullptr;
@@ -432,6 +438,8 @@ private:
     // Sampling scratch + pinned host staging buffers
     float* d_argmax_vals_ = nullptr;
     int32_t* d_argmax_ids_ = nullptr;
+    float* d_samp_stage_vals_ = nullptr;
+    int32_t* d_samp_stage_ids_ = nullptr;
     uint8_t* d_seen_mask_ = nullptr;
     SamplingStepMeta* d_samp_meta_ = nullptr;
     SamplingStepMeta* h_pinned_samp_meta_ = nullptr;

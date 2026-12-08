@@ -200,6 +200,9 @@ public:
     // Pre-warm S3-FIFO RAM cache with deduplicated 4 KiB pages for a token stream in bulk io_uring batches.
     void prewarm_sequence(const int32_t* tokens, size_t len, bool count_in_stats = false);
 
+    // Non-blocking background prewarm of S3-FIFO RAM cache for M token windows (no H2D DMA/event).
+    void prewarm_window_async(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur, int M);
+
     // Kick off asynchronous single-token prefetch + AVX2/F16C gather + PCIe 5.0 DMA to d_gpu_dst [2048] FP16.
     // Call at t=0 (before Layer 0) so data arrives before Layer 1 PLE!
     void prefetch_async(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
@@ -217,6 +220,11 @@ public:
 
 private:
     void worker_loop();
+    void gather_batch_to_host_impl(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+                                   int M, __half* dst_fp16);
+    void populate_batch_slots(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+                              int M, bool count_in_stats, bool record_ptrs);
+    void prewarm_batch_to_cache(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur, int M);
     void push_ghost(uint64_t key);
     void evict_small();
     void evict_main();
@@ -267,6 +275,7 @@ private:
     bool stop_ = false;
     bool has_job_ = false;
     bool job_done_ = true;
+    bool job_prewarm_only_ = false;
 
     int job_M_ = 1;
     std::vector<int32_t> job_t2_;

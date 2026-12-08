@@ -503,6 +503,8 @@ bool test_devmeta_and_spec_verify() {
     __half* d_logits = nullptr;
     float* d_bvals = nullptr;
     int32_t* d_bids = nullptr;
+    float* d_svals = nullptr;
+    int32_t* d_sids = nullptr;
     uint8_t* d_seen = nullptr;
     SamplingStepMeta* d_meta = nullptr;
     SpecDraftDist* d_drafts = nullptr;
@@ -512,6 +514,8 @@ bool test_devmeta_and_spec_verify() {
     HIP_CHECK(hipMalloc(&d_logits, static_cast<size_t>(4) * V * sizeof(__half)));
     HIP_CHECK(hipMalloc(&d_bvals, 256 * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_bids, 256 * sizeof(int32_t)));
+    HIP_CHECK(hipMalloc(&d_svals, static_cast<size_t>(4) * kSampleStageBlocks * kSampleStageMaxK * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_sids, static_cast<size_t>(4) * kSampleStageBlocks * kSampleStageMaxK * sizeof(int32_t)));
     HIP_CHECK(hipMalloc(&d_seen, V));
     HIP_CHECK(hipMalloc(&d_meta, sizeof(SamplingStepMeta)));
     HIP_CHECK(hipMalloc(&d_drafts, 3 * sizeof(SpecDraftDist)));
@@ -560,10 +564,15 @@ bool test_devmeta_and_spec_verify() {
             sample_logits_devmeta_fp16(d_logits, d_seen, V, d_meta, d_out);
             HIP_CHECK(hipMemcpy(&tok_dev, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
             if (tok_ref != tok_dev) parity_ok = false;
+
+            int32_t tok_2s = -3;
+            sample_logits_devmeta_fp16(d_logits, d_seen, V, d_meta, d_out, nullptr, d_svals, d_sids);
+            HIP_CHECK(hipMemcpy(&tok_2s, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
+            if (tok_ref != tok_2s) parity_ok = false;
         }
     }
 
-    // Check suppress_token in devmeta
+    // Check suppress_token in devmeta (both 1-stage and 2-stage)
     {
         SamplingStepMeta meta;
         meta.temperature = 0.0f;
@@ -574,6 +583,37 @@ bool test_devmeta_and_spec_verify() {
         sample_logits_devmeta_fp16(d_logits, d_seen, V, d_meta, d_out);
         HIP_CHECK(hipMemcpy(&tok_sup, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
         if (tok_sup != 9999) parity_ok = false;
+
+        int32_t tok_sup_2s = -1;
+        sample_logits_devmeta_fp16(d_logits, d_seen, V, d_meta, d_out, nullptr, d_svals, d_sids);
+        HIP_CHECK(hipMemcpy(&tok_sup_2s, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
+        if (tok_sup_2s != 9999) parity_ok = false;
+    }
+
+    // Small-vocab sparse-block edge check for 2-stage sampling (V_small < kSampleStageBlocks)
+    {
+        constexpr int V_small = 100;
+        SamplingStepMeta meta;
+        meta.temperature = 0.0f;
+        HIP_CHECK(hipMemcpy(d_meta, &meta, sizeof(meta), hipMemcpyHostToDevice));
+        int32_t tok_small_ref = -1, tok_small_2s = -2;
+        sample_logits_devmeta_fp16(d_logits, d_seen, V_small, d_meta, d_out);
+        HIP_CHECK(hipMemcpy(&tok_small_ref, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
+        sample_logits_devmeta_fp16(d_logits, d_seen, V_small, d_meta, d_out, nullptr, d_svals, d_sids);
+        HIP_CHECK(hipMemcpy(&tok_small_2s, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
+        if (tok_small_ref != tok_small_2s) parity_ok = false;
+
+        meta.temperature = 0.8f;
+        meta.top_k = 20;
+        meta.top_p = 0.9f;
+        meta.seed = 42ULL;
+        meta.rng_salt = 3ULL;
+        HIP_CHECK(hipMemcpy(d_meta, &meta, sizeof(meta), hipMemcpyHostToDevice));
+        sample_logits_devmeta_fp16(d_logits, d_seen, V_small, d_meta, d_out);
+        HIP_CHECK(hipMemcpy(&tok_small_ref, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
+        sample_logits_devmeta_fp16(d_logits, d_seen, V_small, d_meta, d_out, nullptr, d_svals, d_sids);
+        HIP_CHECK(hipMemcpy(&tok_small_2s, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
+        if (tok_small_ref != tok_small_2s) parity_ok = false;
     }
 
     // 2. Transient penalty + spec_verify_batch_fp16 greedy parity (K=3)
@@ -603,6 +643,10 @@ bool test_devmeta_and_spec_verify() {
         SpecVerifyResult hr;
         HIP_CHECK(hipMemcpy(&hr, d_res, sizeof(hr), hipMemcpyDeviceToHost));
         // Draft 0 (9999) matches row 0 (9999), Draft 1 (101) matches row 1 (101), Draft 2 (777) rejects against row 2 (102)
+        if (hr.accepted != 2 || hr.next_token != 102) parity_ok = false;
+
+        spec_verify_batch_fp16(d_logits, 3, d_seen, V, d_meta, d_drafts, d_res, nullptr, d_svals, d_sids);
+        HIP_CHECK(hipMemcpy(&hr, d_res, sizeof(hr), hipMemcpyDeviceToHost));
         if (hr.accepted != 2 || hr.next_token != 102) parity_ok = false;
     }
 
@@ -642,9 +686,11 @@ bool test_devmeta_and_spec_verify() {
             dm.seed = 123456ULL;
             dm.rng_salt = static_cast<uint64_t>(s) * 7ULL;
             HIP_CHECK(hipMemcpy(d_meta, &dm, sizeof(dm), hipMemcpyHostToDevice));
-            sample_and_export_draft_dist_fp16(d_logits + V, d_seen, V, d_meta, 0, d_drafts, d_out);
+            sample_and_export_draft_dist_fp16(d_logits + V, d_seen, V, d_meta, 0, d_drafts, d_out,
+                                              nullptr, d_svals, d_sids);
 
-            spec_verify_batch_fp16(d_logits, 1, d_seen, V, d_meta, d_drafts, d_res);
+            spec_verify_batch_fp16(d_logits, 1, d_seen, V, d_meta, d_drafts, d_res,
+                                   nullptr, d_svals, d_sids);
             SpecVerifyResult hr;
             HIP_CHECK(hipMemcpy(&hr, d_res, sizeof(hr), hipMemcpyDeviceToHost));
             // Sampled token at step 0 is draft_token if accepted==1, else next_token if accepted==0
@@ -664,6 +710,7 @@ bool test_devmeta_and_spec_verify() {
     }
 
     HIP_CHECK(hipFree(d_logits)); HIP_CHECK(hipFree(d_bvals)); HIP_CHECK(hipFree(d_bids));
+    HIP_CHECK(hipFree(d_svals));  HIP_CHECK(hipFree(d_sids));
     HIP_CHECK(hipFree(d_seen));   HIP_CHECK(hipFree(d_meta));  HIP_CHECK(hipFree(d_drafts));
     HIP_CHECK(hipFree(d_res));    HIP_CHECK(hipFree(d_out));
     return parity_ok && stoch_ok;
