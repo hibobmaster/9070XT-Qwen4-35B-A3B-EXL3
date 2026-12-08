@@ -226,6 +226,10 @@ void Qwen4VisionEncoder::init_synthetic(const Qwen4VisionConfig& cfg) {
     owned_streamer_.reset();
     owned_repo_.reset();
     streamer_ = nullptr;
+    if (rocblas_handle_) {
+        (void)rocblas_destroy_handle(static_cast<rocblas_handle>(rocblas_handle_));
+        rocblas_handle_ = nullptr;
+    }
     cfg_ = cfg;
 }
 

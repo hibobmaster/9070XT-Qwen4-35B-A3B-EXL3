@@ -9,16 +9,26 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace qwen4 {
+
+struct ModelSpec {
+    std::string id;
+    std::string model_dir;
+    bool vision_enabled = true;
+};
 
 struct HttpServerConfig {
     std::string host = "127.0.0.1";
     int port = 8080;                     // 0 = bind ephemeral OS port (for tests)
     std::string model_name = "Qwen4-35B-A3B-EXL3-16GB";
+    std::vector<ModelSpec> models;       // Optional multi-model catalog (empty => single model_name)
     bool use_hip_graph = true;
     bool use_prefix_cache = true;
     bool use_batched_prefill = true;
@@ -41,6 +51,8 @@ struct ApiTelemetry {
     uint64_t completion_tokens_total = 0;
     double total_ttft_ms = 0.0;
     double total_decode_ms = 0.0;
+    uint64_t model_switches = 0;
+    double last_model_switch_ms = 0.0;
 };
 
 // High-performance multi-protocol HTTP/1.1 server:
@@ -69,6 +81,10 @@ public:
     // Stop accept loop and close listen socket (async-signal-safe).
     void stop();
 
+    using ModelSwitchFn = std::function<bool(const ModelSpec& target, std::string& err_out)>;
+    void set_model_switch_callback(ModelSwitchFn fn);
+    std::string active_model_id() const;
+
     int bound_port() const { return bound_port_; }
     ApiTelemetry telemetry() const;
     ConversationStore& conversation_store() { return conv_store_; }
@@ -79,10 +95,18 @@ private:
     int effective_max_context_tokens() const;
     int effective_max_output_tokens() const;
     Qwen4VisionEncoder* active_vision_encoder();
+    const ModelSpec* find_model(std::string_view id) const;
+    const ModelSpec* resolve_request_model(const std::string& requested,
+                                           std::string& out_model_id,
+                                           bool& out_not_found) const;
+    bool ensure_model_loaded_locked(const ModelSpec& target, std::string& err_out);
 
     Qwen4DecodeEngine& engine_;
     const BpeTokenizer& tokenizer_;
     HttpServerConfig cfg_;
+    std::vector<ModelSpec> models_;
+    std::string active_model_id_;
+    ModelSwitchFn model_switch_fn_;
     Qwen4VisionEncoder* vision_encoder_ = nullptr;
     std::unique_ptr<Qwen4VisionEncoder> fallback_vision_encoder_;
     ConversationStore conv_store_;

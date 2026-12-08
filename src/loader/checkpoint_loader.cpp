@@ -94,22 +94,23 @@ CheckpointInventory inspect_qwen4_checkpoint(const SafetensorsRepo& repo) {
 }
 
 OnDemandVisionStreamer::~OnDemandVisionStreamer() {
-    release_gpu();
-    if (h_pinned_) {
-        (void)hipHostFree(h_pinned_);
-        h_pinned_ = nullptr;
-    }
+    reset();
 }
 
-void OnDemandVisionStreamer::init_pinned_host(size_t bytes) {
+void OnDemandVisionStreamer::reset() {
     release_gpu();
     if (h_pinned_) {
         (void)hipHostFree(h_pinned_);
         h_pinned_ = nullptr;
     }
+    total_bytes_ = 0;
     slices_.clear();
     name_to_idx_.clear();
     weight_index_ = {};
+}
+
+void OnDemandVisionStreamer::init_pinned_host(size_t bytes) {
+    reset();
     total_bytes_ = bytes;
     HIP_CHECK(hipHostMalloc(&h_pinned_, total_bytes_, hipHostMallocDefault));
     std::memset(h_pinned_, 0x3C, total_bytes_);

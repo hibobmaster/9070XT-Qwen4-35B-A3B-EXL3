@@ -33,13 +33,15 @@ def format_qwen4_prompt(user_prompt: str, effort: str, extra_system: str = "") -
     )
 
 
-def call_server_stream(host: str, port: int, prompt: str, max_tokens: int, sampling: dict, timeout: int = 300):
+def call_server_stream(host: str, port: int, prompt: str, max_tokens: int, sampling: dict, timeout: int = 300, model: str = ""):
     payload_dict = {
         "prompt": prompt,
         "max_tokens": max_tokens,
         "stream": True,
         "use_prefix_cache": False,
     }
+    if model:
+        payload_dict["model"] = model
     payload_dict.update(sampling)
     body = json.dumps(payload_dict).encode("utf-8")
 
@@ -881,6 +883,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18080)
+    ap.add_argument("--model", default="", help="Optional model ID to request")
     ap.add_argument("--efforts", default="off,low,high,xhigh")
     ap.add_argument("--greedy", action="store_true", help="Use greedy decoding instead of official Qwen4 sampling")
     ap.add_argument("--seed", type=int, default=42)
@@ -941,7 +944,7 @@ def main():
 
             for ti, t in enumerate(tasks):
                 prompt = format_qwen4_prompt(t.prompt, eff, t.extra_system)
-                res = call_server_stream(args.host, args.port, prompt, max_tok, sampling_for_effort(eff, ti))
+                res = call_server_stream(args.host, args.port, prompt, max_tok, sampling_for_effort(eff, ti), model=args.model)
                 ans = extract_final_answer_text(res["full_text"], eff)
                 passed = bool(t.grader(ans))
                 trunc = (res["finish_reason"] == "length")

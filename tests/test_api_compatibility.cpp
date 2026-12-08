@@ -1439,6 +1439,185 @@ bool test_anthropic_messages_api(Qwen4DecodeEngine& eng, const BpeTokenizer& tok
     return g_failures == before;
 }
 
+bool test_multi_model_routing_and_hotswap(Qwen4DecodeEngine& eng, const BpeTokenizer& tok) {
+    const int before = g_failures;
+
+    HttpServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.model_name = "Qwen4-35B-A3B-EXL3-16GB";
+    scfg.models = {
+        {"Qwen4-35B-A3B-EXL3-16GB", "", true},
+        {"Cyber-Frost-35B-EXL3-16GB", "", true},
+    };
+    scfg.max_context_tokens = 2048;
+    scfg.max_output_tokens = 128;
+    scfg.synthetic_mode = true;
+
+    Qwen4VisionEncoder vis;
+    vis.init_synthetic();
+    TestServerGuard guard(eng, tok, scfg, &vis);
+
+    std::atomic<int> switch_calls{0};
+    std::atomic<bool> fail_next_switch{false};
+    std::vector<std::string> switch_targets;
+    std::mutex sw_mu;
+
+    guard.server.set_model_switch_callback([&](const ModelSpec& target, std::string& err_out) -> bool {
+        if (fail_next_switch.load(std::memory_order_relaxed)) {
+            err_out = "Simulated VRAM load failure";
+            return false;
+        }
+        ++switch_calls;
+        {
+            std::lock_guard<std::mutex> lk(sw_mu);
+            switch_targets.push_back(target.id);
+        }
+        eng.clear_prefix_cache();
+        eng.reset_ngram_draft_cache();
+        return true;
+    });
+
+    // 1. /v1/models, /models, /v1/models/{id}, /health
+    {
+        for (const char* mpath : {"/v1/models", "/models"}) {
+            auto mr = http_call(guard.port, "GET", mpath);
+            CHECK(mr.status == 200);
+            JsonValue mj;
+            CHECK(parse_json(mr.body, mj));
+            CHECK(mj.contains("data") && at(mj, "data").size() == 2);
+            CHECK(get_string(at(at(mj, "data"), 0), "id") == "Qwen4-35B-A3B-EXL3-16GB");
+            CHECK(get_string(at(at(mj, "data"), 1), "id") == "Cyber-Frost-35B-EXL3-16GB");
+        }
+        auto cf = http_call(guard.port, "GET", "/v1/models/Cyber-Frost-35B-EXL3-16GB");
+        CHECK(cf.status == 200);
+        JsonValue cfj;
+        CHECK(parse_json(cf.body, cfj));
+        CHECK(get_string(cfj, "id") == "Cyber-Frost-35B-EXL3-16GB");
+        CHECK(get_bool(at(cfj, "metadata"), "active") == false);
+
+        auto unk = http_call(guard.port, "GET", "/v1/models/does-not-exist");
+        CHECK(unk.status == 404);
+
+        auto hr = http_call(guard.port, "GET", "/health");
+        CHECK(hr.status == 200);
+        JsonValue hj;
+        CHECK(parse_json(hr.body, hj));
+        CHECK(get_string(hj, "active_model") == "Qwen4-35B-A3B-EXL3-16GB");
+        CHECK(get_int(hj, "models_count") == 2);
+    }
+
+    // 2. Request to active model triggers 0 switches
+    {
+        auto r = http_call(guard.port, "POST", "/v1/chat/completions",
+                           R"({"model":"Qwen4-35B-A3B-EXL3-16GB","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})");
+        CHECK(r.status == 200);
+        JsonValue rj;
+        CHECK(parse_json(r.body, rj));
+        CHECK(get_string(rj, "model") == "Qwen4-35B-A3B-EXL3-16GB");
+        CHECK(switch_calls.load() == 0);
+    }
+
+    // 3. Switch to Cyber-Frost via Chat Completions, then stay on it across Responses & Anthropic
+    {
+        auto r = http_call(guard.port, "POST", "/v1/chat/completions",
+                           R"({"model":"Cyber-Frost-35B-EXL3-16GB","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})");
+        CHECK(r.status == 200);
+        JsonValue rj;
+        CHECK(parse_json(r.body, rj));
+        CHECK(get_string(rj, "model") == "Cyber-Frost-35B-EXL3-16GB");
+        CHECK(switch_calls.load() == 1);
+
+        auto rr = http_call(guard.port, "POST", "/v1/responses",
+                            R"({"model":"Cyber-Frost-35B-EXL3-16GB","input":"hi","max_output_tokens":4})");
+        CHECK(rr.status == 200);
+        JsonValue rrj;
+        CHECK(parse_json(rr.body, rrj));
+        CHECK(get_string(rrj, "model") == "Cyber-Frost-35B-EXL3-16GB");
+        CHECK(switch_calls.load() == 1);  // no redundant swap
+
+        auto ar = http_call(guard.port, "POST", "/v1/messages",
+                            R"({"model":"Cyber-Frost-35B-EXL3-16GB","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})",
+                            {{"anthropic-version", "2023-06-01"}});
+        CHECK(ar.status == 200);
+        JsonValue arj;
+        CHECK(parse_json(ar.body, arj));
+        CHECK(get_string(arj, "model") == "Cyber-Frost-35B-EXL3-16GB");
+        CHECK(switch_calls.load() == 1);  // still 1!
+
+        auto hr = http_call(guard.port, "GET", "/health");
+        JsonValue hj;
+        CHECK(parse_json(hr.body, hj));
+        CHECK(get_string(hj, "active_model") == "Cyber-Frost-35B-EXL3-16GB");
+    }
+
+    // 4. Unknown model returns 404 across OpenAI and Anthropic routes
+    {
+        auto uo = http_call(guard.port, "POST", "/v1/chat/completions",
+                            R"({"model":"nonexistent-model","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})");
+        CHECK(uo.status == 404);
+        JsonValue uoj;
+        CHECK(parse_json(uo.body, uoj));
+        CHECK(get_string(at(uoj, "error"), "code") == "model_not_found");
+
+        auto ur = http_call(guard.port, "POST", "/v1/responses",
+                            R"({"model":"nonexistent-model","input":"hi","max_output_tokens":4})");
+        CHECK(ur.status == 404);
+
+        auto ua = http_call(guard.port, "POST", "/v1/messages",
+                            R"({"model":"nonexistent-model","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})",
+                            {{"anthropic-version", "2023-06-01"}});
+        CHECK(ua.status == 404);
+        JsonValue uaj;
+        CHECK(parse_json(ua.body, uaj));
+        CHECK(get_string(at(uaj, "error"), "type") == "not_found_error");
+    }
+
+    // 5. Failed switch returns HTTP 500 JSON (including streaming!) and preserves active_model
+    {
+        fail_next_switch.store(true, std::memory_order_relaxed);
+        auto f_stream = http_call(guard.port, "POST", "/v1/chat/completions",
+                                  R"({"model":"Qwen4-35B-A3B-EXL3-16GB","stream":true,"max_tokens":4,"messages":[{"role":"user","content":"hi"}]})");
+        CHECK(f_stream.status == 500);
+        JsonValue fsj;
+        CHECK(parse_json(f_stream.body, fsj));
+        CHECK(get_string(at(fsj, "error"), "code") == "model_switch_failed");
+
+        auto f_ant = http_call(guard.port, "POST", "/v1/messages",
+                               R"({"model":"Qwen4-35B-A3B-EXL3-16GB","stream":true,"max_tokens":4,"messages":[{"role":"user","content":"hi"}]})",
+                               {{"anthropic-version", "2023-06-01"}});
+        CHECK(f_ant.status == 500);
+        JsonValue faj;
+        CHECK(parse_json(f_ant.body, faj));
+        CHECK(get_string(at(faj, "error"), "type") == "api_error");
+
+        auto hr = http_call(guard.port, "GET", "/health");
+        JsonValue hj;
+        CHECK(parse_json(hr.body, hj));
+        CHECK(get_string(hj, "active_model") == "Cyber-Frost-35B-EXL3-16GB");
+
+        fail_next_switch.store(false, std::memory_order_relaxed);
+    }
+
+    // 6. Switch back to Qwen4 and check /v1/metrics model_switches == 2
+    {
+        auto back = http_call(guard.port, "POST", "/v1/chat/completions",
+                              R"({"model":"Qwen4-35B-A3B-EXL3-16GB","stream":true,"max_tokens":4,"messages":[{"role":"user","content":"hi"}]})");
+        CHECK(back.status == 200);
+        CHECK(switch_calls.load() == 2);
+
+        auto mr = http_call(guard.port, "GET", "/v1/metrics");
+        CHECK(mr.status == 200);
+        JsonValue mj;
+        CHECK(parse_json(mr.body, mj));
+        CHECK(get_string(at(mj, "engine"), "active_model") == "Qwen4-35B-A3B-EXL3-16GB");
+        CHECK(get_int(at(mj, "engine"), "model_switches") == 2);
+    }
+
+    std::printf("[TEST_MULTI_MODEL_HOTSWAP] %s\n", (g_failures == before) ? "PASS" : "FAIL");
+    return g_failures == before;
+}
+
 }  // namespace
 
 int main() {
@@ -1465,6 +1644,7 @@ int main() {
     ok &= test_openai_conversations_api(engine, tok);
     ok &= test_openai_responses_api(engine, tok);
     ok &= test_anthropic_messages_api(engine, tok);
+    ok &= test_multi_model_routing_and_hotswap(engine, tok);
 
     std::printf("--------------------------------------------------------------------------------\n");
     std::printf("API COMPATIBILITY SUITE: %s (failures=%d)\n",

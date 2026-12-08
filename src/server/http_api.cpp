@@ -520,6 +520,8 @@ struct HttpApiServer::VisionCacheImpl {
         return out;
     }
 
+    void clear() { entries_.clear(); }
+
 private:
     bool lookup(const Qwen4VisionEncoder* enc,
                 const std::array<uint8_t, 32>& sha,
@@ -1486,20 +1488,23 @@ std::string extractive_compact_summary(const std::vector<ConversationItem>& item
 }
 
 std::string build_model_card_json(const HttpServerConfig& cfg,
+                                  const ModelSpec& spec,
+                                  bool is_active,
                                   int ctx_win,
                                   int max_out,
                                   int64_t created_ts) {
     const int max_in = std::max(0, ctx_win - max_out);
+    const bool vis_on = cfg.vision_enabled && spec.vision_enabled;
 
     JsonValue mods = JsonValue::make_array();
     mods.push_back("text");
-    if (cfg.vision_enabled) mods.push_back("image");
+    if (vis_on) mods.push_back("image");
 
     JsonValue out_mods = JsonValue::make_array();
     out_mods.push_back("text");
 
     JsonValue arch = JsonValue::make_object();
-    arch.set("modality", cfg.vision_enabled ? "text+image->text" : "text->text");
+    arch.set("modality", vis_on ? "text+image->text" : "text->text");
     arch.set("input_modalities", mods);
     arch.set("output_modalities", out_mods);
 
@@ -1518,9 +1523,10 @@ std::string build_model_card_json(const HttpServerConfig& cfg,
     metadata.set("input_modalities", mods);
     metadata.set("output_modalities", out_mods);
     metadata.set("reasoning", true);
+    metadata.set("active", is_active);
 
     JsonValue caps = JsonValue::make_object();
-    caps.set("vision", cfg.vision_enabled);
+    caps.set("vision", vis_on);
     caps.set("tools", true);
     caps.set("reasoning", true);
     caps.set("streaming", true);
@@ -1536,11 +1542,11 @@ std::string build_model_card_json(const HttpServerConfig& cfg,
     endpoints.push_back("anthropic");
 
     JsonValue m = JsonValue::make_object();
-    m.set("id", cfg.model_name);
+    m.set("id", spec.id);
     m.set("object", "model");
     m.set("created", created_ts);
     m.set("owned_by", "qwen4-hip");
-    m.set("name", cfg.model_name);
+    m.set("name", spec.id);
     m.set("max_model_len", ctx_win);
     m.set("context_length", ctx_win);
     m.set("context_window", ctx_win);
@@ -1584,7 +1590,10 @@ std::string run_summarization(Qwen4DecodeEngine& engine,
                               const std::vector<ConversationItem>& items,
                               const std::string& instructions,
                               size_t& out_in_tokens,
-                              size_t& out_out_tokens) {
+                              size_t& out_out_tokens,
+                              const std::function<bool(std::string&)>& ensure_loaded_locked = {},
+                              std::string* out_switch_err = nullptr) {
+    if (out_switch_err) out_switch_err->clear();
     std::string transcript = build_transcript_from_items(items);
     if (transcript.empty()) {
         out_in_tokens = 0;
@@ -1613,6 +1622,16 @@ std::string run_summarization(Qwen4DecodeEngine& engine,
     out_in_tokens = pids.size();
 
     if (cfg.synthetic_mode || static_cast<int>(pids.size()) + 16 > max_ctx) {
+        if (ensure_loaded_locked) {
+            std::lock_guard<std::mutex> lk(engine_mu);
+            std::string sw_err;
+            if (!ensure_loaded_locked(sw_err)) {
+                if (out_switch_err) *out_switch_err = sw_err.empty() ? "Failed to switch model" : sw_err;
+                out_in_tokens = 0;
+                out_out_tokens = 0;
+                return "";
+            }
+        }
         const std::string eff_inst = (instructions.size() <= 1200) ? instructions : std::string{};
         std::string summary = extractive_compact_summary(items, eff_inst);
         out_out_tokens = tokenizer.is_loaded() ? tokenizer.encode_plain(summary).size()
@@ -1635,6 +1654,15 @@ std::string run_summarization(Qwen4DecodeEngine& engine,
     GenerateResult gres;
     {
         std::lock_guard<std::mutex> lk(engine_mu);
+        if (ensure_loaded_locked) {
+            std::string sw_err;
+            if (!ensure_loaded_locked(sw_err)) {
+                if (out_switch_err) *out_switch_err = sw_err.empty() ? "Failed to switch model" : sw_err;
+                out_in_tokens = 0;
+                out_out_tokens = 0;
+                return "";
+            }
+        }
         gres = engine.generate_with_stats(pids, gopts);
     }
 
@@ -1672,11 +1700,90 @@ HttpApiServer::HttpApiServer(
           .max_responses = std::max<size_t>(1, cfg.max_responses),
       }),
       vis_cache_(std::make_unique<VisionCacheImpl>()) {
+    if (cfg_.models.empty()) {
+        models_.push_back(ModelSpec{cfg_.model_name, "", cfg_.vision_enabled});
+    } else {
+        models_ = cfg_.models;
+    }
+    if (find_model(cfg_.model_name)) {
+        active_model_id_ = cfg_.model_name;
+    } else {
+        active_model_id_ = models_.front().id;
+    }
     if (cfg_.vision_enabled && vision_encoder_ == nullptr) {
         fallback_vision_encoder_ = std::make_unique<Qwen4VisionEncoder>();
         fallback_vision_encoder_->init_synthetic();
         vision_encoder_ = fallback_vision_encoder_.get();
     }
+}
+
+void HttpApiServer::set_model_switch_callback(ModelSwitchFn fn) {
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    model_switch_fn_ = std::move(fn);
+}
+
+std::string HttpApiServer::active_model_id() const {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    return active_model_id_;
+}
+
+const ModelSpec* HttpApiServer::find_model(std::string_view id) const {
+    for (const auto& m : models_) {
+        if (m.id == id) return &m;
+    }
+    return nullptr;
+}
+
+const ModelSpec* HttpApiServer::resolve_request_model(const std::string& requested,
+                                                      std::string& out_model_id,
+                                                      bool& out_not_found) const {
+    out_not_found = false;
+    if (requested.empty()) {
+        const std::string active = active_model_id();
+        const ModelSpec* m = find_model(active);
+        if (!m) m = &models_.front();
+        out_model_id = m->id;
+        return m;
+    }
+    if (const ModelSpec* m = find_model(requested)) {
+        out_model_id = m->id;
+        return m;
+    }
+    if (models_.size() > 1) {
+        out_not_found = true;
+        return nullptr;
+    }
+    out_model_id = requested;
+    return &models_.front();
+}
+
+bool HttpApiServer::ensure_model_loaded_locked(const ModelSpec& target, std::string& err_out) {
+    if (active_model_id() == target.id) {
+        return true;
+    }
+    if (vis_cache_) {
+        vis_cache_->clear();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (model_switch_fn_) {
+        if (!model_switch_fn_(target, err_out)) {
+            return false;
+        }
+    } else {
+        engine_.clear_prefix_cache();
+        engine_.reset_ngram_draft_cache();
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    {
+        std::lock_guard<std::mutex> slk(stats_mu_);
+        active_model_id_ = target.id;
+        ++telemetry_.model_switches;
+        telemetry_.last_model_switch_ms = ms;
+    }
+    std::printf("[SERVER] Switched active model -> %s in %.1f ms\n", target.id.c_str(), ms);
+    std::fflush(stdout);
+    return true;
 }
 
 HttpApiServer::~HttpApiServer() {
@@ -1846,37 +1953,50 @@ void HttpApiServer::handle_connection(int cli) {
             (void)hipMemGetInfo(&free_b, &total_b);
             auto pcs = engine_.prefix_cache_stats();
             auto es = engine_.engram_stats();
-            char body[512];
-            std::snprintf(body, sizeof(body),
+            const std::string active_id = active_model_id();
+            char head_buf[512];
+            std::snprintf(head_buf, sizeof(head_buf),
                           "{\"status\":\"ok\",\"gpu\":\"gfx1201\",\"tokenizer\":%s,"
                           "\"vision_enabled\":%s,\"vram_free_gib\":%.2f,\"vram_total_gib\":%.2f,"
                           "\"prefix_cache_enabled\":%s,\"prefix_token_hit_rate_pct\":%.2f,"
-                          "\"engram_hit_rate_pct\":%.2f}",
+                          "\"engram_hit_rate_pct\":%.2f",
                           tokenizer_.is_loaded() ? "true" : "false",
                           cfg_.vision_enabled ? "true" : "false",
                           free_b / 1073741824.0, total_b / 1073741824.0,
                           cfg_.use_prefix_cache ? "true" : "false",
                           pcs.token_hit_rate(),
                           es.hit_rate());
+            std::string body = head_buf;
+            body += ",\"active_model\":\"" + json_escape(active_id) +
+                    "\",\"models_count\":" + std::to_string(models_.size()) + "}";
             if (!send_http_response(cli, 200, "OK", "application/json", body, req.keep_alive)) break;
         } else if (req.method == "GET" && (path == "/v1/models" || path == "/models")) {
-            const std::string card = build_model_card_json(
-                cfg_, effective_max_context_tokens(), effective_max_output_tokens(), model_created_ts);
-            std::string body = "{\"object\":\"list\",\"data\":[" + card + "]}";
+            const std::string active_id = active_model_id();
+            std::string body = "{\"object\":\"list\",\"data\":[";
+            for (size_t i = 0; i < models_.size(); ++i) {
+                if (i > 0) body += ",";
+                body += build_model_card_json(
+                    cfg_, models_[i], models_[i].id == active_id,
+                    effective_max_context_tokens(), effective_max_output_tokens(), model_created_ts);
+            }
+            body += "]}";
             if (!send_http_response(cli, 200, "OK", "application/json", body, req.keep_alive)) break;
         } else if (req.method == "GET" &&
                    (path.rfind("/v1/models/", 0) == 0 || path.rfind("/models/", 0) == 0)) {
             const size_t prefix_len = (path.rfind("/v1/models/", 0) == 0) ? 11 : 8;
             const std::string req_model_id = url_decode(std::string_view(path).substr(prefix_len));
-            if (req_model_id != cfg_.model_name) {
+            const ModelSpec* spec = find_model(req_model_id);
+            if (!spec) {
                 if (!send_openai_error(cli, 404, "Not Found",
                                        "The model '" + req_model_id + "' does not exist",
                                        "invalid_request_error", "model_not_found", req.keep_alive)) {
                     break;
                 }
             } else {
+                const std::string active_id = active_model_id();
                 const std::string card = build_model_card_json(
-                    cfg_, effective_max_context_tokens(), effective_max_output_tokens(), model_created_ts);
+                    cfg_, *spec, spec->id == active_id,
+                    effective_max_context_tokens(), effective_max_output_tokens(), model_created_ts);
                 if (!send_http_response(cli, 200, "OK", "application/json", card, req.keep_alive)) break;
             }
         } else if (req.method == "GET" && path == "/v1/metrics") {
@@ -1884,6 +2004,7 @@ void HttpApiServer::handle_connection(int cli) {
             auto es = engine_.engram_stats();
             auto tcs = tokenizer_.cache_stats();
             auto tel = telemetry();
+            const std::string active_id = active_model_id();
             const double avg_ttft = tel.requests_total ? (tel.total_ttft_ms / tel.requests_total) : 0.0;
             const double avg_tok_s = (tel.total_decode_ms > 0.0)
                 ? (1000.0 * static_cast<double>(tel.completion_tokens_total) / tel.total_decode_ms)
@@ -1950,7 +2071,10 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"speculative_accepted\":" << engine_.speculative_accepted_total() << ","
                 <<   "\"max_seq_len\":" << effective_max_context_tokens() << ","
                 <<   "\"max_output_tokens\":" << effective_max_output_tokens() << ","
-                <<   "\"vision_enabled\":" << (cfg_.vision_enabled ? "true" : "false")
+                <<   "\"vision_enabled\":" << (cfg_.vision_enabled ? "true" : "false") << ","
+                <<   "\"active_model\":\"" << json_escape(active_id) << "\","
+                <<   "\"model_switches\":" << tel.model_switches << ","
+                <<   "\"last_model_switch_ms\":" << tel.last_model_switch_ms
                 << "}"
                 << "}";
             if (!send_http_response(cli, 200, "OK", "application/json", oss.str(), req.keep_alive)) break;
@@ -1976,7 +2100,20 @@ void HttpApiServer::handle_connection(int cli) {
                 }
             }
 
-            const std::string model_id = get_string(body, "model", cfg_.model_name);
+            const std::string req_model = get_string(body, "model");
+            std::string model_id;
+            bool model_not_found = false;
+            const ModelSpec* target_model = resolve_request_model(req_model, model_id, model_not_found);
+            if (model_not_found || !target_model) {
+                if (!send_openai_error(cli, 404, "Not Found",
+                                       "The model '" + req_model + "' does not exist",
+                                       "invalid_request_error", "model_not_found", req.keep_alive)) {
+                    break;
+                }
+                if (!req.keep_alive) break;
+                continue;
+            }
+            const bool req_vision_enabled = cfg_.vision_enabled && target_model->vision_enabled;
             const uint64_t req_id = req_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
             const std::string cmpl_id = (is_chat ? "chatcmpl-qwen4-" : "cmpl-qwen4-") + std::to_string(req_id);
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
@@ -2057,7 +2194,7 @@ void HttpApiServer::handle_connection(int cli) {
                     if (!req.keep_alive) break;
                     continue;
                 }
-                if (!conversation_items_to_chat_messages(conv->items, cfg_.vision_enabled,
+                if (!conversation_items_to_chat_messages(conv->items, req_vision_enabled,
                                                          messages, pending_images, parse_err)) {
                     if (!send_openai_error(cli, 400, "Bad Request", parse_err,
                                            "invalid_request_error", "invalid_request", req.keep_alive)) {
@@ -2082,7 +2219,7 @@ void HttpApiServer::handle_connection(int cli) {
                         if (msg.reasoning.empty()) msg.reasoning = get_string(mobj, "reasoning");
 
                         if (const JsonValue* cv = mobj.find("content")) {
-                            if (!parse_openai_content_parts_into(*cv, cfg_.vision_enabled,
+                            if (!parse_openai_content_parts_into(*cv, req_vision_enabled,
                                                                  msg.parts, msg.content,
                                                                  pending_images, parse_err)) {
                                 break;
@@ -2252,8 +2389,14 @@ void HttpApiServer::handle_connection(int cli) {
                 return is_client_disconnected(cli);
             };
 
+            bool switch_failed = false;
             try {
                 std::lock_guard<std::mutex> eng_lk(engine_mu_);
+                std::string switch_err;
+                if (!ensure_model_loaded_locked(*target_model, switch_err)) {
+                    switch_failed = true;
+                    throw std::runtime_error(switch_err.empty() ? "Failed to switch model" : switch_err);
+                }
                 if (!image_spans.empty()) {
                     gopts.visual_spans = vis_cache_->encode_all_locked(
                         active_vision_encoder(), pending_images, image_spans);
@@ -2390,7 +2533,11 @@ void HttpApiServer::handle_connection(int cli) {
             } catch (const std::exception& ex) {
                 if (!headers_sent) {
                     const std::string what = ex.what();
-                    if (what.find("max_seq_len") != std::string::npos) {
+                    if (switch_failed) {
+                        (void)send_openai_error(cli, 500, "Internal Server Error",
+                                                what.empty() ? "Failed to switch model" : what,
+                                                "server_error", "model_switch_failed", req.keep_alive);
+                    } else if (what.find("max_seq_len") != std::string::npos) {
                         (void)send_openai_error(cli, 400, "Bad Request",
                                                 "Prompt exceeds maximum context length of " +
                                                     std::to_string(max_ctx) + " tokens",
@@ -2607,7 +2754,20 @@ void HttpApiServer::handle_connection(int cli) {
                 }
             }
 
-            const std::string model_id = get_string(body, "model", cfg_.model_name);
+            const std::string req_model = get_string(body, "model");
+            std::string model_id;
+            bool model_not_found = false;
+            const ModelSpec* target_model = resolve_request_model(req_model, model_id, model_not_found);
+            if (model_not_found || !target_model) {
+                if (!send_openai_error(cli, 404, "Not Found",
+                                       "The model '" + req_model + "' does not exist",
+                                       "invalid_request_error", "model_not_found", req.keep_alive)) {
+                    break;
+                }
+                if (!req.keep_alive) break;
+                continue;
+            }
+            const bool req_vision_enabled = cfg_.vision_enabled && target_model->vision_enabled;
             const std::string instructions = get_string(body, "instructions");
             const std::string prev_resp_id = get_string(body, "previous_response_id");
 
@@ -2692,9 +2852,20 @@ void HttpApiServer::handle_connection(int cli) {
                 std::vector<ConversationItem> to_compact = std::move(history_items);
                 to_compact.insert(to_compact.end(), input_items.begin(), input_items.end());
                 size_t in_tok = 0, out_tok = 0;
+                std::string switch_err;
                 const std::string summary = run_summarization(
                     engine_, tokenizer_, engine_mu_, cfg_, effective_max_context_tokens(),
-                    to_compact, instructions, in_tok, out_tok);
+                    to_compact, instructions, in_tok, out_tok,
+                    [&](std::string& err) { return ensure_model_loaded_locked(*target_model, err); },
+                    &switch_err);
+                if (!switch_err.empty()) {
+                    if (!send_openai_error(cli, 500, "Internal Server Error", switch_err,
+                                           "server_error", "model_switch_failed", req.keep_alive)) {
+                        break;
+                    }
+                    if (!req.keep_alive) break;
+                    continue;
+                }
 
                 const uint64_t cmp_seq = req_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
                 const std::string cmp_id = make_id("cmp_qwen4_", cmp_seq);
@@ -2780,7 +2951,7 @@ void HttpApiServer::handle_connection(int cli) {
                 chat_msgs.emplace_back("system", instructions);
             }
             std::string conv_err;
-            if (!conversation_items_to_chat_messages(combined_items, cfg_.vision_enabled,
+            if (!conversation_items_to_chat_messages(combined_items, req_vision_enabled,
                                                      chat_msgs, pending_images, conv_err)) {
                 if (!send_openai_error(cli, 400, "Bad Request", conv_err,
                                        "invalid_request_error", "invalid_image", req.keep_alive)) {
@@ -2957,8 +3128,14 @@ void HttpApiServer::handle_connection(int cli) {
                 stream_ok = send_http_chunk(cli, frame);
             };
 
+            bool switch_failed = false;
             try {
                 std::lock_guard<std::mutex> eng_lk(engine_mu_);
+                std::string switch_err;
+                if (!ensure_model_loaded_locked(*target_model, switch_err)) {
+                    switch_failed = true;
+                    throw std::runtime_error(switch_err.empty() ? "Failed to switch model" : switch_err);
+                }
                 if (!image_spans.empty()) {
                     gopts.visual_spans = vis_cache_->encode_all_locked(
                         active_vision_encoder(), pending_images, image_spans);
@@ -3210,7 +3387,11 @@ void HttpApiServer::handle_connection(int cli) {
             } catch (const std::exception& ex) {
                 if (!headers_sent) {
                     const std::string what = ex.what();
-                    if (what.find("max_seq_len") != std::string::npos) {
+                    if (switch_failed) {
+                        (void)send_openai_error(cli, 500, "Internal Server Error",
+                                                what.empty() ? "Failed to switch model" : what,
+                                                "server_error", "model_switch_failed", req.keep_alive);
+                    } else if (what.find("max_seq_len") != std::string::npos) {
                         (void)send_openai_error(cli, 400, "Bad Request",
                                                 "Input exceeds maximum context length of " +
                                                     std::to_string(max_ctx) + " tokens",
@@ -3603,12 +3784,36 @@ void HttpApiServer::handle_connection(int cli) {
                             continue;
                         }
                     }
+                    const std::string req_model = get_string(body, "model");
+                    std::string model_id;
+                    bool model_not_found = false;
+                    const ModelSpec* target_model = resolve_request_model(req_model, model_id, model_not_found);
+                    if (model_not_found || !target_model) {
+                        if (!send_openai_error(cli, 404, "Not Found",
+                                               "The model '" + req_model + "' does not exist",
+                                               "invalid_request_error", "model_not_found", req.keep_alive)) {
+                            break;
+                        }
+                        if (!req.keep_alive) break;
+                        continue;
+                    }
                     const std::string instructions = get_string(body, "instructions");
                     const size_t items_before = conv->items.size();
                     size_t in_tok = 0, out_tok = 0;
+                    std::string switch_err;
                     const std::string summary = run_summarization(
                         engine_, tokenizer_, engine_mu_, cfg_, effective_max_context_tokens(),
-                        conv->items, instructions, in_tok, out_tok);
+                        conv->items, instructions, in_tok, out_tok,
+                        [&](std::string& err) { return ensure_model_loaded_locked(*target_model, err); },
+                        &switch_err);
+                    if (!switch_err.empty()) {
+                        if (!send_openai_error(cli, 500, "Internal Server Error", switch_err,
+                                               "server_error", "model_switch_failed", req.keep_alive)) {
+                            break;
+                        }
+                        if (!req.keep_alive) break;
+                        continue;
+                    }
 
                     ConversationItem compacted;
                     compacted.type = "compaction";
@@ -3923,7 +4128,19 @@ void HttpApiServer::handle_connection(int cli) {
                 }
             }
 
-            const std::string model_id = get_string(body, "model", cfg_.model_name);
+            const std::string req_model = get_string(body, "model");
+            std::string model_id;
+            bool model_not_found = false;
+            const ModelSpec* target_model = resolve_request_model(req_model, model_id, model_not_found);
+            if (model_not_found || !target_model) {
+                if (!send_anthropic_error(cli, 404, "Not Found", "not_found_error",
+                                          "The model '" + req_model + "' does not exist", req.keep_alive)) {
+                    break;
+                }
+                if (!req.keep_alive) break;
+                continue;
+            }
+            const bool req_vision_enabled = cfg_.vision_enabled && target_model->vision_enabled;
             int max_tokens = std::min(8192, effective_max_output_tokens());
             bool has_explicit_max = false;
             if (const JsonValue* mv = body.find("max_tokens"); mv && mv->is_int()) {
@@ -4055,13 +4272,13 @@ void HttpApiServer::handle_connection(int cli) {
                                                     const std::string srct = get_string(*src, "type");
                                                     if (srct == "base64") {
                                                         if (!decode_and_queue_raw_base64_image(
-                                                                get_string(*src, "data"), cfg_.vision_enabled,
+                                                                get_string(*src, "data"), req_vision_enabled,
                                                                 tm.parts, pending_images, parse_err)) {
                                                             break;
                                                         }
                                                     } else if (srct == "url") {
                                                         if (!decode_and_queue_image_uri(
-                                                                get_string(*src, "url"), cfg_.vision_enabled,
+                                                                get_string(*src, "url"), req_vision_enabled,
                                                                 tm.parts, pending_images, parse_err)) {
                                                             break;
                                                         }
@@ -4089,13 +4306,13 @@ void HttpApiServer::handle_connection(int cli) {
                                     const std::string srct = get_string(*src, "type");
                                     if (srct == "base64") {
                                         if (!decode_and_queue_raw_base64_image(
-                                                get_string(*src, "data"), cfg_.vision_enabled,
+                                                get_string(*src, "data"), req_vision_enabled,
                                                 user_parts, pending_images, parse_err)) {
                                             break;
                                         }
                                     } else if (srct == "url") {
                                         if (!decode_and_queue_image_uri(
-                                                get_string(*src, "url"), cfg_.vision_enabled,
+                                                get_string(*src, "url"), req_vision_enabled,
                                                 user_parts, pending_images, parse_err)) {
                                             break;
                                         }
@@ -4202,9 +4419,20 @@ void HttpApiServer::handle_connection(int cli) {
                     cmp_items.push_back(std::move(ci));
                 }
                 size_t in_tok = 0, out_tok = 0;
+                std::string switch_err;
                 const std::string summary = run_summarization(
                     engine_, tokenizer_, engine_mu_, cfg_, max_ctx,
-                    cmp_items, cmp_inst, in_tok, out_tok);
+                    cmp_items, cmp_inst, in_tok, out_tok,
+                    [&](std::string& err) { return ensure_model_loaded_locked(*target_model, err); },
+                    &switch_err);
+                if (!switch_err.empty()) {
+                    if (!send_anthropic_error(cli, 500, "Internal Server Error", "api_error",
+                                              switch_err, req.keep_alive)) {
+                        break;
+                    }
+                    if (!req.keep_alive) break;
+                    continue;
+                }
                 const std::string cmp_sig = make_thinking_signature(summary, req_id);
 
                 JsonValue cmp_blk = JsonValue::make_object();
@@ -4334,8 +4562,14 @@ void HttpApiServer::handle_connection(int cli) {
 
             int64_t next_block_idx = 0;
 
+            bool switch_failed = false;
             try {
                 std::lock_guard<std::mutex> eng_lk(engine_mu_);
+                std::string switch_err;
+                if (!ensure_model_loaded_locked(*target_model, switch_err)) {
+                    switch_failed = true;
+                    throw std::runtime_error(switch_err.empty() ? "Failed to switch model" : switch_err);
+                }
                 if (!image_spans.empty()) {
                     gopts.visual_spans = vis_cache_->encode_all_locked(
                         active_vision_encoder(), pending_images, image_spans);
@@ -4497,7 +4731,11 @@ void HttpApiServer::handle_connection(int cli) {
             } catch (const std::exception& ex) {
                 if (!headers_sent) {
                     const std::string what = ex.what();
-                    if (what.find("max_seq_len") != std::string::npos) {
+                    if (switch_failed) {
+                        (void)send_anthropic_error(cli, 500, "Internal Server Error", "api_error",
+                                                   what.empty() ? "Failed to switch model" : what,
+                                                   req.keep_alive);
+                    } else if (what.find("max_seq_len") != std::string::npos) {
                         (void)send_anthropic_error(cli, 400, "Bad Request", "invalid_request_error",
                                                    "prompt is too long: " + std::to_string(prompt_ids.size()) +
                                                        " tokens > " + std::to_string(max_ctx) + " maximum",

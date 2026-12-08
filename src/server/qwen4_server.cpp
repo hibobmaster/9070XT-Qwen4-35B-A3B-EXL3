@@ -59,6 +59,19 @@ std::string format_qwen4_chat(const std::string& user_prompt,
     return s;
 }
 
+bool is_checkpoint_dir(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    if (fs::is_regular_file(dir / "model.safetensors.index.json", ec)) return true;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -77,6 +90,8 @@ int main(int argc, char** argv) {
     std::string effort = "high";
     size_t prefix_cache_slots = 32;
     std::string model_dir;
+    bool explicit_model_name = false;
+    std::vector<ModelSpec> extra_models;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -86,7 +101,26 @@ int main(int argc, char** argv) {
         else if (arg == "--max-output-tokens" && i + 1 < argc) {
             max_output_tokens = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--no-vision") no_vision = true;
-        else if (arg == "--model-name" && i + 1 < argc) srv_cfg.model_name = argv[++i];
+        else if (arg == "--model-name" && i + 1 < argc) {
+            srv_cfg.model_name = argv[++i];
+            explicit_model_name = true;
+        }
+        else if (arg == "--extra-model" && i + 1 < argc) {
+            std::string spec_arg = argv[++i];
+            size_t eq = spec_arg.find('=');
+            ModelSpec ms;
+            if (eq != std::string::npos) {
+                ms.id = spec_arg.substr(0, eq);
+                ms.model_dir = spec_arg.substr(eq + 1);
+            } else {
+                ms.id = spec_arg;
+            }
+            if (ms.id.empty()) {
+                std::fprintf(stderr, "Error: --extra-model requires a non-empty model id\n");
+                return 1;
+            }
+            extra_models.push_back(std::move(ms));
+        }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
@@ -124,17 +158,106 @@ int main(int argc, char** argv) {
     OnDemandVisionStreamer vision_streamer;
     Qwen4VisionEncoder vision_encoder;
 
-    if (!model_dir.empty()) {
-        std::string tok_path = (fs::path(model_dir) / "tokenizer.json").string();
+    // Build deduplicated model catalog (auto-discovering subdirectories if --model-dir is a root folder)
+    srv_cfg.models.clear();
+    if (!model_dir.empty() && !is_checkpoint_dir(model_dir)) {
+        std::vector<ModelSpec> discovered;
+        std::error_code ec;
+        if (fs::is_directory(model_dir, ec)) {
+            for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
+                if (ec) break;
+                const std::string name = entry.path().filename().string();
+                if (name.empty() || name[0] == '.') continue;
+                if (is_checkpoint_dir(entry.path())) {
+                    discovered.push_back(ModelSpec{name, entry.path().string(), !no_vision});
+                }
+            }
+        }
+        std::sort(discovered.begin(), discovered.end(),
+                  [](const ModelSpec& a, const ModelSpec& b) { return a.id < b.id; });
+        if (discovered.empty()) {
+            if (load_weights) {
+                std::fprintf(stderr, "Error: no checkpoints found in --model-dir '%s'\n",
+                             model_dir.c_str());
+                return 1;
+            }
+            srv_cfg.models.push_back(ModelSpec{srv_cfg.model_name, "", !no_vision});
+        } else {
+            auto it = std::find_if(discovered.begin(), discovered.end(),
+                                   [&](const ModelSpec& m) { return m.id == srv_cfg.model_name; });
+            if (it != discovered.end()) {
+                std::rotate(discovered.begin(), it, it + 1);
+            } else if (explicit_model_name) {
+                std::fprintf(stderr, "Error: --model-name '%s' not found in '%s'. Available:",
+                             srv_cfg.model_name.c_str(), model_dir.c_str());
+                for (const auto& d : discovered) std::fprintf(stderr, " %s", d.id.c_str());
+                std::fprintf(stderr, "\n");
+                return 1;
+            } else {
+                srv_cfg.model_name = discovered.front().id;
+            }
+            srv_cfg.models = std::move(discovered);
+            std::printf("[DISCOVERY] Found %zu models in %s (default=%s)\n",
+                        srv_cfg.models.size(), model_dir.c_str(), srv_cfg.model_name.c_str());
+        }
+    } else {
+        ModelSpec primary;
+        primary.id = srv_cfg.model_name;
+        primary.model_dir = model_dir;
+        primary.vision_enabled = !no_vision;
+        srv_cfg.models.push_back(std::move(primary));
+    }
+    for (auto& em : extra_models) {
+        if (load_weights && (em.model_dir.empty() || !fs::exists(em.model_dir))) {
+            std::fprintf(stderr, "Error: --extra-model '%s' directory missing or not found: %s\n",
+                         em.id.c_str(), em.model_dir.c_str());
+            return 1;
+        }
+        em.vision_enabled = !no_vision;
+        auto it = std::find_if(srv_cfg.models.begin(), srv_cfg.models.end(),
+                               [&](const ModelSpec& m) { return m.id == em.id; });
+        if (it != srv_cfg.models.end()) {
+            std::fprintf(stderr, "[WARN] Duplicate model id '%s'; updating directory\n", em.id.c_str());
+            *it = em;
+        } else {
+            srv_cfg.models.push_back(em);
+        }
+    }
+
+    auto try_load_tokenizer_from = [&](const std::string& dir) {
+        if (tokenizer.is_loaded() || dir.empty()) return;
+        std::string tok_path = (fs::path(dir) / "tokenizer.json").string();
         if (fs::exists(tok_path)) {
             tokenizer.load(tok_path);
             std::printf("[TOKENIZER] Loaded %zu tokens from %s\n",
                         tokenizer.vocab_size(), tok_path.c_str());
         }
+    };
+    try_load_tokenizer_from(model_dir);
+    for (const auto& m : srv_cfg.models) {
+        try_load_tokenizer_from(m.model_dir);
+    }
+    if (!tokenizer.is_loaded() && fs::exists("build/tokenizer.json")) {
+        tokenizer.load("build/tokenizer.json");
+        std::printf("[TOKENIZER] Loaded %zu tokens from build/tokenizer.json\n",
+                    tokenizer.vocab_size());
+    }
+
+    auto load_model_runtime = [&](const ModelSpec& spec, bool force_vision_for_bench) {
         if (load_weights) {
-            if (!no_vision || multimodal_bench) {
+            if (spec.model_dir.empty()) {
+                throw std::runtime_error("Model '" + spec.id + "' has no --model-dir configured");
+            }
+            // Free previous Vision pinned host slab before loading new model to keep RAM bounded
+            vision_encoder.init_synthetic();
+            vision_streamer.reset();
+
+            engine.load_from_checkpoint(spec.model_dir, cfg);
+
+            const bool want_vision = (!no_vision && spec.vision_enabled) || force_vision_for_bench;
+            if (want_vision) {
                 SafetensorsRepo vis_repo;
-                vis_repo.open(model_dir);
+                vis_repo.open(spec.model_dir);
                 auto vis_inv = inspect_qwen4_checkpoint(vis_repo);
                 if (vis_inv.vision_tensor_count > 0) {
                     vision_streamer.load_from_repo(vis_repo);
@@ -143,15 +266,42 @@ int main(int argc, char** argv) {
                                 vision_streamer.bytes() / 1073741824.0,
                                 vision_streamer.num_tensors());
                 } else {
-                    std::printf("[VISION] No model.visual.* tensors found in %s; disabling vision\n",
-                                model_dir.c_str());
-                    srv_cfg.vision_enabled = false;
+                    std::printf("[VISION] No model.visual.* tensors found in %s; disabling vision for %s\n",
+                                spec.model_dir.c_str(), spec.id.c_str());
                 }
             }
-            engine.load_from_checkpoint(model_dir, cfg);
         } else {
+            engine.clear_prefix_cache();
+            engine.reset_ngram_draft_cache();
+        }
+    };
+
+    if (load_weights) {
+        if (model_dir.empty()) {
+            std::fprintf(stderr, "Error: --load-weights requires --model-dir <dir>\n");
+            return 1;
+        }
+        for (auto& m : srv_cfg.models) {
+            if (!no_vision) {
+                SafetensorsRepo r;
+                r.open(m.model_dir);
+                auto inv = inspect_qwen4_checkpoint(r);
+                m.vision_enabled = (inv.vision_tensor_count > 0);
+            } else {
+                m.vision_enabled = false;
+            }
+        }
+        srv_cfg.vision_enabled = std::any_of(
+            srv_cfg.models.begin(), srv_cfg.models.end(),
+            [](const ModelSpec& m) { return m.vision_enabled; });
+        load_model_runtime(srv_cfg.models.front(), multimodal_bench);
+    } else {
+        const std::string& inspect_dir = srv_cfg.models.empty()
+            ? model_dir
+            : srv_cfg.models.front().model_dir;
+        if (!inspect_dir.empty()) {
             SafetensorsRepo repo;
-            repo.open(model_dir);
+            repo.open(inspect_dir);
             auto inv = inspect_qwen4_checkpoint(repo);
             std::printf("Checkpoint: %zu shards | %zu tensors | %zu EXL3 linears\n"
                         "  GPU Language: %.2f GiB | Vision (Pinned Host): %.2f GiB\n"
@@ -161,16 +311,6 @@ int main(int argc, char** argv) {
                         inv.vision_bf16_bytes / 1073741824.0,
                         inv.host_embed_bytes / 1073741824.0,
                         inv.host_engram_bytes / 1073741824.0);
-            engine.init_synthetic_40layer(cfg, nullptr);
-            if (!no_vision) {
-                vision_encoder.init_synthetic();
-            }
-        }
-    } else {
-        if (fs::exists("build/tokenizer.json")) {
-            tokenizer.load("build/tokenizer.json");
-            std::printf("[TOKENIZER] Loaded %zu tokens from build/tokenizer.json\n",
-                        tokenizer.vocab_size());
         }
         engine.init_synthetic_40layer(cfg, nullptr);
         if (!no_vision) {
@@ -317,7 +457,7 @@ int main(int argc, char** argv) {
         const int bench_pos = std::max(1023, ctx_len - 5);
         std::printf("Context Length: %d tokens (INT4 Paged KV Cache allocated, pos=%d)\n",
                     ctx_len, bench_pos);
-        auto m = engine.benchmark_mtp_decode(3, 20, bench_pos);
+        auto m = engine.benchmark_mtp_decode(15, 20, bench_pos);
         std::printf("--------------------------------------------------------------------------------\n");
         std::printf("M=1  Decode (40L HIP Graph + fdot2):  %6.2f ms/tok  (%6.1f tok/s)\n",
                     m.m1_ms, m.m1_tok_s);
@@ -334,12 +474,34 @@ int main(int argc, char** argv) {
 
     HttpApiServer server(engine, tokenizer, srv_cfg,
                          srv_cfg.vision_enabled ? &vision_encoder : nullptr);
+    server.set_model_switch_callback([&](const ModelSpec& target, std::string& err_out) -> bool {
+        try {
+            std::printf("[SERVER] Hot-swapping model -> %s (%s)...\n",
+                        target.id.c_str(),
+                        target.model_dir.empty() ? "synthetic" : target.model_dir.c_str());
+            std::fflush(stdout);
+            load_model_runtime(target, false);
+            return true;
+        } catch (const std::exception& ex) {
+            err_out = ex.what();
+            std::fprintf(stderr, "[SERVER] Model swap to '%s' failed: %s\n",
+                         target.id.c_str(), err_out.c_str());
+            return false;
+        }
+    });
     SignalServerGuard sig_guard(&server);
     int bound = server.start_listening();
     if (bound < 0) return 1;
 
-    std::printf("Qwen4-HIP multi-protocol server listening on http://%s:%d (model=%s)\n",
-                srv_cfg.host.c_str(), bound, srv_cfg.model_name.c_str());
+    std::printf("Qwen4-HIP multi-protocol server listening on http://%s:%d (active=%s, models=%zu)\n",
+                srv_cfg.host.c_str(), bound, srv_cfg.model_name.c_str(), srv_cfg.models.size());
+    for (size_t i = 0; i < srv_cfg.models.size(); ++i) {
+        const auto& m = srv_cfg.models[i];
+        std::printf("  Model[%zu]: id=%s | vision=%s | dir=%s\n",
+                    i, m.id.c_str(),
+                    m.vision_enabled ? "ON" : "OFF",
+                    m.model_dir.empty() ? "<synthetic>" : m.model_dir.c_str());
+    }
     std::printf("Config: Context=%d | MaxOutput=%d | DefaultEffort=%s | Vision=%s (%s) | Mode=%s\n",
                 srv_cfg.max_context_tokens, srv_cfg.max_output_tokens,
                 srv_cfg.default_thinking_effort.c_str(),

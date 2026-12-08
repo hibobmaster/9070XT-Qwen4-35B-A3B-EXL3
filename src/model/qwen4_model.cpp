@@ -89,6 +89,9 @@ Qwen4DecodeEngine::~Qwen4DecodeEngine() {
 }
 
 void Qwen4DecodeEngine::free_all() {
+    if (compute_stream_) (void)hipStreamSynchronize(compute_stream_);
+    if (dma_stream_) (void)hipStreamSynchronize(dma_stream_);
+
     for (int m = 0; m < 5; ++m) {
         graph_full_nohead_m_[m].reset();
         graph_seg0_m_[m].reset();
@@ -196,11 +199,15 @@ void Qwen4DecodeEngine::free_all() {
     d_v_pages_.clear();
     d_idx_k_caches_.clear();
     d_idx_k_tails_.clear();
+    engram_ = nullptr;
     owned_engram_.reset();
     owned_repo_.reset();
     host_embed_bf16_ = nullptr;
     active_pos_ids_3d_.clear();
     active_rope_delta_ = 0;
+    spec_drafted_total_ = 0;
+    spec_accepted_total_ = 0;
+    ngram_table_.clear();
     moe_scratch_ = {};
     moe_prefill_scratch_ = {};
 }

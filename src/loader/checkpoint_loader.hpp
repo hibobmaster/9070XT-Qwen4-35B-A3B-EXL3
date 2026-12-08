@@ -101,6 +101,9 @@ public:
     // Release transient GPU Vision buffer immediately after ViT forward pass.
     void release_gpu();
 
+    // Release GPU and pinned host weights/index cleanly.
+    void reset();
+
     const uint8_t* pinned_host_base() const { return static_cast<const uint8_t*>(h_pinned_); }
     void* gpu_ptr() const { return d_vision_; }
     size_t bytes() const { return total_bytes_; }
