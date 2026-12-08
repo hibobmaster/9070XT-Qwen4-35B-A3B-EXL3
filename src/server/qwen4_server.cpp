@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
     bool benchmark_only = false;
     bool multimodal_bench = false;
     bool run_eval = false;
+    bool greedy = false;
     bool load_weights = false;
     int max_tokens = 256;
     std::string prompt_text;
@@ -130,6 +131,7 @@ int main(int argc, char** argv) {
         else if (arg == "--benchmark") benchmark_only = true;
         else if (arg == "--multimodal-benchmark") multimodal_bench = true;
         else if (arg == "--eval") run_eval = true;
+        else if (arg == "--greedy") greedy = true;
         else if (arg == "--prompt" && i + 1 < argc) prompt_text = argv[++i];
         else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (arg == "--effort" && i + 1 < argc) effort = argv[++i];
@@ -403,6 +405,11 @@ int main(int argc, char** argv) {
         std::printf("\n================================================================================\n");
         std::printf("QWEN4-35B-A3B-EXL3-16GB LIVE ANSWER-QUALITY EVALUATION\n");
         std::printf("================================================================================\n");
+        size_t total_gen = 0;
+        size_t total_decode_tok = 0;
+        double total_decode_ms = 0.0;
+        size_t total_spec_acc = 0;
+        size_t total_spec_draft = 0;
         for (const auto& tc : cases) {
             std::string formatted = format_qwen4_chat(tc.user_prompt, tc.case_effort, tc.extra_system);
             std::vector<int32_t> ids = tokenizer.encode(formatted);
@@ -411,6 +418,7 @@ int main(int argc, char** argv) {
             gopts.use_hip_graph = srv_cfg.use_hip_graph;
             gopts.use_prefix_cache = false;  // fresh exact state per eval case
             gopts.use_batched_prefill = srv_cfg.use_batched_prefill;
+            gopts.use_speculative_decode = srv_cfg.use_speculative_decode;
             if (tc.case_effort == "off" || tc.case_effort == "none") {
                 gopts.sampling.temperature = 0.7f;
                 gopts.sampling.top_p = 0.80f;
@@ -423,6 +431,11 @@ int main(int argc, char** argv) {
                 gopts.sampling.top_p = 0.95f;
                 gopts.sampling.top_k = 20;
                 gopts.sampling.min_p = 0.0f;
+                gopts.sampling.presence_penalty = 0.0f;
+                gopts.sampling.repetition_penalty = 1.0f;
+            }
+            if (greedy) {
+                gopts.sampling.temperature = 0.0f;
                 gopts.sampling.presence_penalty = 0.0f;
                 gopts.sampling.repetition_penalty = 1.0f;
             }
@@ -439,9 +452,26 @@ int main(int argc, char** argv) {
             double decode_tps = (res.tokens.size() > 1 && res.decode_ms > 0.0)
                 ? (1000.0 * static_cast<double>(res.tokens.size() - 1) / res.decode_ms)
                 : 0.0;
-            std::printf("\n[STATS] generated=%zu tok | TTFT=%.1f ms | decode=%.1f ms (%.1f tok/s) | total=%.1f ms\n",
-                        res.tokens.size(), res.ttft_ms, res.decode_ms, decode_tps, res.total_ms);
+            double spec_pct = res.speculative_drafted
+                ? (100.0 * static_cast<double>(res.speculative_accepted) / static_cast<double>(res.speculative_drafted))
+                : 0.0;
+            std::printf("\n[STATS] generated=%zu tok | TTFT=%.1f ms | decode=%.1f ms (%.1f tok/s) | total=%.1f ms | spec=%zu/%zu (%.1f%%)\n",
+                        res.tokens.size(), res.ttft_ms, res.decode_ms, decode_tps, res.total_ms,
+                        res.speculative_accepted, res.speculative_drafted, spec_pct);
+            total_gen += res.tokens.size();
+            if (res.tokens.size() > 1) total_decode_tok += (res.tokens.size() - 1);
+            total_decode_ms += res.decode_ms;
+            total_spec_acc += res.speculative_accepted;
+            total_spec_draft += res.speculative_drafted;
         }
+        double sum_tps = (total_decode_tok > 0 && total_decode_ms > 0.0)
+            ? (1000.0 * static_cast<double>(total_decode_tok) / total_decode_ms)
+            : 0.0;
+        double sum_spec_pct = total_spec_draft
+            ? (100.0 * static_cast<double>(total_spec_acc) / static_cast<double>(total_spec_draft))
+            : 0.0;
+        std::printf("\n[EVAL SUMMARY] total_gen=%zu tok | decode=%.1f ms (%.1f tok/s) | spec=%zu/%zu (%.1f%%)\n",
+                    total_gen, total_decode_ms, sum_tps, total_spec_acc, total_spec_draft, sum_spec_pct);
         auto es = engine.engram_stats();
         if (es.lookups > 0) {
             std::printf("\n[ENGRAM] lookups=%llu | cache_hit=%.1f%% | nvme_reads=%llu (avg %.1f us/batch)\n",
