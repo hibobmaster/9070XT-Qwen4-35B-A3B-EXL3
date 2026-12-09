@@ -2,3 +2,5 @@ build/
 *.bin
 *.safetensors
 .cache/
+__pycache__/
+scripts/mtp_exl3/libexl3_quant_hip.so
