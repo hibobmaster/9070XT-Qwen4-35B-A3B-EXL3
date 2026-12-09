@@ -46,7 +46,7 @@ target_include_directories(qwen4_engine PUBLIC
 
 target_compile_options(qwen4_engine PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wextra>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3 -fno-gpu-rdc -Wall>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -fno-gpu-rdc -ffp-contract=fast -fno-math-errno -fno-trapping-math -Wall>
 )
 
 target_link_directories(qwen4_engine PUBLIC

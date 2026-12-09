@@ -11,10 +11,38 @@ namespace {
 using fp16x8 = _Float16 __attribute__((ext_vector_type(8)));
 using fp32x8 = float __attribute__((ext_vector_type(8)));
 
+// LDS-only workgroup barrier on gfx1201: eliminates global_inv L1D flushes inside WMMA K-loops
+// and keeps prefetched global_load_b32/b64/b128 instructions in flight across the barrier.
+__device__ __forceinline__ void wmma_lds_barrier() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile(
+        "s_wait_dscnt 0\n\t"
+        "s_barrier_signal -1\n\t"
+        "s_barrier_wait -1"
+        ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+// Store 8 decoded EXL3 weights (4 __half2 pairs) into column-major s_B[64][12] (uint32_t stride 12 = 48B).
+// Each __half2 is already packed along K, so this emits 4x 32-bit ds_store_b32 with zero fp16<->fp32 casts!
+__device__ __forceinline__ void store_b_tile_colmajor(
+    uint32_t s_B[64][12],
+    int col_off,
+    int r_pair,
+    __half2 f00, __half2 f01, __half2 f10, __half2 f11)
+{
+    s_B[col_off    ][r_pair + 0] = *reinterpret_cast<const uint32_t*>(&f00);
+    s_B[col_off    ][r_pair + 4] = *reinterpret_cast<const uint32_t*>(&f01);
+    s_B[col_off + 8][r_pair + 0] = *reinterpret_cast<const uint32_t*>(&f10);
+    s_B[col_off + 8][r_pair + 4] = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
 // ============================================================================
-// 1. Software-Pipelined 4-Wave32 16x64 WMMA Kernel (for M <= 48 or small N*M)
+// 1. Double-Buffered 4-Wave32 16x64 WMMA Kernel (for M <= 48 or small N*M)
 //    - 128 threads (4 Wave32s): 1x4 grid of 16x16x16 gfx12 WMMA tiles
-//    - Prefetches next K-tile's EXL3 TrellisRaw into VGPRs across LDS barrier!
+//    - Double-buffered LDS (1 barrier/K-tile) + column-major s_B + 128-bit ds_load_b128!
 // ============================================================================
 template <int BITS>
 __global__ __launch_bounds__(128)
@@ -35,8 +63,8 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
     const int tiles_k = K >> 4;
     const int tiles_n = N >> 4;
 
-    __shared__ _Float16 s_A[16][18];
-    __shared__ _Float16 s_B[16][66];
+    __shared__ uint32_t s_A[2][16][12]; // 16 rows x 12 u32 (stride 48B -> 16B aligned at u32=0,4)
+    __shared__ uint32_t s_B[2][64][12]; // 64 cols x 12 u32 (column-major -> 4x ds_store_b32, 1x ds_load_b128!)
 
     fp32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
@@ -48,59 +76,53 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
 
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
-    const int k_off = lane_hi * 8;
-    const int dq_r0 = (lane & 3) << 1;
-    const int dq_c0 = lane >> 2;
-    const int a_row = tid >> 3;         // 0..15
-    const int a_col = (tid & 7) << 1;   // 0..14
+    const int r_pair  = lane & 3;
+    const int col_off = warp * 16 + (lane >> 2);
+    const int n_col   = warp * 16 + lane_lo;
+    const int a_row   = tid >> 3;       // 0..15
+    const int a_u32   = tid & 7;        // 0..7 (each u32 = 2 halfs)
     const bool a_valid = (bm + a_row < M);
 
     TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
     b_ptr += k_stride_u32;
 
-    for (int kb = 0; kb < tiles_k; ++kb) {
-        TrellisRaw<BITS> raw_nxt;
-        if (kb + 1 < tiles_k) {
-            raw_nxt = load_trellis_raw<BITS>(b_ptr, lane);
-            b_ptr += k_stride_u32;
+    if (tiles_k > 0) {
+        // Prologue: stage kb = 0 into buf 0
+        s_A[0][a_row][a_u32] = a_valid
+            ? reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(bm + a_row) * K)[a_u32]
+            : 0u;
+        {
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+            store_b_tile_colmajor(s_B[0], col_off, r_pair, f00, f01, f10, f11);
         }
+        wmma_lds_barrier();
 
-        const int k_base = kb << 4;
-        if (a_valid) {
-            const _Float16* src = reinterpret_cast<const _Float16*>(
-                x_rot + static_cast<size_t>(bm + a_row) * K + k_base + a_col);
-            s_A[a_row][a_col + 0] = src[0];
-            s_A[a_row][a_col + 1] = src[1];
-        } else {
-            s_A[a_row][a_col + 0] = static_cast<_Float16>(0.0f);
-            s_A[a_row][a_col + 1] = static_cast<_Float16>(0.0f);
+        for (int kb = 0; kb < tiles_k; ++kb) {
+            const int buf = kb & 1;
+            const int nxt = buf ^ 1;
+            if (kb + 1 < tiles_k) {
+                raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
+                b_ptr += k_stride_u32;
+            }
+
+            const uint4 av = *reinterpret_cast<const uint4*>(&s_A[buf][lane_lo][lane_hi * 4]);
+            const uint4 bv = *reinterpret_cast<const uint4*>(&s_B[buf][n_col  ][lane_hi * 4]);
+            const fp16x8 a_frag = *reinterpret_cast<const fp16x8*>(&av);
+            const fp16x8 b_frag = *reinterpret_cast<const fp16x8*>(&bv);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
+
+            if (kb + 1 < tiles_k) {
+                const int k_base = (kb + 1) << 4;
+                s_A[nxt][a_row][a_u32] = a_valid
+                    ? reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(bm + a_row) * K + k_base)[a_u32]
+                    : 0u;
+                __half2 f00, f01, f10, f11;
+                decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+                store_b_tile_colmajor(s_B[nxt], col_off, r_pair, f00, f01, f10, f11);
+                wmma_lds_barrier();
+            }
         }
-
-        __half2 f00, f01, f10, f11;
-        decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
-        raw_cur = raw_nxt;
-
-        const int col_off = warp * 16 + dq_c0;
-        s_B[dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-        s_B[dq_r0 + 1][col_off]     = static_cast<_Float16>(__half2float(__high2half(f00)));
-        s_B[dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-        s_B[dq_r0 + 9][col_off]     = static_cast<_Float16>(__half2float(__high2half(f01)));
-        s_B[dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-        s_B[dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__half2float(__high2half(f10)));
-        s_B[dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-        s_B[dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__half2float(__high2half(f11)));
-        __syncthreads();
-
-        fp16x8 a_frag;
-        fp16x8 b_frag;
-        const int n_col = warp * 16 + lane_lo;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            a_frag[k] = s_A[lane_lo][k_off + k];
-            b_frag[k] = s_B[k_off + k][n_col];
-        }
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
-        __syncthreads();
     }
 
     if (n_valid) {
@@ -117,7 +139,10 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
 }
 
 // ============================================================================
-// 2. Software-Pipelined 4-Wave32 64x64 WMMA EXL3 Prefill GEMM (53+ TFLOPs!)
+// 2. Double-Buffered 4-Wave32 64x64 WMMA EXL3 Prefill GEMM
+//    - 1 wmma_lds_barrier() per K-tile (zero global_inv L1D flushes!)
+//    - 128-bit global_load_b128 -> ds_store_b128 for s_A, 4x ds_store_b32 for s_B,
+//      and 128-bit ds_load_b128 for both a_frag and b_frag!
 // ============================================================================
 template <int BITS, bool BOUND_M>
 __global__ __launch_bounds__(128)
@@ -141,8 +166,8 @@ void exl3_wmma_gemm_64x64_kernel(
     const int tiles_k = K >> 4;
     const int tiles_n = N >> 4;
 
-    __shared__ _Float16 s_A[64][18];
-    __shared__ _Float16 s_B[16][66];
+    __shared__ uint4    s_A[2][64][3];  // 64 rows x 48B (16B aligned for sub=0,1; 0-conflict 8-lane bank stride!)
+    __shared__ uint32_t s_B[2][64][12]; // 64 cols x 48B (column-major)
 
     fp32x8 acc[2][2];
     #pragma unroll
@@ -158,76 +183,203 @@ void exl3_wmma_gemm_64x64_kernel(
 
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
-    const int dq_r0 = (lane & 3) << 1;
-    const int dq_c0 = lane >> 2;
-    const int a_row = tid >> 1;
-    const int a_col = (tid & 1) << 3;
+    const int r_pair  = lane & 3;
+    const int col_off = warp * 16 + (lane >> 2);
+    const int a_row   = tid >> 1;       // 0..63
+    const int a_sub   = tid & 1;        // 0 or 1 (8 halfs = 16B = uint4)
     const bool a_valid = !BOUND_M || (bm + a_row < M);
+    const __half* a_row_ptr = x_rot + static_cast<size_t>(bm + a_row) * K + (a_sub << 3);
 
     TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
     b_ptr += k_stride_u32;
 
-    for (int kb = 0; kb < tiles_k; ++kb) {
+    if (tiles_k > 0) {
+        // Prologue: stage kb = 0 into buf 0
+        s_A[0][a_row][a_sub] = a_valid
+            ? *reinterpret_cast<const uint4*>(a_row_ptr)
+            : make_uint4(0u, 0u, 0u, 0u);
+        {
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+            store_b_tile_colmajor(s_B[0], col_off, r_pair, f00, f01, f10, f11);
+        }
+        wmma_lds_barrier();
+
+        for (int kb = 0; kb < tiles_k; ++kb) {
+            const int buf = kb & 1;
+            const int nxt = buf ^ 1;
+            const bool has_nxt = (kb + 1 < tiles_k);
+
+            // Issue global loads for kb + 1 BEFORE WMMA so GDDR6 latency overlaps compute!
+            uint4 a_nxt = make_uint4(0u, 0u, 0u, 0u);
+            if (has_nxt) {
+                raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
+                b_ptr += k_stride_u32;
+                if (a_valid) {
+                    a_nxt = *reinterpret_cast<const uint4*>(a_row_ptr + ((kb + 1) << 4));
+                }
+            }
+
+            fp16x8 a_frag[2];
+            fp16x8 b_frag[2];
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const uint4 av = s_A[buf][warp_m * 32 + im * 16 + lane_lo][lane_hi];
+                a_frag[im] = *reinterpret_cast<const fp16x8*>(&av);
+            }
+            #pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                const uint4 bv = *reinterpret_cast<const uint4*>(
+                    &s_B[buf][warp_n * 32 + in * 16 + lane_lo][lane_hi * 4]);
+                b_frag[in] = *reinterpret_cast<const fp16x8*>(&bv);
+            }
+
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        a_frag[im], b_frag[in], acc[im][in]);
+                }
+            }
+
+            if (has_nxt) {
+                s_A[nxt][a_row][a_sub] = a_nxt;
+                __half2 f00, f01, f10, f11;
+                decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+                store_b_tile_colmajor(s_B[nxt], col_off, r_pair, f00, f01, f10, f11);
+                wmma_lds_barrier();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const int out_n = bn + warp_n * 32 + in * 16 + lane_lo;
+            const int out_m_base = bm + warp_m * 32 + im * 16 + lane_hi * 8;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int out_m = out_m_base + e;
+                if (!BOUND_M || out_m < M) {
+                    y_rot[static_cast<size_t>(out_m) * N + out_n] =
+                        __float2half_rn(acc[im][in][e]);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2b. 8-Wave32 128x64 K=32 WMMA EXL3 Prefill GEMM (2x B-tile reuse, 0 idle warps!)
+//     - 256 threads (8 Wave32s = 4x2 warp grid, each warp computes 32x32 via 2x2 WMMA)
+//     - Warps 0..3 decode K-slice 0, Warps 4..7 decode K-slice 1 in parallel!
+//     - Every decoded EXL3 weight tile is reused across 128 M-rows (2x arithmetic intensity!).
+// ============================================================================
+template <int BITS, bool BOUND_M>
+__global__ __launch_bounds__(256)
+void exl3_wmma_gemm_128x64_k32_kernel(
+    const uint16_t* __restrict__ trellis,
+    const __half* __restrict__ x_rot,   // [M, K]
+    __half* __restrict__ y_rot,         // [M, N]
+    int M,
+    int K,
+    int N)
+{
+    constexpr int kTileU32 = BITS * 8;
+    const int tid    = threadIdx.x;     // 0..255
+    const int lane   = tid & 31;        // 0..31
+    const int warp   = tid >> 5;        // 0..7
+    const int warp_m = warp >> 1;       // 0..3 (each covers 32 rows)
+    const int warp_n = warp & 1;        // 0..1 (each covers 32 cols)
+    const int b_ks   = warp >> 2;       // 0 or 1 (which K=16 slice this warp decodes)
+    const int b_nw   = warp & 3;        // 0..3 (which N=16 tile this warp decodes)
+
+    const int bm = blockIdx.y * 128;
+    const int bn = blockIdx.x * 64;
+    const int tiles_k = K >> 4;
+    const int tiles_n = N >> 4;
+
+    __shared__ uint4    s_A[2][128][3]; // [ks=0..1][row=0..127][sub=0..1] = 12 KiB
+    __shared__ uint32_t s_B[2][64][12]; // [ks=0..1][col=0..63][u32=0..7]  =  6 KiB
+
+    fp32x8 acc[2][2];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im)
+        #pragma unroll
+        for (int in = 0; in < 2; ++in)
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    const size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+    const int nb_warp = (bn >> 4) + b_nw;
+    const uint32_t* b_ptr = trellis_u32 +
+        (static_cast<size_t>(b_ks) * tiles_n + nb_warp) * kTileU32;
+
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int r_pair  = lane & 3;
+    const int col_off = b_nw * 16 + (lane >> 2);
+
+    // 256 threads load 128 rows x 4 uint4s (K=32) -> 2 uint4s/thread!
+    const int a_row  = tid >> 1;        // 0..127
+    const int a_sub  = tid & 1;         // 0 or 1
+    const bool a_valid = !BOUND_M || (bm + a_row < M);
+    const __half* a_row_ptr = x_rot + static_cast<size_t>(bm + a_row) * K + (a_sub << 3);
+
+    TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
+    b_ptr += 2 * k_stride_u32;
+
+    for (int kb = 0; kb < tiles_k; kb += 2) {
         TrellisRaw<BITS> raw_nxt;
-        if (kb + 1 < tiles_k) {
+        if (kb + 2 < tiles_k) {
             raw_nxt = load_trellis_raw<BITS>(b_ptr, lane);
-            b_ptr += k_stride_u32;
+            b_ptr += 2 * k_stride_u32;
         }
 
         const int k_base = kb << 4;
         if (a_valid) {
-            const _Float16* src = reinterpret_cast<const _Float16*>(
-                x_rot + static_cast<size_t>(bm + a_row) * K + k_base + a_col);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) s_A[a_row][a_col + j] = src[j];
+            s_A[0][a_row][a_sub] = *reinterpret_cast<const uint4*>(a_row_ptr + k_base);
+            s_A[1][a_row][a_sub] = *reinterpret_cast<const uint4*>(a_row_ptr + k_base + 16);
         } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) s_A[a_row][a_col + j] = static_cast<_Float16>(0.0f);
+            s_A[0][a_row][a_sub] = make_uint4(0u, 0u, 0u, 0u);
+            s_A[1][a_row][a_sub] = make_uint4(0u, 0u, 0u, 0u);
         }
 
         {
             __half2 f00, f01, f10, f11;
             decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
             raw_cur = raw_nxt;
-
-            const int col_off = warp * 16 + dq_c0;
-            s_B[dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-            s_B[dq_r0 + 1][col_off]     = static_cast<_Float16>(__half2float(__high2half(f00)));
-            s_B[dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-            s_B[dq_r0 + 9][col_off]     = static_cast<_Float16>(__half2float(__high2half(f01)));
-            s_B[dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-            s_B[dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__half2float(__high2half(f10)));
-            s_B[dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-            s_B[dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__half2float(__high2half(f11)));
+            store_b_tile_colmajor(s_B[b_ks], col_off, r_pair, f00, f01, f10, f11);
         }
-        __syncthreads();
-
-        fp16x8 a_frag[2];
-        fp16x8 b_frag[2];
-        const int k_off = lane_hi * 8;
+        wmma_lds_barrier();
 
         #pragma unroll
-        for (int im = 0; im < 2; ++im) {
-            const int m_row = warp_m * 32 + im * 16 + lane_lo;
+        for (int ks = 0; ks < 2; ++ks) {
+            fp16x8 a_frag[2];
+            fp16x8 b_frag[2];
             #pragma unroll
-            for (int k = 0; k < 8; ++k) a_frag[im][k] = s_A[m_row][k_off + k];
-        }
-        #pragma unroll
-        for (int in = 0; in < 2; ++in) {
-            const int n_col = warp_n * 32 + in * 16 + lane_lo;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) b_frag[in][k] = s_B[k_off + k][n_col];
-        }
-
-        #pragma unroll
-        for (int im = 0; im < 2; ++im) {
+            for (int im = 0; im < 2; ++im) {
+                const uint4 av = s_A[ks][warp_m * 32 + im * 16 + lane_lo][lane_hi];
+                a_frag[im] = *reinterpret_cast<const fp16x8*>(&av);
+            }
             #pragma unroll
             for (int in = 0; in < 2; ++in) {
-                acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                    a_frag[im], b_frag[in], acc[im][in]);
+                const uint4 bv = *reinterpret_cast<const uint4*>(
+                    &s_B[ks][warp_n * 32 + in * 16 + lane_lo][lane_hi * 4]);
+                b_frag[in] = *reinterpret_cast<const fp16x8*>(&bv);
+            }
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        a_frag[im], b_frag[in], acc[im][in]);
+                }
             }
         }
-        __syncthreads();
+        wmma_lds_barrier();
     }
 
     #pragma unroll
@@ -251,8 +403,7 @@ void exl3_wmma_gemm_64x64_kernel(
 // ============================================================================
 // 3. Intra-Block Split-K=4 (512 threads = 16 Wave32s) 16x64 & 64x64 WMMA Kernels
 //    Eliminates K=2048..8192 serial barrier bottlenecks on narrow-N projections
-//    (hc_down [8192->256], shared gate/up [2048->512], k/v_proj [2048->512])
-//    with ZERO external scratch buffers or global atomics!
+//    with ZERO external scratch buffers, ZERO global_inv, and column-major s_B!
 // ============================================================================
 template <int BITS>
 __global__ __launch_bounds__(512)
@@ -281,8 +432,8 @@ void exl3_wmma_gemm_16x64_sk4_kernel(
 
     union SharedSk16 {
         struct {
-            _Float16 s_A[4][16][18];
-            _Float16 s_B[4][16][66];
+            uint32_t s_A[4][16][12];
+            uint32_t s_B[4][64][12];
         } loop;
         float s_red[3][16][64];
     };
@@ -299,11 +450,11 @@ void exl3_wmma_gemm_16x64_sk4_kernel(
 
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
-    const int k_off   = lane_hi * 8;
-    const int dq_r0   = (lane & 3) << 1;
-    const int dq_c0   = lane >> 2;
+    const int r_pair  = lane & 3;
+    const int col_off = warp * 16 + (lane >> 2);
+    const int n_col   = warp * 16 + lane_lo;
     const int a_row   = sub_tid >> 3;
-    const int a_col   = (sub_tid & 7) << 1;
+    const int a_u32   = sub_tid & 7;
     const bool a_valid = (bm + a_row < M);
 
     TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
@@ -317,51 +468,31 @@ void exl3_wmma_gemm_16x64_sk4_kernel(
         }
 
         const int k_base = (kb_begin + kr) << 4;
-        if (a_valid) {
-            const _Float16* src = reinterpret_cast<const _Float16*>(
-                x_rot + static_cast<size_t>(bm + a_row) * K + k_base + a_col);
-            smem.loop.s_A[sub_k][a_row][a_col + 0] = src[0];
-            smem.loop.s_A[sub_k][a_row][a_col + 1] = src[1];
-        } else {
-            smem.loop.s_A[sub_k][a_row][a_col + 0] = static_cast<_Float16>(0.0f);
-            smem.loop.s_A[sub_k][a_row][a_col + 1] = static_cast<_Float16>(0.0f);
-        }
+        smem.loop.s_A[sub_k][a_row][a_u32] = a_valid
+            ? reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(bm + a_row) * K + k_base)[a_u32]
+            : 0u;
 
         __half2 f00, f01, f10, f11;
         decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
         raw_cur = raw_nxt;
+        store_b_tile_colmajor(smem.loop.s_B[sub_k], col_off, r_pair, f00, f01, f10, f11);
+        wmma_lds_barrier();
 
-        const int col_off = warp * 16 + dq_c0;
-        smem.loop.s_B[sub_k][dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-        smem.loop.s_B[sub_k][dq_r0 + 1][col_off]     = static_cast<_Float16>(__high2float(f00));
-        smem.loop.s_B[sub_k][dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-        smem.loop.s_B[sub_k][dq_r0 + 9][col_off]     = static_cast<_Float16>(__high2float(f01));
-        smem.loop.s_B[sub_k][dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-        smem.loop.s_B[sub_k][dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__high2float(f10));
-        smem.loop.s_B[sub_k][dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-        smem.loop.s_B[sub_k][dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__high2float(f11));
-        __syncthreads();
-
-        fp16x8 a_frag;
-        fp16x8 b_frag;
-        const int n_col = warp * 16 + lane_lo;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            a_frag[k] = smem.loop.s_A[sub_k][lane_lo][k_off + k];
-            b_frag[k] = smem.loop.s_B[sub_k][k_off + k][n_col];
-        }
+        const uint4 av = *reinterpret_cast<const uint4*>(&smem.loop.s_A[sub_k][lane_lo][lane_hi * 4]);
+        const uint4 bv = *reinterpret_cast<const uint4*>(&smem.loop.s_B[sub_k][n_col  ][lane_hi * 4]);
+        const fp16x8 a_frag = *reinterpret_cast<const fp16x8*>(&av);
+        const fp16x8 b_frag = *reinterpret_cast<const fp16x8*>(&bv);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
-        __syncthreads();
+        wmma_lds_barrier();
     }
 
-    const int n_col = warp * 16 + lane_lo;
     if (sub_k > 0 && n_valid) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
             smem.s_red[sub_k - 1][lane_hi * 8 + e][n_col] = acc[e];
         }
     }
-    __syncthreads();
+    wmma_lds_barrier();
 
     if (sub_k == 0 && n_valid) {
         const int out_n = bn + n_col;
@@ -407,8 +538,8 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
 
     union SharedSk64 {
         struct {
-            _Float16 s_A[4][64][18];
-            _Float16 s_B[4][16][66];
+            uint4    s_A[4][64][3];
+            uint32_t s_B[4][64][12];
         } loop;
         float s_red[64][64];
     };
@@ -429,12 +560,12 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
 
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
-    const int k_off   = lane_hi * 8;
-    const int dq_r0   = (lane & 3) << 1;
-    const int dq_c0   = lane >> 2;
+    const int r_pair  = lane & 3;
+    const int col_off = warp * 16 + (lane >> 2);
     const int a_row   = sub_tid >> 1;
-    const int a_col   = (sub_tid & 1) << 3;
+    const int a_sub   = sub_tid & 1;
     const bool a_valid = !BOUND_M || (bm + a_row < M);
+    const __half* a_row_ptr = x_rot + static_cast<size_t>(bm + a_row) * K + (a_sub << 3);
 
     TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
     b_ptr += k_stride_u32;
@@ -447,44 +578,28 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
         }
 
         const int k_base = (kb_begin + kr) << 4;
-        if (a_valid) {
-            const _Float16* src = reinterpret_cast<const _Float16*>(
-                x_rot + static_cast<size_t>(bm + a_row) * K + k_base + a_col);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) smem.loop.s_A[sub_k][a_row][a_col + j] = src[j];
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) smem.loop.s_A[sub_k][a_row][a_col + j] = static_cast<_Float16>(0.0f);
-        }
+        smem.loop.s_A[sub_k][a_row][a_sub] = a_valid
+            ? *reinterpret_cast<const uint4*>(a_row_ptr + k_base)
+            : make_uint4(0u, 0u, 0u, 0u);
 
         __half2 f00, f01, f10, f11;
         decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
         raw_cur = raw_nxt;
-
-        const int col_off = warp * 16 + dq_c0;
-        smem.loop.s_B[sub_k][dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-        smem.loop.s_B[sub_k][dq_r0 + 1][col_off]     = static_cast<_Float16>(__high2float(f00));
-        smem.loop.s_B[sub_k][dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-        smem.loop.s_B[sub_k][dq_r0 + 9][col_off]     = static_cast<_Float16>(__high2float(f01));
-        smem.loop.s_B[sub_k][dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-        smem.loop.s_B[sub_k][dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__high2float(f10));
-        smem.loop.s_B[sub_k][dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-        smem.loop.s_B[sub_k][dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__high2float(f11));
-        __syncthreads();
+        store_b_tile_colmajor(smem.loop.s_B[sub_k], col_off, r_pair, f00, f01, f10, f11);
+        wmma_lds_barrier();
 
         fp16x8 a_frag[2];
         fp16x8 b_frag[2];
         #pragma unroll
         for (int im = 0; im < 2; ++im) {
-            const int m_row = warp_m * 32 + im * 16 + lane_lo;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) a_frag[im][k] = smem.loop.s_A[sub_k][m_row][k_off + k];
+            const uint4 av = smem.loop.s_A[sub_k][warp_m * 32 + im * 16 + lane_lo][lane_hi];
+            a_frag[im] = *reinterpret_cast<const fp16x8*>(&av);
         }
         #pragma unroll
         for (int in = 0; in < 2; ++in) {
-            const int n_col = warp_n * 32 + in * 16 + lane_lo;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) b_frag[in][k] = smem.loop.s_B[sub_k][k_off + k][n_col];
+            const uint4 bv = *reinterpret_cast<const uint4*>(
+                &smem.loop.s_B[sub_k][warp_n * 32 + in * 16 + lane_lo][lane_hi * 4]);
+            b_frag[in] = *reinterpret_cast<const fp16x8*>(&bv);
         }
         #pragma unroll
         for (int im = 0; im < 2; ++im)
@@ -492,7 +607,7 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
             for (int in = 0; in < 2; ++in)
                 acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
                     a_frag[im], b_frag[in], acc[im][in]);
-        __syncthreads();
+        wmma_lds_barrier();
     }
 
     auto store_lds = [&]() {
@@ -521,15 +636,15 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
     };
 
     if (sub_k == 2) store_lds();
-    __syncthreads();
+    wmma_lds_barrier();
     if (sub_k == 0) accum_lds();
-    __syncthreads();
+    wmma_lds_barrier();
     if (sub_k == 3) store_lds();
-    __syncthreads();
+    wmma_lds_barrier();
     if (sub_k == 1) accum_lds();
-    __syncthreads();
+    wmma_lds_barrier();
     if (sub_k == 1) store_lds();
-    __syncthreads();
+    wmma_lds_barrier();
     if (sub_k == 0) {
         accum_lds();
         #pragma unroll
@@ -559,11 +674,20 @@ void launch_wmma_typed(
     int M, int K, int N,
     hipStream_t stream)
 {
-    const int blocks_64 = (N >> 6) * ((M + 63) >> 6);
-    const int blocks_16 = ((N + 63) >> 6) * ((M + 15) >> 4);
-    const bool can_sk4  = (K >= 2048) && ((K & 63) == 0);
+    const int blocks_128 = (N >> 6) * ((M + 127) >> 7);
+    const int blocks_64  = (N >> 6) * ((M + 63) >> 6);
+    const int blocks_16  = ((N + 63) >> 6) * ((M + 15) >> 4);
+    const bool can_sk4   = (K >= 2048) && ((K & 63) == 0);
 
-    if (M <= 48 || (N & 63) != 0 || blocks_64 < 16) {
+    if (M >= 128 && (N & 63) == 0 && (K & 31) == 0 && blocks_128 >= 32) {
+        if ((M & 127) == 0) {
+            exl3_wmma_gemm_128x64_k32_kernel<BITS, false><<<dim3(N >> 6, M >> 7), dim3(256), 0, stream>>>(
+                d_trellis, d_x_rot, d_y_rot, M, K, N);
+        } else {
+            exl3_wmma_gemm_128x64_k32_kernel<BITS, true><<<dim3(N >> 6, (M + 127) >> 7), dim3(256), 0, stream>>>(
+                d_trellis, d_x_rot, d_y_rot, M, K, N);
+        }
+    } else if (M <= 48 || (N & 63) != 0 || blocks_64 < 16) {
         dim3 grid((N + 63) >> 6, (M + 15) >> 4);
         if (can_sk4 && blocks_16 <= 64) {
             exl3_wmma_gemm_16x64_sk4_kernel<BITS><<<grid, dim3(512), 0, stream>>>(

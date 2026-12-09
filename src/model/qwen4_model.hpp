@@ -333,6 +333,8 @@ private:
     hipStream_t dma_stream_ = nullptr;
     hipEvent_t engram_ready_ev_ = nullptr;
     hipEvent_t engram_consumed_ev_ = nullptr;
+    hipEvent_t backup_start_ev_ = nullptr;
+    hipEvent_t backup_done_ev_ = nullptr;
     bool engram_consumed_pending_ = false;
 
     // Unified 40-layer + split fallback persistent HIP Graphs for M in 1..4 (captured ONCE!)
@@ -434,6 +436,7 @@ private:
     uint8_t* d_recurrent_slab_ = nullptr;
     uint8_t* d_recurrent_backup_ = nullptr;
     size_t recurrent_slab_bytes_ = 0;
+    size_t recurrent_main_bytes_ = 0;  // bytes before d_mtp_idx_k_tail_ (untouched by MTP draft!)
 
     // Sampling scratch + pinned host staging buffers
     float* d_argmax_vals_ = nullptr;

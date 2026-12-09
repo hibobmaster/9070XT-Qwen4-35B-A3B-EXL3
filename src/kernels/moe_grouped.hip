@@ -22,6 +22,19 @@ __device__ uint32_t g_shared_gu_done[kCounterBanks][4];     // 4 I-chunks for sh
 __device__ uint32_t g_routed_gu_done[kCounterBanks][4 * 8 * 2];  // max M=4, 8 slots, 2 half_n
 __device__ uint32_t g_down_done[kCounterBanks][4 * 16];     // max M=4, 16 K-chunks
 
+// Compact per-bank deduplicated routed expert table for M=2..4 decode (388 bytes, L2-resident).
+// Populated by K1's last router WG and consumed by K2 & K3; 100% HIP-Graph safe.
+struct MoeDedupEntry {
+    int32_t eid;        // routed expert ID [0..255]
+    uint32_t tok_mask;  // bit m set iff token m routed to eid
+    uint32_t slot_pack; // byte m = top-k slot index [0..7] for token m
+};
+struct MoeDedupTable {
+    int32_t num_unique;
+    MoeDedupEntry entries[32];  // max M=4 * 8 = 32
+};
+__device__ MoeDedupTable g_moe_dedup[kCounterBanks];
+
 __device__ __forceinline__ int ptr_bank(const void* p) {
     return static_cast<int>((reinterpret_cast<uintptr_t>(p) >> 10) & (kCounterBanks - 1));
 }
@@ -317,6 +330,7 @@ void moe_router_and_shared_gu_kernel(
 
         if (s_is_last) {
             __shared__ float s_logits[M_BATCH][256];
+            __shared__ int32_t s_flat_eid[32];
             #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
                 s_logits[m][tid] = (tid < num_experts)
@@ -375,11 +389,48 @@ void moe_router_and_shared_gu_kernel(
                     if (lane == 0) {
                         ids_m[k] = best_e;
                         w_m[k] = best_v;
+                        if constexpr (M_BATCH >= 2) {
+                            s_flat_eid[m * 8 + k] = best_e;
+                        }
                     }
                     top_sum += best_v;
                     if ((best_e & 31) == lane) vals[best_e >> 5] = -1.0f;
                 }
                 if (lane < 8) w_m[lane] /= (top_sum + 1e-12f);
+            }
+
+            if constexpr (M_BATCH >= 2) {
+                moe_lds_barrier();
+                if (warp_id == 0) {
+                    constexpr int kTotalAssign = M_BATCH * 8;
+                    const int my_eid = (lane < kTotalAssign) ? s_flat_eid[lane] : -1;
+                    bool is_first = (lane < kTotalAssign);
+                    uint32_t tok_mask = 0u;
+                    uint32_t slot_pack = 0u;
+                    if (lane < kTotalAssign) {
+                        #pragma unroll
+                        for (int j = 0; j < kTotalAssign; ++j) {
+                            if (s_flat_eid[j] == my_eid) {
+                                if (j < lane) is_first = false;
+                                const int tm = j >> 3;
+                                const int ts = j & 7;
+                                tok_mask |= (1u << tm);
+                                slot_pack |= (static_cast<uint32_t>(ts) << (tm * 8));
+                            }
+                        }
+                    }
+                    const uint32_t first_mask = static_cast<uint32_t>(__ballot(is_first));
+                    const uint32_t lower_mask = static_cast<uint32_t>((1ULL << lane) - 1ULL);
+                    const int u_idx = __popc(first_mask & lower_mask);
+                    const int num_u = __popc(first_mask);
+                    const int dp_bank = ptr_bank(down_partials_batch);
+                    if (is_first) {
+                        g_moe_dedup[dp_bank].entries[u_idx] = MoeDedupEntry{my_eid, tok_mask, slot_pack};
+                    }
+                    if (lane == 0) {
+                        g_moe_dedup[dp_bank].num_unique = num_u;
+                    }
+                }
             }
         }
     } else {
@@ -628,7 +679,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
     ptr0 += k_stride_u32;
     ptr1 += k_stride_u32;
 
-    #pragma unroll 4
+    #pragma unroll 2
     for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
         TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
         TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
@@ -935,7 +986,7 @@ void moe_down_reduce_fused_kernel(
         float acc_lo = 0.0f, acc_hi = 0.0f;
         TrellisRaw<DOWN_BPW> raw_cur = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
         ptr += k_stride_u32;
-        #pragma unroll 8
+        #pragma unroll 4
         for (int kb = 0; kb < tiles_k - 1; ++kb) {
             TrellisRaw<DOWN_BPW> raw_nxt = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
             ptr += k_stride_u32;
@@ -976,6 +1027,570 @@ void moe_down_reduce_fused_kernel(
             const int c4 = lane_id << 2;
             const int gcol = (n_chunk << 7) + c4;
             float v0 = s_slot_out[c4 + 0], v1 = s_slot_out[c4 + 1], v2 = s_slot_out[c4 + 2], v3 = s_slot_out[c4 + 3];
+            wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+
+            const __half* d_svh = layer.down_svh + static_cast<size_t>(eid) * K;
+            const uint2 sv_u2 = *reinterpret_cast<const uint2*>(d_svh + gcol);
+            const float2 sv01 = __half22float2(*reinterpret_cast<const __half2*>(&sv_u2.x));
+            const float2 sv23 = __half22float2(*reinterpret_cast<const __half2*>(&sv_u2.y));
+
+            float4* dst4 = reinterpret_cast<float4*>(
+                down_partials_batch + (static_cast<size_t>(m) * num_slots + slot) * K + gcol);
+            dst4[0] = make_float4(v0 * sv01.x * w_scale, v1 * sv01.y * w_scale,
+                                  v2 * sv23.x * w_scale, v3 * sv23.y * w_scale);
+
+            __threadfence();
+            int is_last_m = 0;
+            if (lane_id == 0) {
+                const int ctr_idx = m * n_chunks + n_chunk;
+                const uint32_t done = __hip_atomic_fetch_add(
+                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                if (done == static_cast<uint32_t>(num_slots)) {
+                    __hip_atomic_store(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    is_last_m = 1;
+                }
+            }
+            if (__shfl(is_last_m, 0, 32)) {
+                const float* dp_m = down_partials_batch + static_cast<size_t>(m) * num_slots * K + gcol;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < 9; ++s) {
+                    const float* sp = dp_m + static_cast<size_t>(s) * K;
+                    float2 a = load_l2_f2(sp);
+                    float2 b = load_l2_f2(sp + 2);
+                    s0 += a.x; s1 += a.y; s2 += b.x; s3 += b.y;
+                }
+                __half2* y2 = reinterpret_cast<__half2*>(y_out_batch + static_cast<size_t>(m) * K + gcol);
+                y2[0] = __floats2half2_rn(s0, s1);
+                y2[1] = __floats2half2_rn(s2, s3);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// KERNEL 2 DEDUP (M=2..4): Deduplicated Routed Gate+Up (1 trellis decode -> 1..M tokens!)
+//   Fixed HIP-Graph-safe grid: M_BATCH * 8 * 8 WGs. WGs with u >= num_unique exit immediately.
+//   Each unique expert loads/decodes its EXL3 trellis ONCE and accumulates across all cnt tokens
+//   that selected it, writing identical inter_rot[(m*9 + slot)*I] layout as the non-dedup kernel.
+// ============================================================================
+template <int GU_BPW, int M_BATCH>
+__global__ __launch_bounds__(512)
+void moe_routed_gate_up_dedup_kernel(
+    MoeLayerExl3Gpu layer,
+    const __half* __restrict__ x_batch,
+    float* __restrict__ partial_buf_batch,
+    __half* __restrict__ inter_rot_batch)
+{
+    const int wg = blockIdx.x;
+    const int bank = ptr_bank(partial_buf_batch);
+    const int u = wg >> 3;
+    const int num_u = g_moe_dedup[bank].num_unique;
+    if (u >= num_u) return;
+
+    const MoeDedupEntry entry = g_moe_dedup[bank].entries[u];
+    const int eid = entry.eid;
+    const uint32_t tok_mask = entry.tok_mask;
+    const uint32_t slot_pack = entry.slot_pack;
+
+    uint32_t act_m_pack = 0u;
+    uint32_t act_slot_pack = 0u;
+    int cnt = 0;
+    #pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        if (tok_mask & (1u << m)) {
+            act_m_pack |= static_cast<uint32_t>(m) << (cnt * 8);
+            act_slot_pack |= ((slot_pack >> (m * 8)) & 0xFFu) << (cnt * 8);
+            ++cnt;
+        }
+    }
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;       // 0..15
+    const int sub_k   = warp_id >> 3;   // 0 or 1 (intra-block K-half)
+    const int w_n     = warp_id & 7;    // 0..7
+    const int lane_id = tid & 31;
+    constexpr int K = 2048;
+    constexpr int I = 512;
+    constexpr int num_slots = 9;
+    constexpr size_t dp_tok_stride = static_cast<size_t>(num_slots) * K;
+
+    const int sk     = wg & 1;
+    const int is_up  = (wg >> 1) & 1;
+    const int half_n = (wg >> 2) & 1;
+
+    constexpr int k_per_split = K >> 1; // 1024
+    const int k_start = sk * k_per_split;
+
+    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * 16 * GU_BPW;
+    const uint32_t* t_base = reinterpret_cast<const uint32_t*>(
+        is_up ? (layer.up_trellis + eid * routed_gu_u16_stride)
+              : (layer.gate_trellis + eid * routed_gu_u16_stride));
+    const __half* suh = is_up ? (layer.up_suh + static_cast<size_t>(eid) * K)
+                              : (layer.gate_suh + static_cast<size_t>(eid) * K);
+
+    // Stage WHT_128(x[act_m[t]] * suh) into s_x[t][1024] using all 16 warps (2 tokens in parallel)
+    __shared__ __half s_x[M_BATCH][1024];
+    {
+        const int g_base = k_start + (w_n << 7) + (lane_id << 2);
+        const int l_base = (w_n << 7) + (lane_id << 2);
+        const __half2* s2 = reinterpret_cast<const __half2*>(suh + g_base);
+        const __half2 sv0 = s2[0];
+        const __half2 sv1 = s2[1];
+        for (int t = sub_k; t < cnt; t += 2) {
+            const int m = static_cast<int>((act_m_pack >> (t * 8)) & 0xFFu);
+            const __half2* x2 = reinterpret_cast<const __half2*>(
+                x_batch + static_cast<size_t>(m) * K + g_base);
+            const __half2 a01 = __hmul2(x2[0], sv0);
+            const __half2 a23 = __hmul2(x2[1], sv1);
+            float v0 = __half2float(__low2half(a01)), v1 = __half2float(__high2half(a01));
+            float v2 = __half2float(__low2half(a23)), v3 = __half2float(__high2half(a23));
+            wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+            __half2* dst = reinterpret_cast<__half2*>(s_x[t] + l_base);
+            dst[0] = __floats2half2_rn(v0, v1);
+            dst[1] = __floats2half2_rn(v2, v3);
+        }
+    }
+    moe_lds_barrier();
+
+    constexpr int kTileU32 = GU_BPW * 8;
+    constexpr int tiles_n = 512 >> 4;             // 32
+    constexpr int tiles_k_half = 1024 >> 5;       // 32 tiles per intra-block K-half
+    const int kb_begin = (k_start >> 4) + sub_k * tiles_k_half;
+    const int r_in_tile = (lane_id & 3) << 1;
+    const int sx_half_off = sub_k * 512 + r_in_tile;
+    constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+
+    const int nb0 = half_n * 16 + w_n;
+    const uint32_t* ptr0 = readfirstlane_u32_ptr(
+        t_base + (static_cast<size_t>(kb_begin) * tiles_n + nb0) * kTileU32);
+    const uint32_t* ptr1 = readfirstlane_u32_ptr(ptr0 + 8 * kTileU32);
+
+    float acc0_lo[M_BATCH], acc0_hi[M_BATCH], acc1_lo[M_BATCH], acc1_hi[M_BATCH];
+    #pragma unroll
+    for (int t = 0; t < M_BATCH; ++t) {
+        acc0_lo[t] = 0.0f; acc0_hi[t] = 0.0f;
+        acc1_lo[t] = 0.0f; acc1_hi[t] = 0.0f;
+    }
+
+    TrellisRaw<GU_BPW> raw0_cur = load_trellis_raw<GU_BPW>(ptr0, lane_id);
+    TrellisRaw<GU_BPW> raw1_cur = load_trellis_raw<GU_BPW>(ptr1, lane_id);
+    ptr0 += k_stride_u32;
+    ptr1 += k_stride_u32;
+
+    #pragma unroll 2
+    for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
+        TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
+        TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
+        ptr0 += k_stride_u32;
+        ptr1 += k_stride_u32;
+
+        __half2 f00, f01, f10, f11, g00, g01, g10, g11;
+        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
+        raw0_cur = raw0_nxt;
+        raw1_cur = raw1_nxt;
+
+        const int k_off = sx_half_off + (kb << 4);
+        #pragma unroll
+        for (int t = 0; t < M_BATCH; ++t) {
+            if (t < cnt) {
+                const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_off);
+                const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_off + 8);
+                acc0_lo[t] = fdot2_h2(x0, f00, acc0_lo[t]);
+                acc0_lo[t] = fdot2_h2(x1, f01, acc0_lo[t]);
+                acc0_hi[t] = fdot2_h2(x0, f10, acc0_hi[t]);
+                acc0_hi[t] = fdot2_h2(x1, f11, acc0_hi[t]);
+                acc1_lo[t] = fdot2_h2(x0, g00, acc1_lo[t]);
+                acc1_lo[t] = fdot2_h2(x1, g01, acc1_lo[t]);
+                acc1_hi[t] = fdot2_h2(x0, g10, acc1_hi[t]);
+                acc1_hi[t] = fdot2_h2(x1, g11, acc1_hi[t]);
+            }
+        }
+    }
+    {
+        __half2 f00, f01, f10, f11, g00, g01, g10, g11;
+        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
+        const int k_off = sx_half_off + ((tiles_k_half - 1) << 4);
+        #pragma unroll
+        for (int t = 0; t < M_BATCH; ++t) {
+            if (t < cnt) {
+                const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_off);
+                const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_off + 8);
+                acc0_lo[t] = fdot2_h2(x0, f00, acc0_lo[t]);
+                acc0_lo[t] = fdot2_h2(x1, f01, acc0_lo[t]);
+                acc0_hi[t] = fdot2_h2(x0, f10, acc0_hi[t]);
+                acc0_hi[t] = fdot2_h2(x1, f11, acc0_hi[t]);
+                acc1_lo[t] = fdot2_h2(x0, g00, acc1_lo[t]);
+                acc1_lo[t] = fdot2_h2(x1, g01, acc1_lo[t]);
+                acc1_hi[t] = fdot2_h2(x0, g10, acc1_hi[t]);
+                acc1_hi[t] = fdot2_h2(x1, g11, acc1_hi[t]);
+            }
+        }
+    }
+
+    __shared__ float s_half[M_BATCH][256];
+    const int lcol0 = w_n * 16 + (lane_id >> 2);
+    const int lcol1 = (w_n + 8) * 16 + (lane_id >> 2);
+    #pragma unroll
+    for (int t = 0; t < M_BATCH; ++t) {
+        if (t < cnt) {
+            acc0_lo[t] = quad_sum_f32(acc0_lo[t]);
+            acc0_hi[t] = quad_sum_f32(acc0_hi[t]);
+            acc1_lo[t] = quad_sum_f32(acc1_lo[t]);
+            acc1_hi[t] = quad_sum_f32(acc1_hi[t]);
+            if (sub_k == 1 && (lane_id & 3) == 0) {
+                s_half[t][lcol0]     = acc0_lo[t];
+                s_half[t][lcol0 + 8] = acc0_hi[t];
+                s_half[t][lcol1]     = acc1_lo[t];
+                s_half[t][lcol1 + 8] = acc1_hi[t];
+            }
+        }
+    }
+    moe_lds_barrier();
+
+    if (sub_k == 0 && (lane_id & 3) == 0) {
+        const int col0 = half_n * 256 + lcol0;
+        const int col1 = half_n * 256 + lcol1;
+        #pragma unroll
+        for (int t = 0; t < M_BATCH; ++t) {
+            if (t < cnt) {
+                const int m    = static_cast<int>((act_m_pack >> (t * 8)) & 0xFFu);
+                const int slot = static_cast<int>((act_slot_pack >> (t * 8)) & 0xFFu);
+                float* dst = partial_buf_batch + static_cast<size_t>(m) * dp_tok_stride +
+                             static_cast<size_t>(slot * 4 + is_up * 2 + sk) * I;
+                dst[col0]     = acc0_lo[t] + s_half[t][lcol0];
+                dst[col0 + 8] = acc0_hi[t] + s_half[t][lcol0 + 8];
+                dst[col1]     = acc1_lo[t] + s_half[t][lcol1];
+                dst[col1 + 8] = acc1_hi[t] + s_half[t][lcol1 + 8];
+            }
+        }
+    }
+
+    __syncthreads();
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        __threadfence();
+        const int ctr_idx = u * 2 + half_n;
+        const uint32_t done = __hip_atomic_fetch_add(
+            &g_routed_gu_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == 4u) {
+            __hip_atomic_store(&g_routed_gu_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last && warp_id < cnt * 2) {
+        const int t = warp_id >> 1;
+        const int w_sub = warp_id & 1;
+        const int m = static_cast<int>((act_m_pack >> (t * 8)) & 0xFFu);
+        const int slot = static_cast<int>((act_slot_pack >> (t * 8)) & 0xFFu);
+        const int n_chunk = (half_n << 1) + w_sub;
+        const int gcol = (n_chunk << 7) + (lane_id << 2);
+
+        const float* dp_m = partial_buf_batch + static_cast<size_t>(m) * dp_tok_stride;
+        const float* rg0 = dp_m + static_cast<size_t>(slot * 4 + 0) * I + gcol;
+        const float* rg1 = dp_m + static_cast<size_t>(slot * 4 + 1) * I + gcol;
+        const float* ru0 = dp_m + static_cast<size_t>(slot * 4 + 2) * I + gcol;
+        const float* ru1 = dp_m + static_cast<size_t>(slot * 4 + 3) * I + gcol;
+
+        float2 ga0 = load_l2_f2(rg0), gb0 = load_l2_f2(rg0 + 2);
+        float2 ga1 = load_l2_f2(rg1), gb1 = load_l2_f2(rg1 + 2);
+        float2 ua0 = load_l2_f2(ru0), ub0 = load_l2_f2(ru0 + 2);
+        float2 ua1 = load_l2_f2(ru1), ub1 = load_l2_f2(ru1 + 2);
+
+        float g0 = ga0.x + ga1.x, g1 = ga0.y + ga1.y, g2 = gb0.x + gb1.x, g3 = gb0.y + gb1.y;
+        float u0 = ua0.x + ua1.x, u1 = ua0.y + ua1.y, u2 = ub0.x + ub1.x, u3 = ub0.y + ub1.y;
+        wht_128_wave32_f4(g0, g1, g2, g3, lane_id);
+        wht_128_wave32_f4(u0, u1, u2, u3, lane_id);
+
+        const __half* g_svh = layer.gate_svh + static_cast<size_t>(eid) * I;
+        const __half* u_svh = layer.up_svh   + static_cast<size_t>(eid) * I;
+        const __half* d_suh = layer.down_suh + static_cast<size_t>(eid) * I;
+        const uint2 gs_u2 = *reinterpret_cast<const uint2*>(g_svh + gcol);
+        const uint2 us_u2 = *reinterpret_cast<const uint2*>(u_svh + gcol);
+        const uint2 ds_u2 = *reinterpret_cast<const uint2*>(d_suh + gcol);
+        const float2 gs01 = __half22float2(*reinterpret_cast<const __half2*>(&gs_u2.x));
+        const float2 gs23 = __half22float2(*reinterpret_cast<const __half2*>(&gs_u2.y));
+        const float2 us01 = __half22float2(*reinterpret_cast<const __half2*>(&us_u2.x));
+        const float2 us23 = __half22float2(*reinterpret_cast<const __half2*>(&us_u2.y));
+        const float2 ds01 = __half22float2(*reinterpret_cast<const __half2*>(&ds_u2.x));
+        const float2 ds23 = __half22float2(*reinterpret_cast<const __half2*>(&ds_u2.y));
+
+        float m0 = silu_f32(g0 * gs01.x) * (u0 * us01.x) * ds01.x;
+        float m1 = silu_f32(g1 * gs01.y) * (u1 * us01.y) * ds01.y;
+        float m2 = silu_f32(g2 * gs23.x) * (u2 * us23.x) * ds23.x;
+        float m3 = silu_f32(g3 * gs23.y) * (u3 * us23.y) * ds23.y;
+        wht_128_wave32_f4(m0, m1, m2, m3, lane_id);
+
+        __half2* dst = reinterpret_cast<__half2*>(
+            inter_rot_batch + (static_cast<size_t>(m) * num_slots + slot) * I + gcol);
+        dst[0] = __floats2half2_rn(m0, m1);
+        dst[1] = __floats2half2_rn(m2, m3);
+    }
+}
+
+// ============================================================================
+// KERNEL 3 DEDUP (M=2..4): Unified Shared + Deduplicated Routed Down-Proj + L2 Reduction -> d_y!
+// ============================================================================
+template <int DOWN_BPW, int M_BATCH>
+__global__ __launch_bounds__(256)
+void moe_down_reduce_dedup_kernel(
+    MoeLayerExl3Gpu layer,
+    const __half* __restrict__ inter_rot_batch,
+    const float* __restrict__ topk_weights_batch,
+    const float* __restrict__ shared_gate_batch,
+    float* __restrict__ down_partials_batch,
+    __half* __restrict__ y_out_batch)
+{
+    const int wg = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    constexpr int K = 2048;
+    constexpr int I = 512;
+    constexpr int n_chunks = K >> 7;    // 16
+    constexpr int num_slots = 9;
+    const int bank = ptr_bank(down_partials_batch);
+
+    if (wg < n_chunks) {
+        const int n_chunk = wg;
+        const int nb = (n_chunk << 3) + warp_id;
+
+        __shared__ __half s_x[M_BATCH][512];
+        const int grp = tid >> 6;  // 0..3
+        const int idx = tid & 63;  // 0..63 (64 uint4 = 512 halfs)
+        if (grp < M_BATCH) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(
+                inter_rot_batch + (static_cast<size_t>(grp) * num_slots + layer.top_k) * I);
+            reinterpret_cast<uint4*>(s_x[grp])[idx] = src4[idx];
+        }
+        moe_lds_barrier();
+
+        constexpr int kTileU32 = 6 * 8;
+        constexpr int tiles_k = 512 >> 4;
+        constexpr int tiles_n = 2048 >> 4;
+        constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+        const int r_in_tile = (lane_id & 3) << 1;
+
+        const uint32_t* ptr = readfirstlane_u32_ptr(
+            reinterpret_cast<const uint32_t*>(layer.shared_down_trellis) +
+            static_cast<size_t>(nb) * kTileU32);
+
+        float acc_lo[M_BATCH], acc_hi[M_BATCH];
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
+
+        TrellisRaw<6> raw_cur = load_trellis_raw<6>(ptr, lane_id);
+        ptr += k_stride_u32;
+        #pragma unroll 4
+        for (int kb = 0; kb < tiles_k - 1; ++kb) {
+            TrellisRaw<6> raw_nxt = load_trellis_raw<6>(ptr, lane_id);
+            ptr += k_stride_u32;
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<6>(raw_cur, lane_id, f00, f01, f10, f11);
+            raw_cur = raw_nxt;
+            const int k_base = (kb << 4) + r_in_tile;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[m] + k_base);
+                const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[m] + k_base + 8);
+                acc_lo[m] = fdot2_h2(x0, f00, acc_lo[m]);
+                acc_lo[m] = fdot2_h2(x1, f01, acc_lo[m]);
+                acc_hi[m] = fdot2_h2(x0, f10, acc_hi[m]);
+                acc_hi[m] = fdot2_h2(x1, f11, acc_hi[m]);
+            }
+        }
+        {
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<6>(raw_cur, lane_id, f00, f01, f10, f11);
+            constexpr int k_last = (tiles_k - 1) << 4;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[m] + k_last + r_in_tile);
+                const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[m] + k_last + r_in_tile + 8);
+                acc_lo[m] = fdot2_h2(x0, f00, acc_lo[m]);
+                acc_lo[m] = fdot2_h2(x1, f01, acc_lo[m]);
+                acc_hi[m] = fdot2_h2(x0, f10, acc_hi[m]);
+                acc_hi[m] = fdot2_h2(x1, f11, acc_hi[m]);
+            }
+        }
+
+        __shared__ float s_out[M_BATCH][128];
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            float lo = quad_sum_f32(acc_lo[m]);
+            float hi = quad_sum_f32(acc_hi[m]);
+            if ((lane_id & 3) == 0) {
+                const int lc = warp_id * 16 + (lane_id >> 2);
+                s_out[m][lc]     = lo;
+                s_out[m][lc + 8] = hi;
+            }
+        }
+        moe_lds_barrier();
+
+        if (warp_id < M_BATCH) {
+            const int m = warp_id;
+            const int c4 = lane_id << 2;
+            const int gcol = (n_chunk << 7) + c4;
+            float v0 = s_out[m][c4 + 0], v1 = s_out[m][c4 + 1], v2 = s_out[m][c4 + 2], v3 = s_out[m][c4 + 3];
+            wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+
+            const float ws = shared_gate_batch[m];
+            const uint2 sv_u2 = *reinterpret_cast<const uint2*>(layer.shared_down_svh + gcol);
+            const float2 sv01 = __half22float2(*reinterpret_cast<const __half2*>(&sv_u2.x));
+            const float2 sv23 = __half22float2(*reinterpret_cast<const __half2*>(&sv_u2.y));
+
+            float4* dst4 = reinterpret_cast<float4*>(
+                down_partials_batch + (static_cast<size_t>(m) * num_slots + layer.top_k) * K + gcol);
+            dst4[0] = make_float4(v0 * sv01.x * ws, v1 * sv01.y * ws, v2 * sv23.x * ws, v3 * sv23.y * ws);
+
+            __threadfence();
+            int is_last_m = 0;
+            if (lane_id == 0) {
+                const int ctr_idx = m * n_chunks + n_chunk;
+                const uint32_t done = __hip_atomic_fetch_add(
+                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                if (done == static_cast<uint32_t>(num_slots)) {
+                    __hip_atomic_store(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    is_last_m = 1;
+                }
+            }
+            if (__shfl(is_last_m, 0, 32)) {
+                const float* dp_m = down_partials_batch + static_cast<size_t>(m) * num_slots * K + gcol;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < 9; ++s) {
+                    const float* sp = dp_m + static_cast<size_t>(s) * K;
+                    float2 a = load_l2_f2(sp);
+                    float2 b = load_l2_f2(sp + 2);
+                    s0 += a.x; s1 += a.y; s2 += b.x; s3 += b.y;
+                }
+                __half2* y2 = reinterpret_cast<__half2*>(y_out_batch + static_cast<size_t>(m) * K + gcol);
+                y2[0] = __floats2half2_rn(s0, s1);
+                y2[1] = __floats2half2_rn(s2, s3);
+            }
+        }
+    } else {
+        const int rwg     = wg - n_chunks;
+        const int n_chunk = rwg & 15;
+        const int u       = rwg >> 4;
+        const int num_u   = g_moe_dedup[bank].num_unique;
+        if (u >= num_u) return;
+
+        const MoeDedupEntry entry = g_moe_dedup[bank].entries[u];
+        const int eid = entry.eid;
+        const uint32_t tok_mask = entry.tok_mask;
+        const uint32_t slot_pack = entry.slot_pack;
+
+        uint32_t act_m_pack = 0u;
+        uint32_t act_slot_pack = 0u;
+        int cnt = 0;
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            if (tok_mask & (1u << m)) {
+                act_m_pack |= static_cast<uint32_t>(m) << (cnt * 8);
+                act_slot_pack |= ((slot_pack >> (m * 8)) & 0xFFu) << (cnt * 8);
+                ++cnt;
+            }
+        }
+
+        const int nb = (n_chunk << 3) + warp_id;
+
+        __shared__ __half s_x[M_BATCH][512];
+        const int grp = tid >> 6;  // 0..3
+        const int idx = tid & 63;  // 0..63
+        if (grp < cnt) {
+            const int m    = static_cast<int>((act_m_pack >> (grp * 8)) & 0xFFu);
+            const int slot = static_cast<int>((act_slot_pack >> (grp * 8)) & 0xFFu);
+            const uint4* src4 = reinterpret_cast<const uint4*>(
+                inter_rot_batch + (static_cast<size_t>(m) * num_slots + slot) * I);
+            reinterpret_cast<uint4*>(s_x[grp])[idx] = src4[idx];
+        }
+        moe_lds_barrier();
+
+        constexpr int kTileU32 = DOWN_BPW * 8;
+        constexpr int tiles_k = 512 >> 4;
+        constexpr int tiles_n = 2048 >> 4;
+        constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+        const int r_in_tile = (lane_id & 3) << 1;
+
+        constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * 16 * DOWN_BPW;
+        const uint32_t* ptr = readfirstlane_u32_ptr(
+            reinterpret_cast<const uint32_t*>(layer.down_trellis + eid * routed_down_u16_stride) +
+            static_cast<size_t>(nb) * kTileU32);
+
+        float acc_lo[M_BATCH], acc_hi[M_BATCH];
+        #pragma unroll
+        for (int t = 0; t < M_BATCH; ++t) { acc_lo[t] = 0.0f; acc_hi[t] = 0.0f; }
+
+        TrellisRaw<DOWN_BPW> raw_cur = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
+        ptr += k_stride_u32;
+        #pragma unroll 4
+        for (int kb = 0; kb < tiles_k - 1; ++kb) {
+            TrellisRaw<DOWN_BPW> raw_nxt = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
+            ptr += k_stride_u32;
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<DOWN_BPW>(raw_cur, lane_id, f00, f01, f10, f11);
+            raw_cur = raw_nxt;
+            const int k_base = (kb << 4) + r_in_tile;
+            #pragma unroll
+            for (int t = 0; t < M_BATCH; ++t) {
+                if (t < cnt) {
+                    const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_base);
+                    const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_base + 8);
+                    acc_lo[t] = fdot2_h2(x0, f00, acc_lo[t]);
+                    acc_lo[t] = fdot2_h2(x1, f01, acc_lo[t]);
+                    acc_hi[t] = fdot2_h2(x0, f10, acc_hi[t]);
+                    acc_hi[t] = fdot2_h2(x1, f11, acc_hi[t]);
+                }
+            }
+        }
+        {
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<DOWN_BPW>(raw_cur, lane_id, f00, f01, f10, f11);
+            const int k_last = ((tiles_k - 1) << 4) + r_in_tile;
+            #pragma unroll
+            for (int t = 0; t < M_BATCH; ++t) {
+                if (t < cnt) {
+                    const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_last);
+                    const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_last + 8);
+                    acc_lo[t] = fdot2_h2(x0, f00, acc_lo[t]);
+                    acc_lo[t] = fdot2_h2(x1, f01, acc_lo[t]);
+                    acc_hi[t] = fdot2_h2(x0, f10, acc_hi[t]);
+                    acc_hi[t] = fdot2_h2(x1, f11, acc_hi[t]);
+                }
+            }
+        }
+
+        __shared__ float s_out[M_BATCH][128];
+        #pragma unroll
+        for (int t = 0; t < M_BATCH; ++t) {
+            if (t < cnt) {
+                float lo = quad_sum_f32(acc_lo[t]);
+                float hi = quad_sum_f32(acc_hi[t]);
+                if ((lane_id & 3) == 0) {
+                    const int lc = warp_id * 16 + (lane_id >> 2);
+                    s_out[t][lc]     = lo;
+                    s_out[t][lc + 8] = hi;
+                }
+            }
+        }
+        moe_lds_barrier();
+
+        if (warp_id < cnt) {
+            const int t    = warp_id;
+            const int m    = static_cast<int>((act_m_pack >> (t * 8)) & 0xFFu);
+            const int slot = static_cast<int>((act_slot_pack >> (t * 8)) & 0xFFu);
+            const float w_scale = topk_weights_batch[static_cast<size_t>(m) * 8 + slot];
+
+            const int c4 = lane_id << 2;
+            const int gcol = (n_chunk << 7) + c4;
+            float v0 = s_out[t][c4 + 0], v1 = s_out[t][c4 + 1], v2 = s_out[t][c4 + 2], v3 = s_out[t][c4 + 3];
             wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
 
             const __half* d_svh = layer.down_svh + static_cast<size_t>(eid) * K;
@@ -1683,24 +2298,30 @@ void moe_grouped_wmma_16x64_kernel(
     const int nb_warp = (bn >> 4) + warp;
     const uint32_t* b_ptr = trellis_u32 + static_cast<size_t>(nb_warp) * kTileU32;
 
-    __shared__ _Float16 s_A[2][16][18];
-    __shared__ _Float16 s_B[2][16][66];
+    __shared__ uint32_t s_A[2][16][12];
+    __shared__ uint32_t s_B[2][64][12];
 
     moe_fp32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
-    const int k_off = lane_hi * 8;
-    const int dq_r0 = (lane & 3) << 1;
-    const int dq_c0 = lane >> 2;
-    const int col_off = warp * 16 + dq_c0;
+    const int r_pair  = lane & 3;
+    const int col_off = warp * 16 + (lane >> 2);
     const int n_col   = warp * 16 + lane_lo;
 
+    auto store_b = [&](int slot, __half2 f00, __half2 f01, __half2 f10, __half2 f11) {
+        s_B[slot][col_off    ][r_pair + 0] = *reinterpret_cast<const uint32_t*>(&f00);
+        s_B[slot][col_off    ][r_pair + 4] = *reinterpret_cast<const uint32_t*>(&f01);
+        s_B[slot][col_off + 8][r_pair + 0] = *reinterpret_cast<const uint32_t*>(&f10);
+        s_B[slot][col_off + 8][r_pair + 4] = *reinterpret_cast<const uint32_t*>(&f11);
+    };
+
     if ((tiles_k & 1) == 0) {
-        // 2-K-tile (K=32) software-pipelined unroll: 2x MLP on GDDR6 trellis loads, 64-bit s_A loads, 2x fewer barriers!
+        // 2-K-tile (K=32) software-pipelined unroll: 2x MLP on GDDR6 trellis loads, 64-bit s_A loads,
+        // column-major s_B (4x ds_store_b32, 1x ds_load_b128), and moe_lds_barrier (zero global_inv)!
         const int a_row = tid >> 3;               // 0..15
         const int a_sub = (tid >> 2) & 1;         // 0 or 1
-        const int a_c4  = (tid & 3) << 2;         // 0, 4, 8, 12
+        const int a_u2  = (tid & 3) << 1;         // 0, 2, 4, 6 (u32 indices = 4 halfs each)
         const bool a_valid = (a_row < cnt);
 
         TrellisRaw<BITS> raw_cur0 = load_trellis_raw<BITS>(b_ptr, lane);
@@ -1715,66 +2336,44 @@ void moe_grouped_wmma_16x64_kernel(
                 b_ptr += 2 * k_stride_u32;
             }
 
-            const int k_base = (kb << 4) + (a_sub << 4) + a_c4;
+            const int k_base = (kb << 4) + (a_sub << 4) + (a_u2 << 1);
             if (a_valid) {
                 const uint2 v = *reinterpret_cast<const uint2*>(
                     x_rot + static_cast<size_t>(start_row + a_row) * K + k_base);
-                const _Float16* f = reinterpret_cast<const _Float16*>(&v);
-                s_A[a_sub][a_row][a_c4 + 0] = f[0];
-                s_A[a_sub][a_row][a_c4 + 1] = f[1];
-                s_A[a_sub][a_row][a_c4 + 2] = f[2];
-                s_A[a_sub][a_row][a_c4 + 3] = f[3];
+                s_A[a_sub][a_row][a_u2 + 0] = v.x;
+                s_A[a_sub][a_row][a_u2 + 1] = v.y;
             } else {
-                s_A[a_sub][a_row][a_c4 + 0] = static_cast<_Float16>(0.0f);
-                s_A[a_sub][a_row][a_c4 + 1] = static_cast<_Float16>(0.0f);
-                s_A[a_sub][a_row][a_c4 + 2] = static_cast<_Float16>(0.0f);
-                s_A[a_sub][a_row][a_c4 + 3] = static_cast<_Float16>(0.0f);
+                s_A[a_sub][a_row][a_u2 + 0] = 0u;
+                s_A[a_sub][a_row][a_u2 + 1] = 0u;
             }
 
             {
                 __half2 f00, f01, f10, f11;
                 decode_trellis_raw<BITS>(raw_cur0, lane, f00, f01, f10, f11);
-                s_B[0][dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-                s_B[0][dq_r0 + 1][col_off]     = static_cast<_Float16>(__high2float(f00));
-                s_B[0][dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-                s_B[0][dq_r0 + 9][col_off]     = static_cast<_Float16>(__high2float(f01));
-                s_B[0][dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-                s_B[0][dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__high2float(f10));
-                s_B[0][dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-                s_B[0][dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__high2float(f11));
+                store_b(0, f00, f01, f10, f11);
             }
             {
                 __half2 f00, f01, f10, f11;
                 decode_trellis_raw<BITS>(raw_cur1, lane, f00, f01, f10, f11);
-                s_B[1][dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-                s_B[1][dq_r0 + 1][col_off]     = static_cast<_Float16>(__high2float(f00));
-                s_B[1][dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-                s_B[1][dq_r0 + 9][col_off]     = static_cast<_Float16>(__high2float(f01));
-                s_B[1][dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-                s_B[1][dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__high2float(f10));
-                s_B[1][dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-                s_B[1][dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__high2float(f11));
+                store_b(1, f00, f01, f10, f11);
             }
             raw_cur0 = raw_nxt0;
             raw_cur1 = raw_nxt1;
-            __syncthreads();
+            moe_lds_barrier();
 
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
-                moe_fp16x8 a_frag;
-                moe_fp16x8 b_frag;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    a_frag[k] = s_A[s][lane_lo][k_off + k];
-                    b_frag[k] = s_B[s][k_off + k][n_col];
-                }
+                const uint4 av = *reinterpret_cast<const uint4*>(&s_A[s][lane_lo][lane_hi * 4]);
+                const uint4 bv = *reinterpret_cast<const uint4*>(&s_B[s][n_col  ][lane_hi * 4]);
+                const moe_fp16x8 a_frag = *reinterpret_cast<const moe_fp16x8*>(&av);
+                const moe_fp16x8 b_frag = *reinterpret_cast<const moe_fp16x8*>(&bv);
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
             }
-            __syncthreads();
+            moe_lds_barrier();
         }
     } else {
         const int a_row = tid >> 3;
-        const int a_col = (tid & 7) << 1;
+        const int a_u32 = tid & 7;
         const bool a_valid = (a_row < cnt);
 
         TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
@@ -1787,37 +2386,21 @@ void moe_grouped_wmma_16x64_kernel(
                 b_ptr += k_stride_u32;
             }
             const int k_base = kb << 4;
-            if (a_valid) {
-                const _Float16* src = reinterpret_cast<const _Float16*>(
-                    x_rot + static_cast<size_t>(start_row + a_row) * K + k_base + a_col);
-                s_A[0][a_row][a_col + 0] = src[0];
-                s_A[0][a_row][a_col + 1] = src[1];
-            } else {
-                s_A[0][a_row][a_col + 0] = static_cast<_Float16>(0.0f);
-                s_A[0][a_row][a_col + 1] = static_cast<_Float16>(0.0f);
-            }
+            s_A[0][a_row][a_u32] = a_valid
+                ? reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(start_row + a_row) * K + k_base)[a_u32]
+                : 0u;
             __half2 f00, f01, f10, f11;
             decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
             raw_cur = raw_nxt;
-            s_B[0][dq_r0 + 0][col_off]     = static_cast<_Float16>(__half2float(__low2half(f00)));
-            s_B[0][dq_r0 + 1][col_off]     = static_cast<_Float16>(__high2float(f00));
-            s_B[0][dq_r0 + 8][col_off]     = static_cast<_Float16>(__half2float(__low2half(f01)));
-            s_B[0][dq_r0 + 9][col_off]     = static_cast<_Float16>(__high2float(f01));
-            s_B[0][dq_r0 + 0][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f10)));
-            s_B[0][dq_r0 + 1][col_off + 8] = static_cast<_Float16>(__high2float(f10));
-            s_B[0][dq_r0 + 8][col_off + 8] = static_cast<_Float16>(__half2float(__low2half(f11)));
-            s_B[0][dq_r0 + 9][col_off + 8] = static_cast<_Float16>(__high2float(f11));
-            __syncthreads();
+            store_b(0, f00, f01, f10, f11);
+            moe_lds_barrier();
 
-            moe_fp16x8 a_frag;
-            moe_fp16x8 b_frag;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                a_frag[k] = s_A[0][lane_lo][k_off + k];
-                b_frag[k] = s_B[0][k_off + k][n_col];
-            }
+            const uint4 av = *reinterpret_cast<const uint4*>(&s_A[0][lane_lo][lane_hi * 4]);
+            const uint4 bv = *reinterpret_cast<const uint4*>(&s_B[0][n_col  ][lane_hi * 4]);
+            const moe_fp16x8 a_frag = *reinterpret_cast<const moe_fp16x8*>(&av);
+            const moe_fp16x8 b_frag = *reinterpret_cast<const moe_fp16x8*>(&bv);
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
-            __syncthreads();
+            moe_lds_barrier();
         }
     }
 
@@ -1984,32 +2567,60 @@ void moe_decode_exl3_batch(
                 layer, d_x, scratch.router_logits, scratch.topk_ids, scratch.topk_weights,
                 scratch.shared_gate, scratch.down_partials, scratch.inter_rot);
 
-            // K2: Pure Routed {2,3,4}-bpw Gate+Up (512 threads = 2x intra-block SK x 2x inter-block SK = SK4)
+            // K2: Pure Routed {2,3,4}-bpw Gate+Up (deduplicated across M for M=2..4!)
             const int gu_wgs = MB * layer.top_k * 8;
-            if (layer.gate_bpw == 2) {
-                moe_routed_gate_up_sk2_512t_kernel<2><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                    layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
-            } else if (layer.gate_bpw == 3) {
-                moe_routed_gate_up_sk2_512t_kernel<3><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                    layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
-            } else {
-                moe_routed_gate_up_sk2_512t_kernel<4><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                    layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
-            }
+            if constexpr (MB == 1) {
+                if (layer.gate_bpw == 2) {
+                    moe_routed_gate_up_sk2_512t_kernel<2><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+                } else if (layer.gate_bpw == 3) {
+                    moe_routed_gate_up_sk2_512t_kernel<3><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+                } else {
+                    moe_routed_gate_up_sk2_512t_kernel<4><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+                }
 
-            // K3: Unified Shared+Routed Down-Proj + Inline float2 L2 Reduction -> d_y
-            if (layer.down_bpw == 4) {
-                moe_down_reduce_fused_kernel<4, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                    layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
-                    scratch.shared_gate, scratch.down_partials, d_y);
-            } else if (layer.down_bpw == 3) {
-                moe_down_reduce_fused_kernel<3, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                    layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
-                    scratch.shared_gate, scratch.down_partials, d_y);
+                // K3: Unified Shared+Routed Down-Proj + Inline float2 L2 Reduction -> d_y
+                if (layer.down_bpw == 4) {
+                    moe_down_reduce_fused_kernel<4, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
+                        scratch.shared_gate, scratch.down_partials, d_y);
+                } else if (layer.down_bpw == 3) {
+                    moe_down_reduce_fused_kernel<3, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
+                        scratch.shared_gate, scratch.down_partials, d_y);
+                } else {
+                    moe_down_reduce_fused_kernel<2, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
+                        scratch.shared_gate, scratch.down_partials, d_y);
+                }
             } else {
-                moe_down_reduce_fused_kernel<2, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                    layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
-                    scratch.shared_gate, scratch.down_partials, d_y);
+                if (layer.gate_bpw == 2) {
+                    moe_routed_gate_up_dedup_kernel<2, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.down_partials, scratch.inter_rot);
+                } else if (layer.gate_bpw == 3) {
+                    moe_routed_gate_up_dedup_kernel<3, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.down_partials, scratch.inter_rot);
+                } else {
+                    moe_routed_gate_up_dedup_kernel<4, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.down_partials, scratch.inter_rot);
+                }
+
+                // K3: Unified Shared + Deduplicated Routed Down-Proj + Inline float2 L2 Reduction -> d_y
+                if (layer.down_bpw == 4) {
+                    moe_down_reduce_dedup_kernel<4, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_weights,
+                        scratch.shared_gate, scratch.down_partials, d_y);
+                } else if (layer.down_bpw == 3) {
+                    moe_down_reduce_dedup_kernel<3, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_weights,
+                        scratch.shared_gate, scratch.down_partials, d_y);
+                } else {
+                    moe_down_reduce_dedup_kernel<2, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_weights,
+                        scratch.shared_gate, scratch.down_partials, d_y);
+                }
             }
         };
 

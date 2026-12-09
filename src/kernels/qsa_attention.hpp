@@ -14,11 +14,13 @@ struct alignas(2) Int4Group32 {
 };
 static_assert(sizeof(Int4Group32) == 18, "Int4Group32 must be 18 bytes");
 
-// Compressed QSA Indexer Key (1 head x 128 dim, 1 entry per 4 tokens, INT8 + scale = 130 bytes)
-struct alignas(2) Int8Vec128 {
-    __half scale;
+// Compressed QSA Indexer Key (1 head x 128 dim, 1 entry per 4 tokens, 16B-aligned INT8 + scale = 144 bytes)
+struct alignas(16) Int8Vec128 {
     int8_t q[128];
+    __half scale;
+    uint8_t pad[14];
 };
+static_assert(sizeof(Int8Vec128) == 144, "Int8Vec128 must be 144 bytes (16B aligned)");
 
 struct QsaConfig {
     static constexpr int kIdxScoreBatch = 32;  // mini-batch width for WMMA QSA indexer scoring

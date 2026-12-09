@@ -15,21 +15,65 @@ __device__ __forceinline__ float dn_fdot2_h2(__half2 a, __half2 b, float acc) {
     return __builtin_amdgcn_fdot2(va, vb, acc, false);
 }
 
+constexpr float kDnLog2E = 1.44269504088896340736f;
+
+__device__ __forceinline__ void dn_lds_barrier() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile(
+        "s_wait_dscnt 0\n\t"
+        "s_barrier_signal -1\n\t"
+        "s_barrier_wait -1"
+        ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ float dn_lane_xor1_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, true));
+}
+__device__ __forceinline__ float dn_lane_xor2_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, true));
+}
+__device__ __forceinline__ float dn_lane_xor4_f32(float v) {
+    int vi = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlane16(vi, vi, 0x32107654u, 0xBA98FEDCu, false, false));
+}
+__device__ __forceinline__ float dn_lane_xor8_f32(float v) {
+    int vi = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlane16(vi, vi, 0xFEDCBA98u, 0x76543210u, false, false));
+}
+__device__ __forceinline__ float dn_lane_xor16_f32(float v) {
+    int vi = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xFEDCBA98u, false, false));
+}
+
 __device__ __forceinline__ float silu_f(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + exp2f(-x * kDnLog2E));
 }
 
 __device__ __forceinline__ float sigmoid_f(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + exp2f(-x * kDnLog2E));
 }
 
 __device__ __forceinline__ float softplus_f(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
+__device__ __forceinline__ float halfwarp_sum16(float v) {
+    v += dn_lane_xor1_f32(v);
+    v += dn_lane_xor2_f32(v);
+    v += dn_lane_xor4_f32(v);
+    v += dn_lane_xor8_f32(v);
+    return v;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    v += dn_lane_xor1_f32(v);
+    v += dn_lane_xor2_f32(v);
+    v += dn_lane_xor4_f32(v);
+    v += dn_lane_xor8_f32(v);
+    v += dn_lane_xor16_f32(v);
     return v;
 }
 
@@ -65,10 +109,11 @@ void deltanet_conv1d_silu_kernel(
     qkv_out[c] = __float2half_rn(silu_f(acc));
 }
 
-// One 128-thread workgroup (4 Wave32s) per value head (32 heads total).
-// Thread i in [0..127] owns row i of S[hv, i, 0..127] (32 float4 loads/stores).
-// Single pass over the 2 MiB FP32 state: reads S once, updates in-place, emits normed+gated out.
-__global__ __launch_bounds__(128)
+// Spill-free 1024-thread (32 Wave32s) per value head (32 heads = 1 WG on every WGP = 1024 waves!):
+// Each 16-lane half-warp owns 2 rows (hw, hw+64) of S[hv, 128, 128]; each lane holds 2 float4/row
+// (only 16 state floats/thread -> 0 scratch spills!), issuing exact 256B cacheline-coalesced loads/stores
+// and 2x LDS reuse of normalized q & k across both rows.
+__global__ __launch_bounds__(1024)
 void deltanet_recurrent_decode_kernel(
     const __half* __restrict__ q,
     const __half* __restrict__ k,
@@ -88,85 +133,119 @@ void deltanet_recurrent_decode_kernel(
 {
     const int hv = blockIdx.x;
     if (hv >= num_v_heads) return;
-    const int hk = (hv * num_k_heads) / num_v_heads;  // 2:1 GQA key-head mapping
-    const int tid = threadIdx.x;                       // 0..127
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
+    const int hk = (hv * num_k_heads) / num_v_heads;
+    const int tid = threadIdx.x;          // 0..1023
+    const int lane = tid & 31;            // 0..31
+    const int warp = tid >> 5;            // 0..31
+    const int hw = tid >> 4;              // 0..63 (owns rows hw and hw + 64)
+    const int c  = tid & 15;              // 0..15 (owns float4 cols c and 16 + c)
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
-    __shared__ float s_warp[4];
+    __shared__ float s_warp_q[4];
+    __shared__ float s_warp_k[4];
+    __shared__ float s_o_sq[32];
 
-    // Load & L2-normalize q[hk] and k[hk]
-    const float q_raw = __half2float(q[hk * 128 + tid]);
-    const float k_raw = __half2float(k[hk * 128 + tid]);
+    // Load & L2-normalize q[hk] and k[hk] using first 4 warps (tid < 128)
+    float q_raw = 0.0f, k_raw = 0.0f;
+    if (tid < 128) {
+        q_raw = __half2float(q[hk * 128 + tid]);
+        k_raw = __half2float(k[hk * 128 + tid]);
+        const float q_sq = warp_sum(q_raw * q_raw);
+        const float k_sq = warp_sum(k_raw * k_raw);
+        if (lane == 0) {
+            s_warp_q[warp] = q_sq;
+            s_warp_k[warp] = k_sq;
+        }
+    }
 
-    float q_sq = warp_sum(q_raw * q_raw);
-    float k_sq = warp_sum(k_raw * k_raw);
-    if (lane == 0) s_warp[warp] = q_sq;
-    __syncthreads();
-    float q_norm = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) + 1e-6f) * 0.08838834764831845f;
-    __syncthreads();
-    if (lane == 0) s_warp[warp] = k_sq;
-    __syncthreads();
-    float k_norm = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) + 1e-6f);
+    // Overlap 256B-coalesced GDDR6 state loads with Q/K norm barrier!
+    float4* s_rowA = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + hw) * 128);
+    float4* s_rowB = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + (hw + 64)) * 128);
+    float4 rA0 = s_rowA[c];
+    float4 rA1 = s_rowA[16 + c];
+    float4 rB0 = s_rowB[c];
+    float4 rB1 = s_rowB[16 + c];
 
-    s_q[tid] = q_raw * q_norm;
-    s_k[tid] = k_raw * k_norm;
-    __syncthreads();
+    dn_lds_barrier();
 
-    // Compute scalar decay alpha and delta learning rate beta for head hv
+    if (tid < 128) {
+        const float q_norm = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) + 1e-6f) * 0.08838834764831845f;
+        const float k_norm = rsqrtf((s_warp_k[0] + s_warp_k[1] + s_warp_k[2] + s_warp_k[3]) + 1e-6f);
+        s_q[tid] = q_raw * q_norm;
+        s_k[tid] = k_raw * k_norm;
+    }
+    dn_lds_barrier();
+
     const float g = -expf(A_log[hv]) * softplus_f(__half2float(a[hv]) + dt_bias[hv]);
     const float alpha = expf(g);
-    const float beta = 1.0f / (1.0f + expf(-__half2float(b[hv])));
-    const float vi = __half2float(v[hv * 128 + tid]);
+    const float beta = sigmoid_f(__half2float(b[hv]));
 
-    float4* s_row = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + tid) * 128);
     const float4* k4 = reinterpret_cast<const float4*>(s_k);
     const float4* q4 = reinterpret_cast<const float4*>(s_q);
+    const float4 k0 = k4[c];
+    const float4 k1 = k4[16 + c];
+    const float4 q0 = q4[c];
+    const float4 q1 = q4[16 + c];
 
-    // Pass 1: load row into registers (32 float4 = 128 floats -> fits in 128 VGPRs) and dot with k
-    float4 r[32];
-    float pred = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        r[j] = s_row[j];
-        const float4 kj = k4[j];
-        pred = fmaf(r[j].x, kj.x, pred);
-        pred = fmaf(r[j].y, kj.y, pred);
-        pred = fmaf(r[j].z, kj.z, pred);
-        pred = fmaf(r[j].w, kj.w, pred);
+    // Row A = hw, Row B = hw + 64
+    float predA = fmaf(rA0.x, k0.x, fmaf(rA0.y, k0.y, fmaf(rA0.z, k0.z, rA0.w * k0.w)));
+    predA = fmaf(rA1.x, k1.x, fmaf(rA1.y, k1.y, fmaf(rA1.z, k1.z, fmaf(rA1.w, k1.w, predA))));
+    float predB = fmaf(rB0.x, k0.x, fmaf(rB0.y, k0.y, fmaf(rB0.z, k0.z, rB0.w * k0.w)));
+    predB = fmaf(rB1.x, k1.x, fmaf(rB1.y, k1.y, fmaf(rB1.z, k1.z, fmaf(rB1.w, k1.w, predB))));
+
+    predA = halfwarp_sum16(predA);
+    predB = halfwarp_sum16(predB);
+
+    const float vA = __half2float(v[hv * 128 + hw]);
+    const float vB = __half2float(v[hv * 128 + hw + 64]);
+    const float dA = beta * (vA - alpha * predA);
+    const float dB = beta * (vB - alpha * predB);
+
+    rA0.x = fmaf(alpha, rA0.x, dA * k0.x); rA0.y = fmaf(alpha, rA0.y, dA * k0.y);
+    rA0.z = fmaf(alpha, rA0.z, dA * k0.z); rA0.w = fmaf(alpha, rA0.w, dA * k0.w);
+    rA1.x = fmaf(alpha, rA1.x, dA * k1.x); rA1.y = fmaf(alpha, rA1.y, dA * k1.y);
+    rA1.z = fmaf(alpha, rA1.z, dA * k1.z); rA1.w = fmaf(alpha, rA1.w, dA * k1.w);
+
+    rB0.x = fmaf(alpha, rB0.x, dB * k0.x); rB0.y = fmaf(alpha, rB0.y, dB * k0.y);
+    rB0.z = fmaf(alpha, rB0.z, dB * k0.z); rB0.w = fmaf(alpha, rB0.w, dB * k0.w);
+    rB1.x = fmaf(alpha, rB1.x, dB * k1.x); rB1.y = fmaf(alpha, rB1.y, dB * k1.y);
+    rB1.z = fmaf(alpha, rB1.z, dB * k1.z); rB1.w = fmaf(alpha, rB1.w, dB * k1.w);
+
+    s_rowA[c]      = rA0;
+    s_rowA[16 + c] = rA1;
+    s_rowB[c]      = rB0;
+    s_rowB[16 + c] = rB1;
+
+    float oA = fmaf(rA0.x, q0.x, fmaf(rA0.y, q0.y, fmaf(rA0.z, q0.z, rA0.w * q0.w)));
+    oA = fmaf(rA1.x, q1.x, fmaf(rA1.y, q1.y, fmaf(rA1.z, q1.z, fmaf(rA1.w, q1.w, oA))));
+    float oB = fmaf(rB0.x, q0.x, fmaf(rB0.y, q0.y, fmaf(rB0.z, q0.z, rB0.w * q0.w)));
+    oB = fmaf(rB1.x, q1.x, fmaf(rB1.y, q1.y, fmaf(rB1.z, q1.z, fmaf(rB1.w, q1.w, oB))));
+
+    oA = halfwarp_sum16(oA);
+    oB = halfwarp_sum16(oB);
+
+    // Each warp has 2 half-warps (lane==0 and lane==16), covering 4 output rows total.
+    const float my_sq = (c == 0) ? (oA * oA + oB * oB) : 0.0f;
+    const float w_sq = my_sq + dn_lane_xor16_f32(my_sq);
+    if (lane == 0) s_o_sq[warp] = w_sq;
+    dn_lds_barrier();
+
+    if (warp == 0) {
+        const float tot = warp_sum(s_o_sq[lane]);
+        if (lane == 0) s_o_sq[0] = rsqrtf(tot * (1.0f / 128.0f) + rms_eps);
     }
+    dn_lds_barrier();
 
-    const float delta = beta * (vi - alpha * pred);
-
-    // Update S_new = alpha * S + delta * k^T, store back once, and dot with q in registers
-    float o_val = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float4 kj = k4[j];
-        const float4 qj = q4[j];
-        r[j].x = fmaf(alpha, r[j].x, delta * kj.x);
-        r[j].y = fmaf(alpha, r[j].y, delta * kj.y);
-        r[j].z = fmaf(alpha, r[j].z, delta * kj.z);
-        r[j].w = fmaf(alpha, r[j].w, delta * kj.w);
-        s_row[j] = r[j];
-
-        o_val = fmaf(r[j].x, qj.x, o_val);
-        o_val = fmaf(r[j].y, qj.y, o_val);
-        o_val = fmaf(r[j].z, qj.z, o_val);
-        o_val = fmaf(r[j].w, qj.w, o_val);
+    if (c == 0) {
+        const float inv_rms = s_o_sq[0];
+        const float zA = __half2float(z[hv * 128 + hw]);
+        const float zB = __half2float(z[hv * 128 + hw + 64]);
+        const float gA = output_gate_sigmoid ? sigmoid_f(zA) : silu_f(zA);
+        const float gB = output_gate_sigmoid ? sigmoid_f(zB) : silu_f(zB);
+        out[hv * 128 + hw]      = __float2half_rn(oA * inv_rms * __half2float(norm_w[hw])      * gA);
+        out[hv * 128 + hw + 64] = __float2half_rn(oB * inv_rms * __half2float(norm_w[hw + 64]) * gB);
     }
-
-    // Fused per-head RMSNorm + sigmoid/SiLU(z) output gate
-    float o_sq = warp_sum(o_val * o_val);
-    if (lane == 0) s_warp[warp] = o_sq;
-    __syncthreads();
-    const float inv_rms = rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) / 128.0f + rms_eps);
-    const float zv = __half2float(z[hv * 128 + tid]);
-    const float z_gate = output_gate_sigmoid ? sigmoid_f(zv) : silu_f(zv);
-    const float gated = o_val * inv_rms * __half2float(norm_w[tid]) * z_gate;
-    out[hv * 128 + tid] = __float2half_rn(gated);
 }
 
 __global__ __launch_bounds__(256)
@@ -312,8 +391,9 @@ void deltanet_proj_ab_general_m_kernel(
     }
 }
 
-// Single-pass M-token (M in 1..4) FP32 DeltaNet: loads S ONCE, updates M times in registers, stores ONCE!
-__global__ __launch_bounds__(128)
+// Spill-free single-pass M-token (M in 1..4) FP32 DeltaNet (1024 threads = 32 Wave32s/head):
+// Loads S ONCE (16 floats/thread, 256B coalesced, 0 spills), updates M times in VGPRs, stores ONCE!
+__global__ __launch_bounds__(1024)
 void deltanet_recurrent_decode_batch_kernel(
     const __half* __restrict__ qkv_conv,  // [M, 8192]
     const __half* __restrict__ z,         // [M, 4096]
@@ -333,24 +413,30 @@ void deltanet_recurrent_decode_batch_kernel(
     const int hv = blockIdx.x;
     if (hv >= num_v_heads) return;
     const int hk = (hv * num_k_heads) / num_v_heads;
-    const int tid = threadIdx.x;
+    const int tid = threadIdx.x;          // 0..1023
     const int lane = tid & 31;
     const int warp = tid >> 5;
+    const int hw = tid >> 4;              // 0..63
+    const int c  = tid & 15;              // 0..15
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float s_warp_q[4];
     __shared__ float s_warp_k[4];
+    __shared__ float s_o_sq[32];
 
     const float neg_exp_A = -expf(A_log[hv]);
     const float dt_b = dt_bias[hv];
-    const float nw = __half2float(norm_w[tid]);
+    const float nwA = (c == 0) ? __half2float(norm_w[hw]) : 0.0f;
+    const float nwB = (c == 0) ? __half2float(norm_w[hw + 64]) : 0.0f;
 
-    // Load 128-float state row ONCE into registers!
-    float4* s_row = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + tid) * 128);
-    float4 r[32];
-    #pragma unroll
-    for (int j = 0; j < 32; ++j) r[j] = s_row[j];
+    // Load 256B-coalesced state rows ONCE into 16 VGPRs!
+    float4* s_rowA = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + hw) * 128);
+    float4* s_rowB = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + (hw + 64)) * 128);
+    float4 rA0 = s_rowA[c];
+    float4 rA1 = s_rowA[16 + c];
+    float4 rB0 = s_rowB[c];
+    float4 rB1 = s_rowB[16 + c];
 
     const float4* k4 = reinterpret_cast<const float4*>(s_k);
     const float4* q4 = reinterpret_cast<const float4*>(s_q);
@@ -359,67 +445,95 @@ void deltanet_recurrent_decode_batch_kernel(
         const size_t ab_idx = static_cast<size_t>(m) * num_v_heads + hv;
         const float g = neg_exp_A * softplus_f(__half2float(a[ab_idx]) + dt_b);
         const float alpha = expf(g);
-        const float beta = 1.0f / (1.0f + expf(-__half2float(b[ab_idx])));
+        const float beta = sigmoid_f(__half2float(b[ab_idx]));
 
         const __half* qkv_m = qkv_conv + static_cast<size_t>(m) * 8192;
-        const float q_raw = __half2float(qkv_m[hk * 128 + tid]);
-        const float k_raw = __half2float(qkv_m[2048 + hk * 128 + tid]);
-        const float vi    = __half2float(qkv_m[4096 + hv * 128 + tid]);
-
-        float q_sq = warp_sum(q_raw * q_raw);
-        float k_sq = warp_sum(k_raw * k_raw);
-        if (lane == 0) {
-            s_warp_q[warp] = q_sq;
-            s_warp_k[warp] = k_sq;
+        float q_raw = 0.0f, k_raw = 0.0f;
+        if (tid < 128) {
+            q_raw = __half2float(qkv_m[hk * 128 + tid]);
+            k_raw = __half2float(qkv_m[2048 + hk * 128 + tid]);
+            const float q_sq = warp_sum(q_raw * q_raw);
+            const float k_sq = warp_sum(k_raw * k_raw);
+            if (lane == 0) {
+                s_warp_q[warp] = q_sq;
+                s_warp_k[warp] = k_sq;
+            }
         }
-        __syncthreads();
-        float q_norm = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) + 1e-6f) * 0.08838834764831845f;
-        float k_norm = rsqrtf((s_warp_k[0] + s_warp_k[1] + s_warp_k[2] + s_warp_k[3]) + 1e-6f);
+        dn_lds_barrier();
 
-        s_q[tid] = q_raw * q_norm;
-        s_k[tid] = k_raw * k_norm;
-        __syncthreads();
-
-        float pred = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            const float4 kj = k4[j];
-            pred = fmaf(r[j].x, kj.x, pred);
-            pred = fmaf(r[j].y, kj.y, pred);
-            pred = fmaf(r[j].z, kj.z, pred);
-            pred = fmaf(r[j].w, kj.w, pred);
+        if (tid < 128) {
+            const float q_norm = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) + 1e-6f) * 0.08838834764831845f;
+            const float k_norm = rsqrtf((s_warp_k[0] + s_warp_k[1] + s_warp_k[2] + s_warp_k[3]) + 1e-6f);
+            s_q[tid] = q_raw * q_norm;
+            s_k[tid] = k_raw * k_norm;
         }
-        const float delta = beta * (vi - alpha * pred);
+        dn_lds_barrier();
 
-        float o_val = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            const float4 kj = k4[j];
-            const float4 qj = q4[j];
-            r[j].x = fmaf(alpha, r[j].x, delta * kj.x);
-            r[j].y = fmaf(alpha, r[j].y, delta * kj.y);
-            r[j].z = fmaf(alpha, r[j].z, delta * kj.z);
-            r[j].w = fmaf(alpha, r[j].w, delta * kj.w);
-            o_val = fmaf(r[j].x, qj.x, o_val);
-            o_val = fmaf(r[j].y, qj.y, o_val);
-            o_val = fmaf(r[j].z, qj.z, o_val);
-            o_val = fmaf(r[j].w, qj.w, o_val);
+        const float4 k0 = k4[c];
+        const float4 k1 = k4[16 + c];
+        const float4 q0 = q4[c];
+        const float4 q1 = q4[16 + c];
+
+        float predA = fmaf(rA0.x, k0.x, fmaf(rA0.y, k0.y, fmaf(rA0.z, k0.z, rA0.w * k0.w)));
+        predA = fmaf(rA1.x, k1.x, fmaf(rA1.y, k1.y, fmaf(rA1.z, k1.z, fmaf(rA1.w, k1.w, predA))));
+        float predB = fmaf(rB0.x, k0.x, fmaf(rB0.y, k0.y, fmaf(rB0.z, k0.z, rB0.w * k0.w)));
+        predB = fmaf(rB1.x, k1.x, fmaf(rB1.y, k1.y, fmaf(rB1.z, k1.z, fmaf(rB1.w, k1.w, predB))));
+
+        predA = halfwarp_sum16(predA);
+        predB = halfwarp_sum16(predB);
+
+        const float vA = __half2float(qkv_m[4096 + hv * 128 + hw]);
+        const float vB = __half2float(qkv_m[4096 + hv * 128 + hw + 64]);
+        const float dA = beta * (vA - alpha * predA);
+        const float dB = beta * (vB - alpha * predB);
+
+        rA0.x = fmaf(alpha, rA0.x, dA * k0.x); rA0.y = fmaf(alpha, rA0.y, dA * k0.y);
+        rA0.z = fmaf(alpha, rA0.z, dA * k0.z); rA0.w = fmaf(alpha, rA0.w, dA * k0.w);
+        rA1.x = fmaf(alpha, rA1.x, dA * k1.x); rA1.y = fmaf(alpha, rA1.y, dA * k1.y);
+        rA1.z = fmaf(alpha, rA1.z, dA * k1.z); rA1.w = fmaf(alpha, rA1.w, dA * k1.w);
+
+        rB0.x = fmaf(alpha, rB0.x, dB * k0.x); rB0.y = fmaf(alpha, rB0.y, dB * k0.y);
+        rB0.z = fmaf(alpha, rB0.z, dB * k0.z); rB0.w = fmaf(alpha, rB0.w, dB * k0.w);
+        rB1.x = fmaf(alpha, rB1.x, dB * k1.x); rB1.y = fmaf(alpha, rB1.y, dB * k1.y);
+        rB1.z = fmaf(alpha, rB1.z, dB * k1.z); rB1.w = fmaf(alpha, rB1.w, dB * k1.w);
+
+        float oA = fmaf(rA0.x, q0.x, fmaf(rA0.y, q0.y, fmaf(rA0.z, q0.z, rA0.w * q0.w)));
+        oA = fmaf(rA1.x, q1.x, fmaf(rA1.y, q1.y, fmaf(rA1.z, q1.z, fmaf(rA1.w, q1.w, oA))));
+        float oB = fmaf(rB0.x, q0.x, fmaf(rB0.y, q0.y, fmaf(rB0.z, q0.z, rB0.w * q0.w)));
+        oB = fmaf(rB1.x, q1.x, fmaf(rB1.y, q1.y, fmaf(rB1.z, q1.z, fmaf(rB1.w, q1.w, oB))));
+
+        oA = halfwarp_sum16(oA);
+        oB = halfwarp_sum16(oB);
+
+        const float my_sq = (c == 0) ? (oA * oA + oB * oB) : 0.0f;
+        const float w_sq = my_sq + dn_lane_xor16_f32(my_sq);
+        if (lane == 0) s_o_sq[warp] = w_sq;
+        dn_lds_barrier();
+
+        if (warp == 0) {
+            const float tot = warp_sum(s_o_sq[lane]);
+            if (lane == 0) s_o_sq[0] = rsqrtf(tot * (1.0f / 128.0f) + rms_eps);
         }
+        dn_lds_barrier();
 
-        float o_sq = warp_sum(o_val * o_val);
-        if (lane == 0) s_warp_q[warp] = o_sq;
-        __syncthreads();
-        const float inv_rms = rsqrtf((s_warp_q[0] + s_warp_q[1] + s_warp_q[2] + s_warp_q[3]) / 128.0f + rms_eps);
-        const float zv = __half2float(z[static_cast<size_t>(m) * 4096 + hv * 128 + tid]);
-        const float z_gate = output_gate_sigmoid ? sigmoid_f(zv) : silu_f(zv);
-        out[static_cast<size_t>(m) * 4096 + hv * 128 + tid] =
-            __float2half_rn(o_val * inv_rms * nw * z_gate);
-        __syncthreads();
+        if (c == 0) {
+            const float inv_rms = s_o_sq[0];
+            const size_t m_off = static_cast<size_t>(m) * 4096 + hv * 128;
+            const float zA = __half2float(z[m_off + hw]);
+            const float zB = __half2float(z[m_off + hw + 64]);
+            const float gA = output_gate_sigmoid ? sigmoid_f(zA) : silu_f(zA);
+            const float gB = output_gate_sigmoid ? sigmoid_f(zB) : silu_f(zB);
+            out[m_off + hw]      = __float2half_rn(oA * inv_rms * nwA * gA);
+            out[m_off + hw + 64] = __float2half_rn(oB * inv_rms * nwB * gB);
+        }
+        if (m + 1 < M) dn_lds_barrier();
     }
 
-    // Store updated state row ONCE back to GDDR6!
-    #pragma unroll
-    for (int j = 0; j < 32; ++j) s_row[j] = r[j];
+    // Store updated state rows ONCE back to GDDR6!
+    s_rowA[c]      = rA0;
+    s_rowA[16 + c] = rA1;
+    s_rowB[c]      = rB0;
+    s_rowB[16 + c] = rB1;
 }
 
 // ============================================================================
@@ -499,11 +613,11 @@ void deltanet_prefill_recurrent_tile16_kernel(
     const int row      = row_tile * 16 + (tid >> 3);  // 0..127
     const int col_grp  = tid & 7;                     // 0..7 (16 cols = 4 float4s per lane)
 
-    float4* s_ptr = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + row) * 128) + col_grp * 4;
-    float4 r0 = s_ptr[0];
-    float4 r1 = s_ptr[1];
-    float4 r2 = s_ptr[2];
-    float4 r3 = s_ptr[3];
+    float4* s_row = reinterpret_cast<float4*>(state + (static_cast<size_t>(hv) * 128 + row) * 128);
+    float4 r0 = s_row[0 + col_grp];
+    float4 r1 = s_row[8 + col_grp];
+    float4 r2 = s_row[16 + col_grp];
+    float4 r3 = s_row[24 + col_grp];
 
     for (int m = 0; m < M; ++m) {
         const float2 ab = ab_in[static_cast<size_t>(m) * num_v_heads + hv];
@@ -512,10 +626,10 @@ void deltanet_prefill_recurrent_tile16_kernel(
         const float vi    = __half2float(qkv_conv[static_cast<size_t>(m) * 8192 + 4096 + hv * 128 + row]);
 
         const size_t qk_base = (static_cast<size_t>(m) * num_k_heads + hk) * 128;
-        const float4* k4 = reinterpret_cast<const float4*>(k_norm_in + qk_base) + col_grp * 4;
-        const float4* q4 = reinterpret_cast<const float4*>(q_norm_in + qk_base) + col_grp * 4;
-        const float4 k0 = k4[0], k1 = k4[1], k2 = k4[2], k3 = k4[3];
-        const float4 q0 = q4[0], q1 = q4[1], q2 = q4[2], q3 = q4[3];
+        const float4* k4 = reinterpret_cast<const float4*>(k_norm_in + qk_base);
+        const float4* q4 = reinterpret_cast<const float4*>(q_norm_in + qk_base);
+        const float4 k0 = k4[0 + col_grp], k1 = k4[8 + col_grp], k2 = k4[16 + col_grp], k3 = k4[24 + col_grp];
+        const float4 q0 = q4[0 + col_grp], q1 = q4[8 + col_grp], q2 = q4[16 + col_grp], q3 = q4[24 + col_grp];
 
         float pred = 0.0f;
         pred = fmaf(r0.x, k0.x, pred); pred = fmaf(r0.y, k0.y, pred);
@@ -526,9 +640,9 @@ void deltanet_prefill_recurrent_tile16_kernel(
         pred = fmaf(r2.z, k2.z, pred); pred = fmaf(r2.w, k2.w, pred);
         pred = fmaf(r3.x, k3.x, pred); pred = fmaf(r3.y, k3.y, pred);
         pred = fmaf(r3.z, k3.z, pred); pred = fmaf(r3.w, k3.w, pred);
-        pred += __shfl_xor(pred, 1, 32);
-        pred += __shfl_xor(pred, 2, 32);
-        pred += __shfl_xor(pred, 4, 32);
+        pred += dn_lane_xor1_f32(pred);
+        pred += dn_lane_xor2_f32(pred);
+        pred += dn_lane_xor4_f32(pred);
 
         const float delta = beta * (vi - alpha * pred);
 
@@ -550,19 +664,19 @@ void deltanet_prefill_recurrent_tile16_kernel(
         o_val = fmaf(r2.z, q2.z, o_val); o_val = fmaf(r2.w, q2.w, o_val);
         o_val = fmaf(r3.x, q3.x, o_val); o_val = fmaf(r3.y, q3.y, o_val);
         o_val = fmaf(r3.z, q3.z, o_val); o_val = fmaf(r3.w, q3.w, o_val);
-        o_val += __shfl_xor(o_val, 1, 32);
-        o_val += __shfl_xor(o_val, 2, 32);
-        o_val += __shfl_xor(o_val, 4, 32);
+        o_val += dn_lane_xor1_f32(o_val);
+        o_val += dn_lane_xor2_f32(o_val);
+        o_val += dn_lane_xor4_f32(o_val);
 
         if (col_grp == 0) {
             o_raw_out[(static_cast<size_t>(m) * num_v_heads + hv) * 128 + row] = o_val;
         }
     }
 
-    s_ptr[0] = r0;
-    s_ptr[1] = r1;
-    s_ptr[2] = r2;
-    s_ptr[3] = r3;
+    s_row[0 + col_grp]  = r0;
+    s_row[8 + col_grp]  = r1;
+    s_row[16 + col_grp] = r2;
+    s_row[24 + col_grp] = r3;
 }
 
 __global__ __launch_bounds__(128)
@@ -684,7 +798,7 @@ void deltanet_recurrent_decode_batch(
         return;
     }
 
-    deltanet_recurrent_decode_batch_kernel<<<dim3(cfg.num_v_heads), dim3(128), 0, stream>>>(
+    deltanet_recurrent_decode_batch_kernel<<<dim3(cfg.num_v_heads), dim3(1024), 0, stream>>>(
         d_qkv_conv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
         d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);
     HIP_CHECK(hipGetLastError());
@@ -720,7 +834,7 @@ void deltanet_recurrent_decode_step(
     const DeltaNetConfig& cfg,
     hipStream_t stream)
 {
-    deltanet_recurrent_decode_kernel<<<dim3(cfg.num_v_heads), dim3(128), 0, stream>>>(
+    deltanet_recurrent_decode_kernel<<<dim3(cfg.num_v_heads), dim3(1024), 0, stream>>>(
         d_q, d_k, d_v, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
         d_state, d_out, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);
     HIP_CHECK(hipGetLastError());

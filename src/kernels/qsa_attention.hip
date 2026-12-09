@@ -324,7 +324,7 @@ void qsa_indexer_score_devpos_kernel(
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
         s_q[i >> 6][i & 63] = *reinterpret_cast<const __half2*>(idx_q + (i << 1));
     }
-    __syncthreads();
+    qsa_lds_barrier();
 
     const int lane = threadIdx.x & 31;
     const int lane2 = lane << 1;
@@ -346,15 +346,14 @@ void qsa_indexer_score_devpos_kernel(
         }
         const Int8Vec128* kb = &idx_k[phys_g];
         const float k_scale = __half2float(kb->scale) * kInvSqrt128;
-        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(kb->q + base);
-        const uint16_t p0 = q16[0];
-        const uint16_t p1 = q16[1];
+        // Int8Vec128::q is 16B aligned -> single coalesced 128B transaction per Wave32!
+        const uint32_t pk = *reinterpret_cast<const uint32_t*>(kb->q + base);
         const __half2 ka = __floats2half2_rn(
-            static_cast<float>(static_cast<int8_t>(p0 & 0xFFu)),
-            static_cast<float>(static_cast<int8_t>(p0 >> 8)));
+            static_cast<float>(static_cast<int8_t>(pk & 0xFFu)),
+            static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)));
         const __half2 kb2 = __floats2half2_rn(
-            static_cast<float>(static_cast<int8_t>(p1 & 0xFFu)),
-            static_cast<float>(static_cast<int8_t>(p1 >> 8)));
+            static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)),
+            static_cast<float>(static_cast<int8_t>(pk >> 24)));
 
         float d0 = qsa_fdot2_h2(q0b, kb2, qsa_fdot2_h2(q0a, ka, 0.0f));
         float d1 = qsa_fdot2_h2(q1b, kb2, qsa_fdot2_h2(q1a, ka, 0.0f));
@@ -728,10 +727,12 @@ void qsa_indexer_select_devpos_kernel(
     qsa_block_select_topk(scores, complete_groups, block_budget, has_tail, selected_blocks);
 }
 
-// Batched WMMA QSA Indexer Scorer (100% HIP-Graph safe!):
-//   Grid: dim3(64, (B + 3) / 4), Block: dim3(128) (4 Wave32s)
-//   Each blockIdx.y handles 4 tokens (16 query rows x 128 dims), cached in registers across all K tiles.
-//   Each warp dequantizes 16 Int8Vec128 keys as exact integer FP16 and computes [16,128]x[16,128]^T via gfx12 WMMA.
+// Batched WMMA QSA Indexer Scorer (100% HIP-Graph safe, 2x Key Reuse, Raw INT8 LDS!):
+//   Grid: dim3(64, (B + 7) / 8), Block: dim3(128) (4 Wave32s)
+//   Each blockIdx.y handles up to 8 tokens (32 query rows = 2x 16-row Q tiles cached in VGPRs).
+//   Each warp stages 16 aligned Int8Vec128 keys via single 128B coalesced uint32 loads into raw
+//   int32_t LDS (8.7 KiB total, aliased with s_Q!), uses zero inter-warp K-loop barriers
+//   (warp-private s_K[warp] + s_wait_dscnt 0), and reuses every unpacked k_frag across 2 WMMAs!
 __global__ __launch_bounds__(128)
 void qsa_indexer_score_batch_wmma_kernel(
     const __half* __restrict__ idx_q_batch,  // [M, 4, 128]
@@ -747,10 +748,11 @@ void qsa_indexer_score_batch_wmma_kernel(
     float* __restrict__ scores_batch)        // [B, score_stride]
 {
     const int start_pos = (step_meta != nullptr) ? step_meta->start_pos : host_start_pos;
-    const int b_base = blockIdx.y * 4;
+    const int b_base = blockIdx.y * 8;
     if (b_base >= B) return;
 
-    const int q_tok_count = min(4, B - b_base);
+    const int q_tok_count = min(8, B - b_base);
+    const bool has_hi_quad = (q_tok_count > 4);
     const int comp_limit = (start_pos + b_start + b_base + q_tok_count) >> 2;
     if (comp_limit <= block_budget) return;
 
@@ -760,50 +762,53 @@ void qsa_indexer_score_batch_wmma_kernel(
     const int lane_lo = lane & 15;   // 0..15
     const int lane_hi = lane >> 4;   // 0..1
 
-    __shared__ _Float16 s_Q[16][136];
-    __shared__ _Float16 s_K[4][16][136];
+    // Union aliases s_Q (8.7 KiB) and s_K (8.7 KiB) -> total LDS ~9 KiB (2.4x higher occupancy!)
+    union IdxSmem {
+        _Float16 s_Q[32][136];       // 32 rows x 136 halfs (16B aligned row stride!)
+        uint32_t s_K[4][16][34];     // [warp][gk][32 u32 + 2 pad] (8B aligned for ds_load_b64!)
+    };
+    __shared__ IdxSmem smem;
     __shared__ float s_scale[4][16];
 
-    // Stage all 16 query rows (4 tokens x 4 heads) into s_Q once
-    for (int row = tid >> 5; row < 16; row += 4) {
-        const int tok_in_quad = row >> 2;
+    // Stage up to 32 query rows (8 tokens x 4 heads) via coalesced uint2 (256B/row)
+    const int total_rows = has_hi_quad ? 32 : 16;
+    for (int row = warp; row < total_rows; row += 4) {
+        const int tok_in_blk = row >> 2;
         const int head = row & 3;
         const int d_base = lane << 2;
-        if (tok_in_quad < q_tok_count) {
-            const int m_idx = b_start + b_base + tok_in_quad;
-            const __half* qp = idx_q_batch + (static_cast<size_t>(m_idx) * 4 + head) * 128 + d_base;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                s_Q[row][d_base + j] = static_cast<_Float16>(__half2float(qp[j]));
-            }
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                s_Q[row][d_base + j] = static_cast<_Float16>(0.0f);
-            }
+        uint2 v = make_uint2(0u, 0u);
+        if (tok_in_blk < q_tok_count) {
+            const int m_idx = b_start + b_base + tok_in_blk;
+            v = *reinterpret_cast<const uint2*>(
+                idx_q_batch + (static_cast<size_t>(m_idx) * 4 + head) * 128 + d_base);
         }
+        *reinterpret_cast<uint2*>(&smem.s_Q[row][d_base]) = v;
     }
-    __syncthreads();
+    qsa_lds_barrier();
 
-    // Pin query fragments into VGPRs across the entire K-block loop
-    fp16x8_t q_frag[8];
+    // Pin query fragments into VGPRs via 16B-aligned ds_load_b128 (uint4)
+    fp16x8_t q_frag0[8];
+    fp16x8_t q_frag1[8];
     const int q_k_off = lane_hi * 8;
     #pragma unroll
     for (int kt = 0; kt < 8; ++kt) {
         const int k_base = (kt << 4) + q_k_off;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            q_frag[kt][k] = s_Q[lane_lo][k_base + k];
+        uint4 v0 = *reinterpret_cast<const uint4*>(&smem.s_Q[lane_lo][k_base]);
+        q_frag0[kt] = *reinterpret_cast<const fp16x8_t*>(&v0);
+        if (has_hi_quad) {
+            uint4 v1 = *reinterpret_cast<const uint4*>(&smem.s_Q[16 + lane_lo][k_base]);
+            q_frag1[kt] = *reinterpret_cast<const fp16x8_t*>(&v1);
         }
     }
-    __syncthreads();
+    qsa_lds_barrier();
 
     constexpr float kInvSqrt128 = 0.08838834764831845f;
     const int g_step = gridDim.x * 64;
     for (int g_base_wg = blockIdx.x * 64; g_base_wg < comp_limit; g_base_wg += g_step) {
         const int g_tile = g_base_wg + warp * 16;
 
-        // Each warp stages up to 16 Int8Vec128 keys as exact integer FP16 into s_K[warp]
+        // Each warp stages its own 16 aligned Int8Vec128 keys as raw uint32 (128B coalesced load!)
+        #pragma unroll 4
         for (int gk = 0; gk < 16; ++gk) {
             const int g = g_tile + gk;
             if (g < comp_limit) {
@@ -813,51 +818,65 @@ void qsa_indexer_score_batch_wmma_kernel(
                 }
                 const Int8Vec128* kb = &idx_k[phys_g];
                 if (lane == 0) s_scale[warp][gk] = __half2float(kb->scale);
-                const int d_base = lane << 2;
-                const uint16_t* q16 = reinterpret_cast<const uint16_t*>(kb->q + d_base);
-                const uint16_t p0 = q16[0];
-                const uint16_t p1 = q16[1];
-                s_K[warp][gk][d_base + 0] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(p0 & 0xFFu)));
-                s_K[warp][gk][d_base + 1] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(p0 >> 8)));
-                s_K[warp][gk][d_base + 2] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(p1 & 0xFFu)));
-                s_K[warp][gk][d_base + 3] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(p1 >> 8)));
+                smem.s_K[warp][gk][lane] = reinterpret_cast<const uint32_t*>(kb->q)[lane];
             }
         }
-        qsa_lds_barrier();
+        // Warp-private LDS wait only: ZERO inter-warp barrier needed!
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+#else
+        __syncthreads();
+#endif
 
-        fp32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        fp32x8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        fp32x8_t acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const uint32_t* sk_row = smem.s_K[warp][lane_lo];
         #pragma unroll
         for (int kt = 0; kt < 8; ++kt) {
+            const uint2 pk = *reinterpret_cast<const uint2*>(sk_row + (kt << 2) + (lane_hi << 1));
             fp16x8_t k_frag;
-            const int k_base = (kt << 4) + q_k_off;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                k_frag[k] = s_K[warp][lane_lo][k_base + k];
+            k_frag[0] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(pk.x & 0xFFu)));
+            k_frag[1] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>((pk.x >> 8) & 0xFFu)));
+            k_frag[2] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>((pk.x >> 16) & 0xFFu)));
+            k_frag[3] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(pk.x >> 24)));
+            k_frag[4] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(pk.y & 0xFFu)));
+            k_frag[5] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>((pk.y >> 8) & 0xFFu)));
+            k_frag[6] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>((pk.y >> 16) & 0xFFu)));
+            k_frag[7] = static_cast<_Float16>(static_cast<int>(static_cast<int8_t>(pk.y >> 24)));
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_frag0[kt], k_frag, acc0);
+            if (has_hi_quad) {
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_frag1[kt], k_frag, acc1);
             }
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_frag[kt], k_frag, acc);
         }
 
         const int g_out = g_tile + lane_lo;
         if (g_out < comp_limit) {
             const float ks = s_scale[warp][lane_lo] * kInvSqrt128;
-            // In gfx1201 WMMA acc[8]: lane_hi*8 + e corresponds to query row:
-            //   pair=0 (e=0..3): token = lane_hi*2 + 0, heads 0..3
-            //   pair=1 (e=4..7): token = lane_hi*2 + 1, heads 0..3
             #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
                 const int tok_in_quad = lane_hi * 2 + pair;
-                const int b_idx = b_base + tok_in_quad;
-                if (b_idx < B) {
-                    const float sc =
-                        fmaxf(acc[pair * 4 + 0] * ks, 0.0f) +
-                        fmaxf(acc[pair * 4 + 1] * ks, 0.0f) +
-                        fmaxf(acc[pair * 4 + 2] * ks, 0.0f) +
-                        fmaxf(acc[pair * 4 + 3] * ks, 0.0f);
-                    scores_batch[static_cast<size_t>(b_idx) * score_stride + g_out] = sc;
+                const int b_idx0 = b_base + tok_in_quad;
+                if (b_idx0 < B) {
+                    const float sc0 =
+                        fmaxf(acc0[pair * 4 + 0] * ks, 0.0f) +
+                        fmaxf(acc0[pair * 4 + 1] * ks, 0.0f) +
+                        fmaxf(acc0[pair * 4 + 2] * ks, 0.0f) +
+                        fmaxf(acc0[pair * 4 + 3] * ks, 0.0f);
+                    scores_batch[static_cast<size_t>(b_idx0) * score_stride + g_out] = sc0;
+                }
+                if (has_hi_quad) {
+                    const int b_idx1 = b_base + 4 + tok_in_quad;
+                    if (b_idx1 < B) {
+                        const float sc1 =
+                            fmaxf(acc1[pair * 4 + 0] * ks, 0.0f) +
+                            fmaxf(acc1[pair * 4 + 1] * ks, 0.0f) +
+                            fmaxf(acc1[pair * 4 + 2] * ks, 0.0f) +
+                            fmaxf(acc1[pair * 4 + 3] * ks, 0.0f);
+                        scores_batch[static_cast<size_t>(b_idx1) * score_stride + g_out] = sc1;
+                    }
                 }
             }
         }
-        qsa_lds_barrier();
     }
 }
 
@@ -910,14 +929,12 @@ void qsa_indexer_score_kernel(
     const float k_scale = __half2float(kb->scale);
     const int base = lane << 2;
 
-    // Int8Vec128 is alignas(2) (130 bytes), so q[base..base+3] is always 2-byte aligned.
-    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(kb->q + base);
-    const uint16_t p0 = q16[0];
-    const uint16_t p1 = q16[1];
-    const float k0 = static_cast<float>(static_cast<int8_t>(p0 & 0xFFu)) * k_scale;
-    const float k1 = static_cast<float>(static_cast<int8_t>(p0 >> 8))    * k_scale;
-    const float k2 = static_cast<float>(static_cast<int8_t>(p1 & 0xFFu)) * k_scale;
-    const float k3 = static_cast<float>(static_cast<int8_t>(p1 >> 8))    * k_scale;
+    // Int8Vec128::q is 16B aligned -> single coalesced 128B transaction per Wave32!
+    const uint32_t pk = *reinterpret_cast<const uint32_t*>(kb->q + base);
+    const float k0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * k_scale;
+    const float k1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * k_scale;
+    const float k2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * k_scale;
+    const float k3 = static_cast<float>(static_cast<int8_t>(pk >> 24)) * k_scale;
 
     float total_score = 0.0f;
     for (int h = 0; h < n_heads; ++h) {
@@ -1167,8 +1184,98 @@ __device__ __forceinline__ void warp_sum4(float& d0, float& d1, float& d2, float
 //     coalesced INT4 K & V load and dequantization (8x BW win for M=1, 32x for M=4!).
 //   - Zero-LDS DPP/permlane warp reductions + compile-time page_tokens=16 shift/mask.
 //   - Uses RDNA 4 native v_dot2_f32_f16 (fdot2) for BOTH Q.K AND W.V accumulation!
+// Per-bank union table for M=2..4 sparse QSA block deduplication (100% HIP-Graph safe).
+constexpr int kQsaUnionBanks = 8;
+constexpr int kQsaUnionMaxBlks = 2064;  // >= 4 * 513
+struct QsaUnionTable {
+    int32_t num_union;
+    uint32_t packed[kQsaUnionMaxBlks];  // bits[0..27] = block_id, bits[28..31] = 4-bit tok_mask
+};
+__device__ QsaUnionTable g_qsa_union[kQsaUnionBanks];
+
+__device__ __forceinline__ int qsa_ptr_bank(const void* p) {
+    return static_cast<int>((reinterpret_cast<uintptr_t>(p) >> 10) & (kQsaUnionBanks - 1));
+}
+
+template <int M_BATCH>
+__global__ __launch_bounds__(256)
+void qsa_union_selected_blocks_kernel(
+    const int32_t* __restrict__ selected_blocks,
+    int start_seq_len,
+    const QsaStepMeta* __restrict__ step_meta,
+    int sel_stride,
+    int block_budget)
+{
+    const int tid = threadIdx.x;
+    const int base_seq = (step_meta != nullptr) ? step_meta->start_seq_len : start_seq_len;
+
+    __shared__ int32_t s_sel[M_BATCH][516];
+    __shared__ uint32_t s_union[kQsaUnionMaxBlks];
+    __shared__ int s_num_u;
+
+    #pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        const int seq_m = base_seq + m;
+        const int comp_m = seq_m >> 2;
+        const int tail_m = ((seq_m & 3) != 0) ? 1 : 0;
+        int lm = min(comp_m, block_budget) + tail_m;
+        if (lm > 513) lm = 513;
+        const int32_t* src = selected_blocks + static_cast<size_t>(m) * sel_stride;
+        for (int i = tid; i < lm; i += 256) {
+            s_sel[m][i] = src[i];
+        }
+    }
+    qsa_lds_barrier();
+
+    if (tid == 0) {
+        int idx[M_BATCH];
+        int cur[M_BATCH];
+        int lens[M_BATCH];
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            const int seq_m = base_seq + m;
+            const int comp_m = seq_m >> 2;
+            const int tail_m = ((seq_m & 3) != 0) ? 1 : 0;
+            int lm = min(comp_m, block_budget) + tail_m;
+            if (lm > 513) lm = 513;
+            lens[m] = lm;
+            idx[m] = 0;
+            cur[m] = (lm > 0) ? s_sel[m][0] : INT32_MAX;
+        }
+        int u = 0;
+        while (true) {
+            int mn = INT32_MAX;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                if (cur[m] < mn) mn = cur[m];
+            }
+            if (mn == INT32_MAX) break;
+            uint32_t mask = 0u;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                if (cur[m] == mn) {
+                    mask |= (1u << m);
+                    const int nxt = idx[m] + 1;
+                    idx[m] = nxt;
+                    cur[m] = (nxt < lens[m]) ? s_sel[m][nxt] : INT32_MAX;
+                }
+            }
+            s_union[u++] = (static_cast<uint32_t>(mn) & 0x0FFFFFFFu) | (mask << 28);
+        }
+        s_num_u = u;
+    }
+    qsa_lds_barrier();
+
+    const int num_u = s_num_u;
+    const int bank = qsa_ptr_bank(selected_blocks);
+    if (tid == 0) g_qsa_union[bank].num_union = num_u;
+    for (int i = tid; i < num_u; i += 256) {
+        g_qsa_union[bank].packed[i] = s_union[i];
+    }
+}
+
 // ============================================================================
-template <int M_BATCH, int PAGE_TOKENS_STATIC, bool PER_TOK_Z = false>
+template <int M_BATCH, int PAGE_TOKENS_STATIC, bool PER_TOK_Z = false, bool UNION_MASK = false>
 __global__ __launch_bounds__(512)
 void qsa_sparse_flash_split_gqa8_kernel(
     const __half* __restrict__ q_batch,           // [M, num_q_heads, 256]
@@ -1188,7 +1295,13 @@ void qsa_sparse_flash_split_gqa8_kernel(
     int sel_stride = 0,
     int block_budget = 512)
 {
-    if constexpr (PER_TOK_Z) {
+    const uint32_t* union_packed = nullptr;
+    if constexpr (UNION_MASK) {
+        const int bank = qsa_ptr_bank(selected_blocks);
+        union_packed  = g_qsa_union[bank].packed;
+        num_selected  = g_qsa_union[bank].num_union;
+        if (step_meta != nullptr) start_seq_len = step_meta->start_seq_len;
+    } else if constexpr (PER_TOK_Z) {
         const int tok_z = blockIdx.z;
         q_batch         += static_cast<size_t>(tok_z) * num_q_heads * 256;
         split_o_batch   += static_cast<size_t>(tok_z) * num_q_heads * num_splits * 256;
@@ -1261,18 +1374,28 @@ void qsa_sparse_flash_split_gqa8_kernel(
     const int g_lane   = lane >> 2;
     const int sub_lane = lane & 3;
 
-    auto issue_raw_load = [&](int bi_idx, int& out_tok_start, int& out_valid_any,
+    auto issue_raw_load = [&](int bi_idx, int& out_tok_start, int& out_valid_any, uint32_t& out_tok_mask,
                               uint16_t& out_sc, uint16_t& out_lo, uint16_t& out_hi) {
         if (bi_idx >= b_end) {
             out_tok_start = max_seq_len;
             out_valid_any = 0;
+            out_tok_mask = 0u;
             out_sc = 0u; out_lo = 0u; out_hi = 0u;
             return;
         }
-        const int comp_block = selected_blocks[bi_idx];
+        int comp_block;
+        if constexpr (UNION_MASK) {
+            const uint32_t pk = union_packed[bi_idx];
+            comp_block = static_cast<int>(pk & 0x0FFFFFFFu);
+            out_tok_mask = pk >> 28;
+        } else {
+            comp_block = selected_blocks[bi_idx];
+            out_tok_mask = 0xFu;
+        }
         out_tok_start = comp_block << 2;
         if (out_tok_start >= max_seq_len) {
             out_valid_any = 0;
+            out_tok_mask = 0u;
             out_sc = 0u; out_lo = 0u; out_hi = 0u;
             return;
         }
@@ -1308,8 +1431,9 @@ void qsa_sparse_flash_split_gqa8_kernel(
     if (n_iters > 0) {
         // Prologue: load & dequant iteration 0 into buf 0
         int cur_tok_start = 0, cur_valid_any = 0;
+        uint32_t cur_tok_mask = 0u;
         uint16_t cur_sc = 0u, cur_lo = 0u, cur_hi = 0u;
-        issue_raw_load(b_begin + sub_id, cur_tok_start, cur_valid_any, cur_sc, cur_lo, cur_hi);
+        issue_raw_load(b_begin + sub_id, cur_tok_start, cur_valid_any, cur_tok_mask, cur_sc, cur_lo, cur_hi);
         if (load_t < cur_valid_any) {
             uint4* dst_lds = is_v_loader ? smem.kv.v[sub_id][0][load_t] : smem.kv.k[sub_id][0][load_t];
             dequant_int4_vec256_from_u16(cur_sc, cur_lo, cur_hi, lane, dst_lds);
@@ -1321,11 +1445,12 @@ void qsa_sparse_flash_split_gqa8_kernel(
 
             // Software prefetch: issue global loads for it + 1 BEFORE computing it!
             int nxt_tok_start = 0, nxt_valid_any = 0;
+            uint32_t nxt_tok_mask = 0u;
             uint16_t nxt_sc = 0u, nxt_lo = 0u, nxt_hi = 0u;
             const bool has_next = (it + 1 < n_iters);
             if (has_next) {
                 const int nxt_bi = b_begin + ((it + 1) << 1) + sub_id;
-                issue_raw_load(nxt_bi, nxt_tok_start, nxt_valid_any, nxt_sc, nxt_lo, nxt_hi);
+                issue_raw_load(nxt_bi, nxt_tok_start, nxt_valid_any, nxt_tok_mask, nxt_sc, nxt_lo, nxt_hi);
             }
 
             if (cur_valid_any > 0) {
@@ -1360,6 +1485,9 @@ void qsa_sparse_flash_split_gqa8_kernel(
 
                     #pragma unroll
                     for (int m = 0; m < M_BATCH; ++m) {
+                        if constexpr (UNION_MASK) {
+                            if (!(cur_tok_mask & (1u << m))) continue;
+                        }
                         float d0 = qsa_fdot2_h2(q_h2[m][0], k0_0, 0.0f);
                         d0 = qsa_fdot2_h2(q_h2[m][1], k0_1, d0);
                         d0 = qsa_fdot2_h2(q_h2[m][2], k0_2, d0);
@@ -1417,6 +1545,9 @@ void qsa_sparse_flash_split_gqa8_kernel(
                         const __half2 v23_hi = __highs2half2(h2, h3);
                         #pragma unroll
                         for (int m = 0; m < M_BATCH; ++m) {
+                            if constexpr (UNION_MASK) {
+                                if (!(cur_tok_mask & (1u << m))) continue;
+                            }
                             float a0 = qsa_fdot2_h2(w01_m[m], v01_lo, acc[m][idx0 + 0] * eold_m[m]);
                             float a1 = qsa_fdot2_h2(w01_m[m], v01_hi, acc[m][idx0 + 1] * eold_m[m]);
                             acc[m][idx0 + 0] = qsa_fdot2_h2(w23_m[m], v23_lo, a0);
@@ -1446,6 +1577,9 @@ void qsa_sparse_flash_split_gqa8_kernel(
 
                         #pragma unroll
                         for (int m = 0; m < M_BATCH; ++m) {
+                            if constexpr (UNION_MASK) {
+                                if (!(cur_tok_mask & (1u << m))) continue;
+                            }
                             if (tok >= start_seq_len + m) continue;
                             float dot = qsa_fdot2_h2(q_h2[m][0], k0, 0.0f);
                             dot = qsa_fdot2_h2(q_h2[m][1], k1, dot);
@@ -1480,6 +1614,7 @@ void qsa_sparse_flash_split_gqa8_kernel(
                 }
                 cur_tok_start = nxt_tok_start;
                 cur_valid_any = nxt_valid_any;
+                cur_tok_mask  = nxt_tok_mask;
                 qsa_lds_barrier();
             }
         }
@@ -2275,6 +2410,24 @@ void launch_qsa_sparse_flash_impl(
         const dim3 block(512);
         auto launch_gqa8 = [&]<int PT>() {
             if (sel_stride > 0 && M > 1) {
+                if (cfg.indexer_block_budget <= 512) {
+                    const dim3 grid_u(cfg.num_kv_heads, num_splits);
+                    auto launch_union = [&]<int MB>() {
+                        qsa_union_selected_blocks_kernel<MB><<<dim3(1), dim3(256), 0, stream>>>(
+                            d_selected_blocks, start_seq_len, d_meta, sel_stride, cfg.indexer_block_budget);
+                        qsa_sparse_flash_split_gqa8_kernel<MB, PT, false, true><<<grid_u, block, 0, stream>>>(
+                            d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
+                            num_selected, start_seq_len, d_meta, d_split_o, d_split_ml,
+                            cfg.num_q_heads, cfg.num_kv_heads, cfg.page_tokens, num_splits,
+                            sel_stride, cfg.indexer_block_budget);
+                    };
+                    switch (M) {
+                        case 2: launch_union.template operator()<2>(); break;
+                        case 3: launch_union.template operator()<3>(); break;
+                        case 4: launch_union.template operator()<4>(); break;
+                    }
+                    return;
+                }
                 const dim3 grid_z(cfg.num_kv_heads, num_splits, M);
                 qsa_sparse_flash_split_gqa8_kernel<1, PT, true><<<grid_z, block, 0, stream>>>(
                     d_q, d_page_table, d_k_pages, d_v_pages, d_selected_blocks,
@@ -2456,8 +2609,8 @@ void qsa_indexer_score_select_batch_gpu(
     const int sel_stride = block_budget + 1;
     for (int b_start = 0; b_start < M; b_start += QsaConfig::kIdxScoreBatch) {
         const int B = std::min(QsaConfig::kIdxScoreBatch, M - b_start);
-        const int num_quads = (B + 3) >> 2;
-        qsa_indexer_score_batch_wmma_kernel<<<dim3(64, num_quads), dim3(128), 0, stream>>>(
+        const int num_octs = (B + 7) >> 3;
+        qsa_indexer_score_batch_wmma_kernel<<<dim3(64, num_octs), dim3(128), 0, stream>>>(
             d_idx_q_batch, d_idx_k_cache, d_page_table, d_meta,
             host_start_pos, b_start, B, block_budget, cfg.page_tokens,
             score_stride, d_scores_batch_scratch);

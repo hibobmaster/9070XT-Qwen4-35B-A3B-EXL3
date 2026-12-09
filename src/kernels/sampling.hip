@@ -8,6 +8,53 @@ namespace qwen4 {
 
 namespace {
 
+__device__ __forceinline__ void samp_lds_barrier() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile(
+        "s_wait_dscnt 0\n\t"
+        "s_barrier_signal -1\n\t"
+        "s_barrier_wait -1"
+        ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ uint32_t samp_warp_prefix_sum_u32(uint32_t v, int lane) {
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t n = __shfl_up(v, off, 32);
+        if (lane >= off) v += n;
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t samp_warp_find_bin_desc_256(
+    const uint32_t* __restrict__ s_hist,
+    int lane,
+    int& io_rem)
+{
+    uint32_t chosen = 0u;
+    for (int chunk_hi = 255; chunk_hi >= 0; chunk_hi -= 32) {
+        const int b = chunk_hi - lane;
+        const uint32_t c = s_hist[b];
+        const uint32_t inc = samp_warp_prefix_sum_u32(c, lane);
+        const uint32_t chunk_sum = __shfl(inc, 31, 32);
+        if (static_cast<int>(chunk_sum) >= io_rem) {
+            const uint32_t prev = inc - c;
+            const bool match = (static_cast<int>(prev) < io_rem) &&
+                               (static_cast<int>(inc) >= io_rem);
+            const uint64_t ballot = __ballot(match);
+            const int win_lane = (ballot != 0ULL) ? (__ffsll(static_cast<long long>(ballot)) - 1) : 0;
+            io_rem -= static_cast<int>(__shfl(prev, win_lane, 32));
+            chosen = static_cast<uint32_t>(chunk_hi - win_lane);
+            break;
+        }
+        io_rem -= static_cast<int>(chunk_sum);
+    }
+    return chosen;
+}
+
 __global__ __launch_bounds__(256)
 void argmax_stage1_kernel(
     const __half* __restrict__ logits_batch,
@@ -181,23 +228,29 @@ void sampling_suppress_token_kernel(__half* __restrict__ logits, int32_t token_i
     }
 }
 
+struct ExtraCand4 {
+    int32_t c0, c1, c2, c3;
+    int cnt;
+};
+
 __device__ __forceinline__ bool is_token_seen(
-    int32_t tok_id, const uint8_t* seen_mask, const int32_t* extra_toks, int extra_cnt)
+    int32_t tok_id, const uint8_t* seen_mask, ExtraCand4 ec)
 {
     if (seen_mask != nullptr && seen_mask[tok_id] != 0u) return true;
-    for (int c = 0; c < extra_cnt; ++c) {
-        if (extra_toks[c] == tok_id) return true;
-    }
+    if (ec.cnt > 0 && tok_id == ec.c0) return true;
+    if (ec.cnt > 1 && tok_id == ec.c1) return true;
+    if (ec.cnt > 2 && tok_id == ec.c2) return true;
+    if (ec.cnt > 3 && tok_id == ec.c3) return true;
     return false;
 }
 
 __device__ __forceinline__ float eval_logit(
     const __half* logits, int i, const uint8_t* seen_mask,
-    const int32_t* extra_toks, int extra_cnt,
+    ExtraCand4 ec,
     bool use_pen, float pres_pen, float rep_pen, int32_t suppress_tok)
 {
     float v = (i == suppress_tok) ? -65504.0f : __half2float(logits[i]);
-    if (use_pen && is_token_seen(i, seen_mask, extra_toks, extra_cnt)) {
+    if (use_pen && is_token_seen(i, seen_mask, ec)) {
         v = adjust_logit(v, 1u, pres_pen, rep_pen);
     }
     return v;
@@ -249,7 +302,7 @@ __device__ __forceinline__ void block_argmax_reduce(float& best_v, int32_t& best
     __shared__ float s_wv[Warps];
     __shared__ int32_t s_wi[Warps];
     if (lane == 0) { s_wv[warp] = best_v; s_wi[warp] = best_i; }
-    __syncthreads();
+    samp_lds_barrier();
     if (warp == 0) {
         best_v = (lane < Warps) ? s_wv[lane] : -FLT_MAX;
         best_i = (lane < Warps) ? s_wi[lane] : INT32_MAX;
@@ -265,16 +318,19 @@ __device__ __forceinline__ void block_argmax_reduce(float& best_v, int32_t& best
     }
 }
 
+template <int MAX_C>
 __device__ __forceinline__ int block_radix_topk_regs(
-    const float* rv,
-    const int32_t* ri,
-    const uint32_t* rk,
+    const float rv[MAX_C],
+    const int32_t ri[MAX_C],
+    const uint32_t rk[MAX_C],
     int cnt,
     int k_sel,
     float* out_vals,
     int32_t* out_ids)
 {
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_pmask;
@@ -287,40 +343,37 @@ __device__ __forceinline__ int block_radix_topk_regs(
         s_pmask = 0u;
         s_rem_k = k_sel;
     }
-    __syncthreads();
+    samp_lds_barrier();
 
     #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
         const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
         if (tid < 256) s_hist[tid] = 0u;
-        __syncthreads();
+        samp_lds_barrier();
 
         const uint32_t prefix = s_prefix;
         const uint32_t pmask  = s_pmask;
-        for (int c = 0; c < cnt; ++c) {
-            const uint32_t key = rk[c];
-            if ((key & pmask) == prefix) {
-                atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
-            }
-        }
-        __syncthreads();
-
-        if (tid == 0) {
-            int rem = s_rem_k;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                int h = static_cast<int>(s_hist[b]);
-                if (h >= rem) {
-                    chosen = static_cast<uint32_t>(b);
-                    break;
+        #pragma unroll
+        for (int c = 0; c < MAX_C; ++c) {
+            if (c < cnt && ri[c] >= 0) {
+                const uint32_t key = rk[c];
+                if ((key & pmask) == prefix) {
+                    atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
                 }
-                rem -= h;
             }
-            s_rem_k = rem;
-            s_prefix = prefix | (chosen << shift);
-            s_pmask  = pmask  | (0xFFu << shift);
         }
-        __syncthreads();
+        samp_lds_barrier();
+
+        if (warp == 0) {
+            int rem = s_rem_k;
+            const uint32_t chosen = samp_warp_find_bin_desc_256(s_hist, lane, rem);
+            if (lane == 0) {
+                s_rem_k = rem;
+                s_prefix = prefix | (chosen << shift);
+                s_pmask  = pmask  | (0xFFu << shift);
+            }
+        }
+        samp_lds_barrier();
     }
 
     const uint32_t thresh = s_prefix;
@@ -328,10 +381,11 @@ __device__ __forceinline__ int block_radix_topk_regs(
         s_out_cnt = 0u;
         s_eq_cnt  = 0u;
     }
-    __syncthreads();
+    samp_lds_barrier();
 
-    for (int c = 0; c < cnt; ++c) {
-        if (rk[c] > thresh) {
+    #pragma unroll
+    for (int c = 0; c < MAX_C; ++c) {
+        if (c < cnt && ri[c] >= 0 && rk[c] > thresh) {
             uint32_t pos = atomicAdd(&s_out_cnt, 1u);
             if (pos < static_cast<uint32_t>(k_sel)) {
                 out_vals[pos] = rv[c];
@@ -339,13 +393,14 @@ __device__ __forceinline__ int block_radix_topk_regs(
             }
         }
     }
-    __syncthreads();
+    samp_lds_barrier();
 
     const uint32_t gt_cnt = min(s_out_cnt, static_cast<uint32_t>(k_sel));
     if (gt_cnt < static_cast<uint32_t>(k_sel)) {
         const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
-        for (int c = 0; c < cnt; ++c) {
-            if (rk[c] == thresh) {
+        #pragma unroll
+        for (int c = 0; c < MAX_C; ++c) {
+            if (c < cnt && ri[c] >= 0 && rk[c] == thresh) {
                 uint32_t slot = atomicAdd(&s_eq_cnt, 1u);
                 if (slot < need) {
                     out_vals[gt_cnt + slot] = rv[c];
@@ -354,7 +409,7 @@ __device__ __forceinline__ int block_radix_topk_regs(
             }
         }
     }
-    __syncthreads();
+    samp_lds_barrier();
     return min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
 }
 
@@ -367,6 +422,7 @@ __device__ __forceinline__ int block_finalize_cand_dist(
 {
     constexpr int kMaxK = kSampleStageMaxK;
     __shared__ int s_valid_n;
+    __shared__ float s_probs[kMaxK];
     if (threadIdx.x == 0) {
         if (n <= 0) {
             s_cand_id[0] = 0;
@@ -392,22 +448,21 @@ __device__ __forceinline__ int block_finalize_cand_dist(
             } else {
                 const float inv_temp = 1.0f / meta.temperature;
                 const float max_v = s_cand_val[0];
-                float probs[kMaxK];
                 float sum_p = 0.0f;
                 for (int i = 0; i < n; ++i) {
                     float p = expf((s_cand_val[i] - max_v) * inv_temp);
-                    probs[i] = p;
+                    s_probs[i] = p;
                     sum_p += p;
                 }
                 const float inv_sum = 1.0f / (sum_p + 1e-20f);
-                for (int i = 0; i < n; ++i) probs[i] *= inv_sum;
+                for (int i = 0; i < n; ++i) s_probs[i] *= inv_sum;
 
                 int valid_n = n;
                 if (meta.min_p > 0.0f) {
-                    const float p_thresh = probs[0] * meta.min_p;
+                    const float p_thresh = s_probs[0] * meta.min_p;
                     valid_n = 1;
                     for (int i = 1; i < n; ++i) {
-                        if (probs[i] >= p_thresh) valid_n = i + 1;
+                        if (s_probs[i] >= p_thresh) valid_n = i + 1;
                         else break;
                     }
                 }
@@ -415,7 +470,7 @@ __device__ __forceinline__ int block_finalize_cand_dist(
                     float cum = 0.0f;
                     int keep = 1;
                     for (int i = 0; i < valid_n; ++i) {
-                        cum += probs[i];
+                        cum += s_probs[i];
                         keep = i + 1;
                         if (cum >= meta.top_p) break;
                     }
@@ -423,10 +478,10 @@ __device__ __forceinline__ int block_finalize_cand_dist(
                 }
 
                 float kept_sum = 0.0f;
-                for (int i = 0; i < valid_n; ++i) kept_sum += probs[i];
+                for (int i = 0; i < valid_n; ++i) kept_sum += s_probs[i];
                 if (kept_sum > 0.0f) {
                     const float inv_kept = 1.0f / kept_sum;
-                    for (int i = 0; i < valid_n; ++i) s_cand_prob[i] = probs[i] * inv_kept;
+                    for (int i = 0; i < valid_n; ++i) s_cand_prob[i] = s_probs[i] * inv_kept;
                     s_valid_n = valid_n;
                 } else {
                     s_cand_prob[0] = 1.0f;
@@ -435,7 +490,7 @@ __device__ __forceinline__ int block_finalize_cand_dist(
             }
         }
     }
-    __syncthreads();
+    samp_lds_barrier();
     return s_valid_n;
 }
 
@@ -454,6 +509,9 @@ __device__ __forceinline__ int block_build_cand_dist(
     constexpr int kThreads = 512;
     constexpr int kMaxK = kSampleStageMaxK;
     const int tid = threadIdx.x;
+    const ExtraCand4 ec{
+        meta.cand_tokens[0], meta.cand_tokens[1], meta.cand_tokens[2], meta.cand_tokens[3], extra_cnt
+    };
     const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
                          (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
 
@@ -464,7 +522,7 @@ __device__ __forceinline__ int block_build_cand_dist(
         float best_v = -FLT_MAX;
         int32_t best_i = INT32_MAX;
         for (int i = tid; i < vocab_size; i += kThreads) {
-            float v = eval_logit(logits, i, seen_mask, meta.cand_tokens, extra_cnt,
+            float v = eval_logit(logits, i, seen_mask, ec,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
                                  meta.suppress_token);
             if (v > best_v) {
@@ -478,7 +536,7 @@ __device__ __forceinline__ int block_build_cand_dist(
             s_cand_prob[0] = 1.0f;
             s_valid_n = 1;
         }
-        __syncthreads();
+        samp_lds_barrier();
         return s_valid_n;
     }
 
@@ -500,18 +558,18 @@ __device__ __forceinline__ int block_build_cand_dist(
         s_pmask = 0u;
         s_rem_k = k_sel;
     }
-    __syncthreads();
+    samp_lds_barrier();
 
     #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
         const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
         if (tid < 256) s_hist[tid] = 0u;
-        __syncthreads();
+        samp_lds_barrier();
 
         const uint32_t prefix = s_prefix;
         const uint32_t pmask  = s_pmask;
         for (int i = tid; i < vocab_size; i += kThreads) {
-            float v = eval_logit(logits, i, seen_mask, meta.cand_tokens, extra_cnt,
+            float v = eval_logit(logits, i, seen_mask, ec,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
                                  meta.suppress_token);
             const uint32_t key = float_to_ordered_u32(v);
@@ -519,24 +577,18 @@ __device__ __forceinline__ int block_build_cand_dist(
                 atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
             }
         }
-        __syncthreads();
+        samp_lds_barrier();
 
-        if (tid == 0) {
+        if ((tid >> 5) == 0) {
             int rem = s_rem_k;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                int c = static_cast<int>(s_hist[b]);
-                if (c >= rem) {
-                    chosen = static_cast<uint32_t>(b);
-                    break;
-                }
-                rem -= c;
+            const uint32_t chosen = samp_warp_find_bin_desc_256(s_hist, tid & 31, rem);
+            if ((tid & 31) == 0) {
+                s_rem_k = rem;
+                s_prefix = prefix | (chosen << shift);
+                s_pmask  = pmask  | (0xFFu << shift);
             }
-            s_rem_k = rem;
-            s_prefix = prefix | (chosen << shift);
-            s_pmask  = pmask  | (0xFFu << shift);
         }
-        __syncthreads();
+        samp_lds_barrier();
     }
 
     const uint32_t thresh = s_prefix;
@@ -544,10 +596,10 @@ __device__ __forceinline__ int block_build_cand_dist(
         s_out_cnt = 0u;
         s_eq_cnt  = 0u;
     }
-    __syncthreads();
+    samp_lds_barrier();
 
     for (int i = tid; i < vocab_size; i += kThreads) {
-        float v = eval_logit(logits, i, seen_mask, meta.cand_tokens, extra_cnt,
+        float v = eval_logit(logits, i, seen_mask, ec,
                              use_pen, meta.presence_penalty, meta.repetition_penalty,
                              meta.suppress_token);
         const uint32_t key = float_to_ordered_u32(v);
@@ -559,13 +611,13 @@ __device__ __forceinline__ int block_build_cand_dist(
             }
         }
     }
-    __syncthreads();
+    samp_lds_barrier();
 
     const uint32_t gt_cnt = min(s_out_cnt, static_cast<uint32_t>(k_sel));
     if (gt_cnt < static_cast<uint32_t>(k_sel)) {
         const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
         for (int i = tid; i < vocab_size; i += kThreads) {
-            float v = eval_logit(logits, i, seen_mask, meta.cand_tokens, extra_cnt,
+            float v = eval_logit(logits, i, seen_mask, ec,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
                                  meta.suppress_token);
             const uint32_t key = float_to_ordered_u32(v);
@@ -578,7 +630,7 @@ __device__ __forceinline__ int block_build_cand_dist(
             }
         }
     }
-    __syncthreads();
+    samp_lds_barrier();
 
     const int n = min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
     return block_finalize_cand_dist(meta, n, s_cand_val, s_cand_id, s_cand_prob);
@@ -603,6 +655,9 @@ void topk_stage1_devmeta_kernel(
     const __half* logits = logits_batch + static_cast<size_t>(m) * vocab_size;
 
     const int extra_cnt = resolve_extra_cnt(meta, cand_offset_mode, m);
+    const ExtraCand4 ec{
+        meta.cand_tokens[0], meta.cand_tokens[1], meta.cand_tokens[2], meta.cand_tokens[3], extra_cnt
+    };
     const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
                          (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
 
@@ -616,7 +671,7 @@ void topk_stage1_devmeta_kernel(
         float best_v = -FLT_MAX;
         int32_t best_i = INT32_MAX;
         for (int idx = start + tid; idx < end; idx += kS1Threads) {
-            float v = eval_logit(logits, idx, seen_mask, meta.cand_tokens, extra_cnt,
+            float v = eval_logit(logits, idx, seen_mask, ec,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
                                  meta.suppress_token);
             if (v > best_v) {
@@ -641,24 +696,35 @@ void topk_stage1_devmeta_kernel(
     int32_t ri[8];
     uint32_t rk[8];
     int cnt = 0;
-    for (int idx = start + tid; idx < end; idx += kS1Threads) {
-        float v = eval_logit(logits, idx, seen_mask, meta.cand_tokens, extra_cnt,
-                             use_pen, meta.presence_penalty, meta.repetition_penalty,
-                             meta.suppress_token);
-        rv[cnt] = v;
-        ri[cnt] = idx;
-        rk[cnt] = float_to_ordered_u32(v);
-        ++cnt;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int idx = start + tid + c * kS1Threads;
+        if (idx < end) {
+            float v = eval_logit(logits, idx, seen_mask, ec,
+                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
+                                 meta.suppress_token);
+            rv[c] = v;
+            ri[c] = idx;
+            rk[c] = float_to_ordered_u32(v);
+            cnt = c + 1;
+        } else {
+            rv[c] = -FLT_MAX;
+            ri[c] = vocab_size;
+            rk[c] = 0u;
+        }
     }
 
     float* out_v = stage_vals + row_base + static_cast<size_t>(b) * k_sel;
     int32_t* out_i = stage_ids + row_base + static_cast<size_t>(b) * k_sel;
 
     if (block_len <= k_sel) {
-        for (int c = 0; c < cnt; ++c) {
-            int pos = tid + c * kS1Threads;
-            out_v[pos] = rv[c];
-            out_i[pos] = ri[c];
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c < cnt) {
+                int pos = tid + c * kS1Threads;
+                out_v[pos] = rv[c];
+                out_i[pos] = ri[c];
+            }
         }
         if (tid >= block_len && tid < k_sel) {
             out_v[tid] = -FLT_MAX;
@@ -667,7 +733,7 @@ void topk_stage1_devmeta_kernel(
         return;
     }
 
-    (void)block_radix_topk_regs(rv, ri, rk, cnt, k_sel, out_v, out_i);
+    (void)block_radix_topk_regs<8>(rv, ri, rk, cnt, k_sel, out_v, out_i);
 }
 
 // Stage 2: 1 block per row (512 threads) merging Stage 1 outputs in L2 -> normalized candidate dist.
@@ -717,19 +783,31 @@ __device__ __forceinline__ int stage2_build_cand_dist(
     int32_t ri[16];
     uint32_t rk[16];
     int cnt = 0;
-    for (int g = tid; g < total_cands; g += 512) {
-        int32_t id = row_si[g];
-        if (id >= 0 && id < vocab_size) {
-            float v = row_sv[g];
-            rv[cnt] = v;
-            ri[cnt] = id;
-            rk[cnt] = float_to_ordered_u32(v);
-            ++cnt;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        const int g = tid + c * 512;
+        if (g < total_cands) {
+            int32_t id = row_si[g];
+            if (id >= 0 && id < vocab_size) {
+                float v = row_sv[g];
+                rv[c] = v;
+                ri[c] = id;
+                rk[c] = float_to_ordered_u32(v);
+            } else {
+                rv[c] = -FLT_MAX;
+                ri[c] = -1;
+                rk[c] = 0u;
+            }
+            cnt = c + 1;
+        } else {
+            rv[c] = -FLT_MAX;
+            ri[c] = -1;
+            rk[c] = 0u;
         }
     }
 
     __shared__ float s_cand_val[kSampleStageMaxK];
-    const int n = block_radix_topk_regs(rv, ri, rk, cnt, k_sel, s_cand_val, s_cand_id);
+    const int n = block_radix_topk_regs<16>(rv, ri, rk, cnt, k_sel, s_cand_val, s_cand_id);
     return block_finalize_cand_dist(meta, n, s_cand_val, s_cand_id, s_cand_prob);
 }
 
@@ -832,7 +910,7 @@ __device__ __forceinline__ void finish_spec_verify_row(
     }
 
     // Rejected: sample correction token from residual max(0, p(x) - q(x)) / sum
-    float res_w[kSampleStageMaxK];
+    __shared__ float s_res_w[kSampleStageMaxK];
     float res_sum = 0.0f;
     const int q_cnt = min(SpecDraftDist::kMaxK, max(0, q.count));
     for (int i = 0; i < valid_n; ++i) {
@@ -846,7 +924,7 @@ __device__ __forceinline__ void finish_spec_verify_row(
         }
         float rw = s_cand_prob[i] - qi;
         if (rw < 0.0f) rw = 0.0f;
-        res_w[i] = rw;
+        s_res_w[i] = rw;
         res_sum += rw;
     }
 
@@ -854,9 +932,9 @@ __device__ __forceinline__ void finish_spec_verify_row(
         meta.seed, meta.rng_salt + static_cast<uint64_t>(m) + 0x9e3779b97f4a7c15ULL);
     if (res_sum > 1e-12f) {
         const float inv_rs = 1.0f / res_sum;
-        for (int i = 0; i < valid_n; ++i) res_w[i] *= inv_rs;
+        for (int i = 0; i < valid_n; ++i) s_res_w[i] *= inv_rs;
         out_res->row_accept[m] = 0;
-        out_res->row_token[m]  = s_cand_id[sample_from_probs(res_w, valid_n, u2)];
+        out_res->row_token[m]  = s_cand_id[sample_from_probs(s_res_w, valid_n, u2)];
     } else {
         out_res->row_accept[m] = 0;
         out_res->row_token[m]  = s_cand_id[sample_from_probs(s_cand_prob, valid_n, u2)];

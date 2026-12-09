@@ -173,6 +173,16 @@ struct TrellisRaw {
 };
 
 template <>
+struct TrellisRaw<2> {
+    uint32_t u1;
+};
+
+template <>
+struct TrellisRaw<4> {
+    uint32_t u1;
+};
+
+template <>
 struct TrellisRaw<6> {
     uint32_t u0;
     uint32_t u1;
@@ -181,13 +191,13 @@ struct TrellisRaw<6> {
 
 template <>
 struct TrellisRaw<8> {
-    uint32_t u0;
     uint32_t u1;
     uint32_t u2;
 };
 
-// Direct L1D-coalesced trellis fetch per Wave32 tile (zero DS/bpermute pressure).
-// Uses unsigned 32-bit offsets so gfx1201 uses SGPR base + 32-bit VGPR offset.
+// Direct L1D-coalesced trellis fetch per Wave32 tile.
+// For BITS in {2,4,8}, issues only the minimal non-overlapping load per lane so software
+// pipelining stays 100% non-blocking; neighbor word u0 is fetched via wave shuffle in decode_trellis_raw.
 template <int BITS>
 __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
     const uint32_t* __restrict__ ptr,
@@ -196,11 +206,8 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
     const uint32_t lid = static_cast<uint32_t>(lane_id);
     TrellisRaw<BITS> raw;
     if constexpr (BITS == 2) {
-        // 16 uint32 words (64 bytes). 8 weights span 30 bits -> 2 words.
-        const uint32_t i1 = lid >> 1;
-        const uint32_t i0 = (i1 + 15u) & 15u;
-        raw.u0 = ptr[i0];
-        raw.u1 = ptr[i1];
+        // 16 uint32 words (64 bytes): 1 load/lane; neighbor u0 comes from lane (lid-2)&31 during decode.
+        raw.u1 = ptr[lid >> 1];
     } else if constexpr (BITS == 3) {
         // 24 uint32 words (96 bytes). 8 weights span 37 bits -> 2 words.
         const uint32_t b0 = (lid * 8u + 257u) * 3u - 16u;
@@ -212,11 +219,8 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
         raw.u0 = ptr[i0];
         raw.u1 = ptr[i2];
     } else if constexpr (BITS == 4) {
-        // 32 uint32 words (128 bytes).
-        const uint32_t i1 = lid;
-        const uint32_t i0 = (i1 + 31u) & 31u;
-        raw.u0 = ptr[i0];
-        raw.u1 = ptr[i1];
+        // 32 uint32 words (128 bytes): 1 aligned load/lane; neighbor u0 comes from lane (lid-1)&31 during decode.
+        raw.u1 = ptr[lid];
     } else if constexpr (BITS == 6) {
         // 48 uint32 words (192 bytes): lane 2k -> (47/3k-1, 3k, 3k+1), lane 2k+1 -> (3k, 3k+1, 3k+2).
         // Keep 3 separate aligned 32-bit loads (avoiding unaligned 64-bit cacheline-split penalty).
@@ -227,9 +231,8 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
         raw.u1 = ptr[i1];
         raw.u2 = ptr[i2];
     } else if constexpr (BITS == 8) {
-        // 64 uint32 words (256 bytes = 1 full cacheline): aligned global_load_b64 + u0.
+        // 64 uint32 words (256 bytes = 1 full cacheline): 1 aligned global_load_b64; u0 comes from lane (lid-1)&31 during decode.
         const uint2 pair = *reinterpret_cast<const uint2*>(ptr + (lid << 1));
-        raw.u0 = ptr[((lid << 1) + 63u) & 63u];
         raw.u1 = pair.x;
         raw.u2 = pair.y;
     }
@@ -247,8 +250,9 @@ __device__ __forceinline__ void decode_trellis_raw(
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
 
     if constexpr (BITS == 2) {
+        const uint32_t u0 = __shfl(raw.u1, (lane_id - 2) & 31, 32);
         const uint32_t s = static_cast<uint32_t>(((~(lane_id << 3)) & 8) << 1);
-        const uint32_t v = rshift_pair(raw.u0, raw.u1, s);
+        const uint32_t v = rshift_pair(u0, raw.u1, s);
         w7 = v;
         w6 = v >> 2;
         w5 = v >> 4;
@@ -271,8 +275,9 @@ __device__ __forceinline__ void decode_trellis_raw(
         w1 = t3 >> 6;
         w0 = t3 >> 9;
     } else if constexpr (BITS == 4) {
+        const uint32_t u0 = __shfl(raw.u1, (lane_id - 1) & 31, 32);
         const uint32_t b = raw.u1;
-        const uint32_t s = rshift_pair(raw.u0, b, 20u);
+        const uint32_t s = rshift_pair(u0, b, 20u);
         w7 = b;
         w6 = b >> 4;
         w5 = b >> 8;
@@ -295,7 +300,7 @@ __device__ __forceinline__ void decode_trellis_raw(
         w1 = mid >> 4;
         w0 = mid >> 10;
     } else if constexpr (BITS == 8) {
-        const uint32_t u0 = raw.u0;
+        const uint32_t u0 = __shfl(raw.u2, (lane_id - 1) & 31, 32);
         const uint32_t u1 = raw.u1;
         const uint32_t u2 = raw.u2;
         w7 = u2;

@@ -14,26 +14,60 @@ using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
 using hc_fp16x8_t = _Float16 __attribute__((ext_vector_type(8)));
 using hc_fp32x8_t = float __attribute__((ext_vector_type(8)));
 
+__device__ __forceinline__ void hc_lds_barrier() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile(
+        "s_wait_dscnt 0\n\t"
+        "s_barrier_signal -1\n\t"
+        "s_barrier_wait -1"
+        ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ float hc_fdot2_h2(__half2 a, __half2 b, float acc) {
     fp16x2_t va = *reinterpret_cast<const fp16x2_t*>(&a);
     fp16x2_t vb = *reinterpret_cast<const fp16x2_t*>(&b);
     return __builtin_amdgcn_fdot2(va, vb, acc, false);
 }
 
+constexpr float kHcLog2E = 1.44269504088896340736f;
+
+__device__ __forceinline__ float hc_lane_xor1_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, true));
+}
+__device__ __forceinline__ float hc_lane_xor2_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, true));
+}
+__device__ __forceinline__ float hc_lane_xor4_f32(float v) {
+    int vi = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlane16(vi, vi, 0x32107654u, 0xBA98FEDCu, false, false));
+}
+__device__ __forceinline__ float hc_lane_xor8_f32(float v) {
+    int vi = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlane16(vi, vi, 0xFEDCBA98u, 0x76543210u, false, false));
+}
+__device__ __forceinline__ float hc_lane_xor16_f32(float v) {
+    int vi = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xFEDCBA98u, false, false));
+}
+
 __device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + exp2f(-x * kHcLog2E));
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor(v, offset, 32);
-    }
+    v += hc_lane_xor1_f32(v);
+    v += hc_lane_xor2_f32(v);
+    v += hc_lane_xor4_f32(v);
+    v += hc_lane_xor8_f32(v);
+    v += hc_lane_xor16_f32(v);
     return v;
 }
 
 __device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + exp2f(-x * kHcLog2E));
 }
 
 constexpr int kHcCounterBanks = 64;
@@ -1079,14 +1113,16 @@ void hc_norm_and_inject_proj_2k_kernel(
     sum_sq = warp_reduce_sum(sum_sq);
     __shared__ float s_warp[4][8];
     if (lane == 0) s_warp[0][warp] = sum_sq;
-    __syncthreads();
+    hc_lds_barrier();
 
     if (warp == 0) {
         float total = (lane < 8) ? s_warp[0][lane] : 0.0f;
-        total = warp_reduce_sum(total);
+        total += hc_lane_xor1_f32(total);
+        total += hc_lane_xor2_f32(total);
+        total += hc_lane_xor4_f32(total);
         if (lane == 0) s_warp[0][0] = rsqrtf(total * (1.0f / static_cast<float>(D)) + eps);
     }
-    __syncthreads();
+    hc_lds_barrier();
     const float inv_rms = s_warp[0][0];
 
     uint4 out_v;
@@ -1113,15 +1149,16 @@ void hc_norm_and_inject_proj_2k_kernel(
         float s = warp_reduce_sum(inj_acc[c]);
         if (lane == 0) s_warp[c][warp] = s;
     }
-    __syncthreads();
+    hc_lds_barrier();
 
     const int bank = hc_ptr_bank(inject_w);
     if (warp == 0 && lane < 8) {
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
             float v = s_warp[c][lane];
-            #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+            v += hc_lane_xor1_f32(v);
+            v += hc_lane_xor2_f32(v);
+            v += hc_lane_xor4_f32(v);
             if (lane == 0) {
                 g_hc_inj_part[bank][m][g][c] = v;
             }
@@ -1146,6 +1183,39 @@ void hc_norm_and_inject_proj_2k_kernel(
                 inject_w[static_cast<size_t>(m) * 4 + c] = 2.0f * sigmoid_f32(sum * 0.25f);
             }
         }
+    }
+}
+
+// 1 Wave32 (32 threads) per block, 4 halfs (uint2 = 8B) per lane = 256B exact gfx1201 cacheline!
+// For D=2048, grid=(16, M) spreads across 16 WGPs with 4x fewer instructions than scalar half2.
+__global__ __launch_bounds__(32)
+void hc_inject_add_dynamic_vec4_kernel(
+    __half* __restrict__ streams,
+    const __half* __restrict__ sub_out,
+    const float* __restrict__ inject_w,
+    int D)
+{
+    const int m = blockIdx.y;
+    const int idx = (blockIdx.x * 32 + threadIdx.x) * 4;
+    if (idx >= D) return;
+
+    const uint2 yv = *reinterpret_cast<const uint2*>(sub_out + static_cast<size_t>(m) * D + idx);
+    const float2 y01 = __half22float2(*reinterpret_cast<const __half2*>(&yv.x));
+    const float2 y23 = __half22float2(*reinterpret_cast<const __half2*>(&yv.y));
+    const float4 inj = *reinterpret_cast<const float4*>(inject_w + static_cast<size_t>(m) * 4);
+    const float bv[4] = {inj.x, inj.y, inj.z, inj.w};
+
+    __half* base = streams + static_cast<size_t>(m) * 4 * D + idx;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float b = bv[c];
+        const uint2 hv = *reinterpret_cast<const uint2*>(base + static_cast<size_t>(c) * D);
+        const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+        const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+        const __half2 o01 = __floats2half2_rn(fmaf(b, y01.x, h01.x), fmaf(b, y01.y, h01.y));
+        const __half2 o23 = __floats2half2_rn(fmaf(b, y23.x, h23.x), fmaf(b, y23.y, h23.y));
+        *reinterpret_cast<uint2*>(base + static_cast<size_t>(c) * D) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&o01), *reinterpret_cast<const uint32_t*>(&o23));
     }
 }
 
@@ -1264,8 +1334,8 @@ void dense_gemv_general_m_kernel(
     }
 }
 
-// Native RDNA 4 (gfx1201) 4-Wave32 64x64x16 FP16 WMMA kernel for large-M dense linear projections:
-// computes Y[M, N] = X[M, K] @ W[N, K]^T (K and N must be multiples of 16).
+// Double-Buffered Native RDNA 4 (gfx1201) 4-Wave32 64x64x16 FP16 WMMA kernel:
+// computes Y[M, N] = X[M, K] @ W[N, K]^T with 128-bit LDS loads/stores and 1 hc_lds_barrier/K-tile!
 __global__ __launch_bounds__(128)
 void dense_gemm_wmma_fp16_kernel(
     const __half* __restrict__ x,  // [M, K]
@@ -1285,8 +1355,8 @@ void dense_gemm_wmma_fp16_kernel(
     const int warp_m = warp >> 1;       // 0..1
     const int warp_n = warp & 1;        // 0..1
 
-    __shared__ _Float16 s_A[64][18];
-    __shared__ _Float16 s_B[16][66];
+    __shared__ uint4 s_A[2][64][3];     // [buf][row][k_sub] (stride 48B)
+    __shared__ uint4 s_B[2][64][3];     // [buf][col][k_sub] (W is already [N, K] -> direct uint4 copy!)
 
     hc_fp32x8_t acc[2][2];
     #pragma unroll
@@ -1298,71 +1368,57 @@ void dense_gemm_wmma_fp16_kernel(
     }
 
     const int row_idx = tid >> 1;       // 0..63
-    const int col_off = (tid & 1) << 3; // 0 or 8
+    const int k_sub   = tid & 1;        // 0 or 1
     const bool a_in_bounds = (bm + row_idx < M);
     const bool b_in_bounds = (bn + row_idx < N);
     const int tiles_k = K >> 4;
+    const __half* x_ptr = x + static_cast<size_t>(bm + row_idx) * K + (k_sub << 3);
+    const __half* w_ptr = w + static_cast<size_t>(bn + row_idx) * K + (k_sub << 3);
 
-    for (int kb = 0; kb < tiles_k; ++kb) {
-        const int k_base = kb << 4;
-        if (a_in_bounds) {
-            const uint4 xv = *reinterpret_cast<const uint4*>(
-                x + static_cast<size_t>(bm + row_idx) * K + k_base + col_off);
-            const _Float16* xp = reinterpret_cast<const _Float16*>(&xv);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                s_A[row_idx][col_off + k] = xp[k];
-            }
-        } else {
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                s_A[row_idx][col_off + k] = static_cast<_Float16>(0.0f);
-            }
-        }
+    if (tiles_k > 0) {
+        s_A[0][row_idx][k_sub] = a_in_bounds ? *reinterpret_cast<const uint4*>(x_ptr) : make_uint4(0u, 0u, 0u, 0u);
+        s_B[0][row_idx][k_sub] = b_in_bounds ? *reinterpret_cast<const uint4*>(w_ptr) : make_uint4(0u, 0u, 0u, 0u);
+        hc_lds_barrier();
 
-        if (b_in_bounds) {
-            const uint4 wv = *reinterpret_cast<const uint4*>(
-                w + static_cast<size_t>(bn + row_idx) * K + k_base + col_off);
-            const _Float16* wp = reinterpret_cast<const _Float16*>(&wv);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                s_B[col_off + k][row_idx] = wp[k];
-            }
-        } else {
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                s_B[col_off + k][row_idx] = static_cast<_Float16>(0.0f);
-            }
-        }
-        __syncthreads();
+        for (int kb = 0; kb < tiles_k; ++kb) {
+            const int buf = kb & 1;
+            const int nxt = buf ^ 1;
+            const bool has_nxt = (kb + 1 < tiles_k);
 
-        hc_fp16x8_t a_frag[2], b_frag[2];
-        const int k_off = lane_hi * 8;
-        #pragma unroll
-        for (int im = 0; im < 2; ++im) {
-            const int mr = warp_m * 32 + im * 16 + lane_lo;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                a_frag[im][k] = s_A[mr][k_off + k];
+            uint4 ax = make_uint4(0u, 0u, 0u, 0u);
+            uint4 bx = make_uint4(0u, 0u, 0u, 0u);
+            if (has_nxt) {
+                const int k_off_nxt = (kb + 1) << 4;
+                if (a_in_bounds) ax = *reinterpret_cast<const uint4*>(x_ptr + k_off_nxt);
+                if (b_in_bounds) bx = *reinterpret_cast<const uint4*>(w_ptr + k_off_nxt);
             }
-        }
-        #pragma unroll
-        for (int in = 0; in < 2; ++in) {
-            const int nc = warp_n * 32 + in * 16 + lane_lo;
+
+            hc_fp16x8_t a_frag[2], b_frag[2];
             #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                b_frag[in][k] = s_B[k_off + k][nc];
+            for (int im = 0; im < 2; ++im) {
+                const uint4 av = s_A[buf][warp_m * 32 + im * 16 + lane_lo][lane_hi];
+                a_frag[im] = *reinterpret_cast<const hc_fp16x8_t*>(&av);
             }
-        }
-        #pragma unroll
-        for (int im = 0; im < 2; ++im) {
             #pragma unroll
             for (int in = 0; in < 2; ++in) {
-                acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                    a_frag[im], b_frag[in], acc[im][in]);
+                const uint4 bv = s_B[buf][warp_n * 32 + in * 16 + lane_lo][lane_hi];
+                b_frag[in] = *reinterpret_cast<const hc_fp16x8_t*>(&bv);
+            }
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        a_frag[im], b_frag[in], acc[im][in]);
+                }
+            }
+
+            if (has_nxt) {
+                s_A[nxt][row_idx][k_sub] = ax;
+                s_B[nxt][row_idx][k_sub] = bx;
+                hc_lds_barrier();
             }
         }
-        __syncthreads();
     }
 
     #pragma unroll
@@ -1934,9 +1990,14 @@ void hc_inject_add_dynamic_fp16(
     hipStream_t stream)
 {
     if (M <= 0 || D <= 0) return;
-    dim3 block(256);
-    dim3 grid(((D / 2) + 255) / 256, M);
-    hc_inject_add_dynamic_kernel<<<grid, block, 0, stream>>>(d_streams, d_sub_out, d_inject_w, D);
+    if ((D & 3) == 0) {
+        hc_inject_add_dynamic_vec4_kernel<<<dim3(((D >> 2) + 31) >> 5, M), dim3(32), 0, stream>>>(
+            d_streams, d_sub_out, d_inject_w, D);
+    } else {
+        dim3 block(256);
+        dim3 grid(((D / 2) + 255) / 256, M);
+        hc_inject_add_dynamic_kernel<<<grid, block, 0, stream>>>(d_streams, d_sub_out, d_inject_w, D);
+    }
     HIP_CHECK(hipGetLastError());
 }
 

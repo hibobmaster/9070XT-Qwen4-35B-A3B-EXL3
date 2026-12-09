@@ -49,6 +49,20 @@ void exl3_gemv_forward(
     int M,
     hipStream_t stream = nullptr);
 
+// Fused EXL3 GEMV + Stage-1 & Stage-2 Wave32 Argmax (zero DRAM round-trip for logits!).
+// Used for greedy lm_head (M in [1..4]): skips writing d_y_optional when nullptr and computes
+// block argmax in registers inside the persistent GEMV epilogue, saving full logits DRAM R+W.
+void exl3_gemv_argmax_forward(
+    const Exl3LinearGpu& w,
+    const __half* d_x,           // [M, K] FP16
+    __half* d_y_optional,        // [M, N] FP16 or nullptr (skip DRAM store when nullptr)
+    __half* d_x_rot,             // [M, K] FP16 fallback scratch
+    float* d_block_vals,         // [M * 256] FP32 L2 scratch
+    int32_t* d_block_ids,        // [M * 256] int32 L2 scratch
+    int32_t* d_out_tokens,       // [M] output token IDs (pinned host or device)
+    int M,
+    hipStream_t stream = nullptr);
+
 // Fused Qwen4 Hyper-Connection Up-Projection + Scaled SiLU + Gated Stream Mix (M in [1..4]):
 //   1. mid_act = silu(d_hc_mid * inv_hc_count)
 //   2. mix_logits = WHT_128( WHT_128(mid_act * w_up.suh) @ w_up.trellis ) * w_up.svh   ([M, 4, D])
