@@ -10,10 +10,10 @@ A standalone **C++20 + HIP** LLM inference engine and multi-protocol HTTP server
 
 | Metric | Measured Result | Notes |
 | :--- | :---: | :--- |
-| **Live Speculative Decode (`C=1`, `--eval`)** | **184.9 – 188.2 tok/s** | Qwen4 `184.9 tok/s` (`74.6%` accept), Cyber-Frost `188.2 tok/s` (`76.0%`), peaking at `213.8–219.9 tok/s` |
-| **Batched WMMA Prefill (`pp`, `512 → 32K`)** | **1,748 – 2,712 tok/s** | Peak `2,711.6 tok/s` at `16K`, `2,688.0 tok/s` at `32K` (`M=256/512` chunked prefill) |
-| **Warm Prefix-Cache `TTFT` (`0.5K → 32K`)** | **60.3 – 78.3 ms** | **`153.5x`** speedup at `32.3K` tokens (`12,016.5 ms → 78.3 ms`), `0.050 ms` average Tier 1 restore |
-| **Context-Length Decode (`4K → 320K`)** | **112.2 → 102.6 tok/s** (`M=1`) | `<9%` drop over `80x` context expansion; `201.1 → 181.6 tok/s` (`K=3 @ 80%` accept) |
+| **Live Speculative Decode (`C=1`, `--eval`)** | **187.4 – 200.6 tok/s** | Qwen4 `200.6` (greedy) / `187.4` (stoch), Cyber-Frost `200.1` / `194.1 tok/s`, peaking at `235.4–241.7 tok/s` |
+| **Batched WMMA Prefill (`pp`, `512 → 32K`)** | **2,625 – 3,371 tok/s** | Peak `3,370.6 tok/s` at `4K`, `3,203.8` at `16K`, `3,168.1 tok/s` at `32K` (`M=256/512` chunked prefill) |
+| **Warm Prefix-Cache `TTFT` (`0.5K → 32K`)** | **15.3 – 16.5 ms** | **`580.0x`** speedup at `29.7K` tokens (`9,374.3 ms → 16.2 ms`), `0.038 ms` average Tier 1 restore |
+| **Context-Length Decode (`4K → 320K`)** | **118.0 → 108.2 tok/s** (`M=1`) | `<9%` drop over `80x` expansion; `M=4` verify `1.12x–1.19x` (`232.3 → 217.6 tok/s` `K=3 @ 80%`) |
 | **All-In VRAM (`327,680` ctx + RealViT)** | **15.47 / 15.92 GiB** | **`0.45 GiB` free** (FP16 KV projects to `20.28 GiB` and OOMs past `~120K`) |
 | **Frontier Reasoning (`xhigh`, 32K budget)** | **90.0% AIME 2025 (27/30)** | **86.0%** GPQA Diamond (`43/50`) · **63.3%** LiveCodeBench v6 (`19/30`) · **98.0%** 50-task suite (`49/50`) |
 | **EXL3 vs. BF16 Fidelity (`128,266` tok)** | **KL 0.03877 · 94.26% Top-1** | EXL3 PPL `2.291` vs. BF16 `2.300` (`2.67 bpw` mixed-precision MoE) |

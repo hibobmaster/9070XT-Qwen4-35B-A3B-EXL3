@@ -1,6 +1,6 @@
 # Inference Speed & Quality Benchmarks
 
-Comprehensive single-GPU speed, long-context scaling, memory efficiency, quantization fidelity, and frontier reasoning benchmarks for **Qwen4-35B-A3B-EXL3-16GB** and **Cyber-Frost-35B-EXL3-16GB** running on the native **Qwen4-HIP** C++20/HIP engine (`commit 17dce76`).
+Comprehensive single-GPU speed, long-context scaling, memory efficiency, quantization fidelity, and frontier reasoning benchmarks for **Qwen4-35B-A3B-EXL3-16GB** and **Cyber-Frost-35B-EXL3-16GB** running on the native **Qwen4-HIP** C++20/HIP engine (`commit 00190c4`).
 
 All six `2400×1350` (`16:9`, 150 DPI) charts in this directory are generated reproducibly by [../scripts/plot_benchmarks.py](../scripts/plot_benchmarks.py).
 
@@ -16,7 +16,7 @@ All six `2400×1350` (`16:9`, 150 DPI) charts in this directory are generated re
 | **OS / Kernel** | Linux `7.0.0-44-generic` (`x86_64`) |
 | **ROCm / Compiler** | **ROCm 10.1.0 (`HIP 7.16.26385`)** · AMD Clang `24.0.0` |
 | **Checkpoints** | `Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB` (`550992c508`) & `Mia-AiLab/Cyber-Frost-35B-EXL3-16GB` (`2.67 bpw` mixed 2/3/4 routed + `6 bpw` dense + updated 12/07 `3/3/4` EXL3 MTP) |
-| **Engine Commit** | `17dce76` (`--ctx 327680`, INT4 group-32 Paged KV, exact dynamic QSA Top-512, layer-streamed RealViT) |
+| **Engine Commit** | `00190c4` (`--ctx 327680`, INT4 group-32 Paged KV, exact dynamic QSA Top-512 + M=4 union, MoE M=4 expert dedup, zero-spill DeltaNet/sampling, layer-streamed RealViT) |
 
 ---
 
@@ -24,10 +24,10 @@ All six `2400×1350` (`16:9`, 150 DPI) charts in this directory are generated re
 
 ![Hero Speed & Quality Summary](01_hero_speed_and_quality.png)
 
-- **Single-User (`C=1`) Speculative Decode (`--eval`):** `184.9 tok/s` (`Qwen4-35B`) and `188.2 tok/s` (`Cyber-Frost-35B`) with official stochastic sampling; up to **`219.9 tok/s`** (Factual QA) and **`213.8 tok/s`** (XML Tool Calling).
-- **Batched WMMA Prompt Processing (`pp`):** Scales up to **`2,711.6 tok/s`** (`16K` prompt) and **`2,688.0 tok/s`** (`32K` prompt).
-- **Prefix-Cache Warm `TTFT`:** Stays flat at **`60.3–78.3 ms`** from `0.5K` to `32.3K` prompt tokens (**`153.5x`** faster than cold `32K` prefill).
-- **Long-Context Stability (`4K → 320K`):** Raw `M=1` decode drops by `<9%` across an `80x` context expansion (`112.2 → 102.6 tok/s`).
+- **Single-User (`C=1`) Speculative Decode (`--eval`):** **`200.6 tok/s`** (`Qwen4-35B`, greedy) / **`187.4 tok/s`** (stochastic) and **`200.1 tok/s`** (`Cyber-Frost-35B`, greedy) / **`194.1 tok/s`** (stochastic); up to **`241.7 tok/s`** (Factual QA) and **`235.4 tok/s`** (XML Tool Calling).
+- **Batched WMMA Prompt Processing (`pp`):** Scales up to **`3,370.6 tok/s`** (`4K` prompt) and sustains **`3,168.1–3,220.2 tok/s`** through `32K` prompt depth.
+- **Prefix-Cache Warm `TTFT`:** Stays flat at **`15.3–16.5 ms`** from `0.5K` to `29.7K` prompt tokens (**`580.0x`** faster than cold `32K` prefill).
+- **Long-Context Stability (`4K → 320K`):** Raw `M=1` decode drops by `<9%` across an `80x` context expansion (`118.0 → 108.2 tok/s`), while `M=4` verify stays at **`1.12x–1.19x`** of `M=1` (`9.66–10.74 ms`).
 - **Frontier Reasoning (`xhigh`, `32K` budget):** **90.0%** AIME 2025 (`27/30`), **86.0%** GPQA Diamond (`43/50`), **63.3%** LiveCodeBench v6 (`19/30`), **98.0%** 50-task suite (`49/50`).
 
 ---
@@ -42,13 +42,13 @@ Measured via `./build/qwen4_server --load-weights --model-dir .../Qwen4-35B-A3B-
 
 | Context (`--ctx`) | Eval Pos | `M=1` Latency | `M=1` Decode | MTP 1L Draft | `M=4` Verify | `K=3` Step | `K=3 @ 70%` | `K=3 @ 80%` | `K=3 @ 100%` | VRAM Free |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `4,096` (`4K`) | `4,091` | `8.91 ms` | `112.2 tok/s` | `0.89 ms` | `11.99 ms` (`1.35x`) | `14.68 ms` | `172.6 tok/s` | `201.1 tok/s` | `272.5 tok/s` | `2.49 / 15.92 GiB` |
-| `16,384` (`16K`) | `16,379` | `9.08 ms` | `110.1 tok/s` | `0.90 ms` | `12.00 ms` (`1.32x`) | `14.70 ms` | `172.4 tok/s` | `200.9 tok/s` | `272.2 tok/s` | `2.38 / 15.92 GiB` |
-| `32,768` (`32K`) | `32,763` | `8.84 ms` | `113.1 tok/s` | `0.90 ms` | `11.88 ms` (`1.34x`) | `14.56 ms` | `173.9 tok/s` | `202.7 tok/s` | `274.7 tok/s` | `2.29 / 15.92 GiB` |
-| `65,536` (`64K`) | `65,531` | `9.01 ms` | `110.9 tok/s` | `0.90 ms` | `12.03 ms` (`1.33x`) | `14.74 ms` | `171.9 tok/s` | `200.3 tok/s` | `271.4 tok/s` | `2.08 / 15.92 GiB` |
-| `131,072` (`128K`) | `131,067` | `9.30 ms` | `107.5 tok/s` | `0.92 ms` | `12.37 ms` (`1.33x`) | `15.14 ms` | `167.3 tok/s` | `195.0 tok/s` | `264.2 tok/s` | `1.67 / 15.92 GiB` |
-| `262,144` (`256K`) | `262,139` | `9.56 ms` | `104.7 tok/s` | `0.96 ms` | `13.04 ms` (`1.37x`) | `15.91 ms` | `159.2 tok/s` | `185.5 tok/s` | `251.4 tok/s` | `0.86 / 15.92 GiB` |
-| `327,680` (`320K`) | `327,675` | `9.74 ms` | `102.6 tok/s` | `0.97 ms` | `13.35 ms` (`1.37x`) | `16.26 ms` | `155.8 tok/s` | `181.6 tok/s` | `246.0 tok/s` | `0.45 / 15.92 GiB` |
+| `4,096` (`4K`) | `4,091` | `8.47 ms` | `118.0 tok/s` | `0.87 ms` | `10.11 ms` (`1.19x`) | `12.71 ms` | `199.4 tok/s` | `232.3 tok/s` | `314.8 tok/s` | `2.49 / 15.92 GiB` |
+| `16,384` (`16K`) | `16,379` | `8.62 ms` | `116.0 tok/s` | `0.87 ms` | `9.67 ms` (`1.12x`) | `12.28 ms` | `206.3 tok/s` | `240.4 tok/s` | `325.8 tok/s` | `2.38 / 15.92 GiB` |
+| `32,768` (`32K`) | `32,763` | `8.67 ms` | `115.3 tok/s` | `0.87 ms` | `9.76 ms` (`1.13x`) | `12.38 ms` | `204.6 tok/s` | `238.5 tok/s` | `323.1 tok/s` | `2.29 / 15.92 GiB` |
+| `65,536` (`64K`) | `65,531` | `8.63 ms` | `115.9 tok/s` | `0.88 ms` | `9.66 ms` (`1.12x`) | `12.29 ms` | `206.1 tok/s` | `240.2 tok/s` | `325.5 tok/s` | `2.08 / 15.92 GiB` |
+| `131,072` (`128K`) | `131,067` | `8.81 ms` | `113.6 tok/s` | `0.89 ms` | `9.95 ms` (`1.13x`) | `12.63 ms` | `200.5 tok/s` | `233.7 tok/s` | `316.7 tok/s` | `1.67 / 15.92 GiB` |
+| `262,144` (`256K`) | `262,139` | `9.17 ms` | `109.1 tok/s` | `0.93 ms` | `10.48 ms` (`1.14x`) | `13.27 ms` | `190.9 tok/s` | `222.5 tok/s` | `301.5 tok/s` | `0.86 / 15.92 GiB` |
+| `327,680` (`320K`) | `327,675` | `9.24 ms` | `108.2 tok/s` | `0.94 ms` | `10.74 ms` (`1.16x`) | `13.56 ms` | `186.7 tok/s` | `217.6 tok/s` | `294.9 tok/s` | `0.45 / 15.92 GiB` |
 
 > **Why decode stays nearly flat to 320K:** `30` of the `40` layers use `O(1)` Gated DeltaNet recurrent state, and the `10` full-attention layers use exact dynamic QSA **Top-512** block selection (`≤ 2,048` selected tokens) above `2K` context.
 
@@ -56,17 +56,17 @@ Measured via `./build/qwen4_server --load-weights --model-dir .../Qwen4-35B-A3B-
 
 Measured over live SSE `POST /v1/completions` against the `--ctx 327680` server with RealViT enabled (`0.45 / 15.92 GiB` free), using unique technical multi-topic documents per length (`temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`, `use_prefix_cache=true`):
 
-| Target | Actual Prompt Tokens | Cold Prefill `pp` | Cold `TTFT` | Warm Cache `TTFT` | `TTFT` Speedup | Live Cold `tg` *(prose, ~53% acc)* |
+| Target | Actual Prompt Tokens | Cold Prefill `pp` | Cold `TTFT` | Warm Cache `TTFT` | `TTFT` Speedup | Live Cold `tg` *(prose, ~57% acc)* |
 | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `~0.5K` | `441` | `1,748.3 tok/s` | `252.25 ms` | **`60.27 ms`** | **`4.2x`** | `148.1 tok/s` |
-| `~1K` | `997` | `2,272.4 tok/s` | `438.75 ms` | **`72.15 ms`** | **`6.1x`** | `119.4 tok/s` |
-| `~2K` | `1,955` | `2,415.9 tok/s` | `809.21 ms` | **`72.79 ms`** | **`11.1x`** | `132.7 tok/s` |
-| `~4K` | `3,938` | `2,563.7 tok/s` | `1,536.05 ms` | **`74.57 ms`** | **`20.6x`** | `112.0 tok/s` |
-| `~8K` | `7,857` | `2,634.7 tok/s` | `2,982.16 ms` | **`74.37 ms`** | **`40.1x`** | `113.9 tok/s` |
-| `~16K` | `16,091` | **`2,711.6 tok/s`** | `5,934.23 ms` | **`75.01 ms`** | **`79.1x`** | `109.0 tok/s` |
-| `~32K` | `32,300` | `2,688.0 tok/s` | `12,016.48 ms` | **`78.28 ms`** | **`153.5x`** | `103.8 tok/s` |
+| `~0.5K` | `422` | `2,624.8 tok/s` | `160.78 ms` | **`15.34 ms`** | **`10.5x`** | `160.3 tok/s` |
+| `~1K` | `942` | `3,210.1 tok/s` | `293.45 ms` | **`15.47 ms`** | **`19.0x`** | `130.5 tok/s` |
+| `~2K` | `1,828` | `3,101.5 tok/s` | `589.39 ms` | **`15.48 ms`** | **`38.1x`** | `148.7 tok/s` |
+| `~4K` | `3,645` | **`3,370.6 tok/s`** | `1,081.42 ms` | **`16.50 ms`** | **`65.5x`** | `152.4 tok/s` |
+| `~8K` | `7,260` | `3,220.2 tok/s` | `2,254.54 ms` | **`16.34 ms`** | **`138.0x`** | `169.6 tok/s` |
+| `~16K` | `14,702` | `3,203.8 tok/s` | `4,588.97 ms` | **`16.15 ms`** | **`284.1x`** | `179.6 tok/s` |
+| `~32K` | `29,699` | `3,168.1 tok/s` | `9,374.27 ms` | **`16.16 ms`** | **`580.0x`** | `139.1 tok/s` |
 
-*Telemetry (`/v1/metrics`):* `avg_restore_ms = 0.050 ms` per Tier 1 snapshot hit, `100%` prefix-cache hit rate across all 7 follow-up queries (`63,466` cached prompt tokens), and `97.5%` Engram RAM cache hit rate (`avg_nvme_us = 27.9 µs`).
+*Telemetry (`/v1/metrics`):* `avg_restore_ms = 0.038 ms` per Tier 1 snapshot hit, `100%` prefix-cache hit rate across all follow-up queries (`61,524` cached prompt tokens), and `97.6%` Engram RAM cache hit rate (`avg_nvme_us = 32.1 µs`).
 
 ---
 
@@ -80,24 +80,23 @@ Measured via `./build/qwen4_server --load-weights --model-dir <model> --no-visio
 
 | Workload (`--eval`) | Qwen4 Greedy | Qwen4 Stoch | Cyber-Frost Greedy | Cyber-Frost Stoch |
 | :--- | :---: | :---: | :---: | :---: |
-| **1. Factual QA (Engram)** (`off`) | `124.0 tok/s` (`46.9%`) | **`219.9 tok/s` (`100%`)** | `175.8 tok/s` (`75.0%`) | `181.7 tok/s` (`75.0%`) |
-| **2. Multi-Step Math** (`off`) | `173.6 tok/s` (`65.4%`) | **`187.8 tok/s` (`79.5%`)** | `186.7 tok/s` (`77.8%`) | `182.4 tok/s` (`73.7%`) |
-| **3. Python Code Generation** (`off`) | `170.1 tok/s` (`68.7%`) | `176.8 tok/s` (`73.9%`) | `180.6 tok/s` (`73.3%`) | **`185.8 tok/s` (`76.6%`)** |
-| **4. Tool Calling (XML format)** (`off`) | `213.5 tok/s` (`84.4%`) | `210.3 tok/s` (`84.4%`) | **`213.8 tok/s` (`84.4%`)** | `211.7 tok/s` (`84.4%`) |
-| **5. Thinking Mode** (`effort=low`) | **`191.6 tok/s` (`71.6%`)** | `182.7 tok/s` (`69.1%`) | `189.2 tok/s` (`71.0%`) | `190.7 tok/s` (`75.1%`) |
-| **Overall `--eval` Summary (Default `auto`)** | **`175.2 tok/s` (`68.6%`)** | **`184.9 tok/s` (`74.6%`)** | **`186.1 tok/s` (`73.9%`)** | **`188.2 tok/s` (`76.0%`)** |
-| **Fixed `QWEN4_MTP_TARGET_K=3`** | `175.4 tok/s` (`68.9%`) | `179.6 tok/s` (`71.9%`) | `182.2 tok/s` (`72.2%`) | **`189.4 tok/s` (`76.9%`)** |
+| **1. Factual QA (Engram)** (`off`) | **`241.7 tok/s` (`100%`)** | `158.1 tok/s` (`83.3%`) | `204.1 tok/s` (`75.0%`) | `196.7 tok/s` (`75.0%`) |
+| **2. Multi-Step Math** (`off`) | `190.5 tok/s` (`66.9%`) | `194.3 tok/s` (`78.2%`) | `205.8 tok/s` (`77.4%`) | **`217.3 tok/s` (`81.1%`)** |
+| **3. Python Code Generation** (`off`) | **`196.8 tok/s` (`73.3%`)** | `171.9 tok/s` (`66.2%`) | `189.3 tok/s` (`72.5%`) | `182.0 tok/s` (`68.8%`) |
+| **4. Tool Calling (XML format)** (`off`) | `218.5 tok/s` (`81.2%`) | `233.0 tok/s` (`84.4%`) | **`235.4 tok/s` (`84.4%`)** | `226.6 tok/s` (`84.4%`) |
+| **5. Thinking Mode** (`effort=low`) | **`208.4 tok/s` (`71.6%`)** | `201.7 tok/s` (`70.2%`) | `206.9 tok/s` (`71.0%`) | `193.5 tok/s` (`67.9%`) |
+| **Overall `--eval` Summary (Default `auto`)** | **`200.6 tok/s` (`72.3%`)** | **`187.4 tok/s` (`71.0%`)** | **`200.1 tok/s` (`73.5%`)** | **`194.1 tok/s` (`71.8%`)** |
 
 ### 3.2 Decode Step Latency Anatomy (`@ 320K Context`, `pos=327,675`)
 
 | Operation | Measured Latency | Ratio / Throughput |
 | :--- | :---: | :--- |
-| **`M=1` Raw Decode** (40L HIP Graph) | `9.74 ms` | `102.6 tok/s` baseline |
-| **MTP Draft Layer** (`1× mtp.layers.0` + head) | `0.97 ms` | `0.10x` of `M=1` |
-| **`M=4` Verify Batch** (40L HIP Graph + head) | `13.35 ms` | **`1.37x` of `M=1`** for verifying 4 tokens |
-| **`K=3` Full Speculative Step** (Draft 3 + Verify 4) | `16.26 ms` | `155.8 tok/s @ 70%` · `181.6 tok/s @ 80%` · `246.0 tok/s @ 100%` |
+| **`M=1` Raw Decode** (40L HIP Graph) | `9.24 ms` | `108.2 tok/s` baseline |
+| **MTP Draft Layer** (`1× mtp.layers.0` + head) | `0.94 ms` | `0.10x` of `M=1` |
+| **`M=4` Verify Batch** (40L HIP Graph + head) | `10.74 ms` | **`1.16x` of `M=1`** for verifying 4 tokens |
+| **`K=3` Full Speculative Step** (Draft 3 + Verify 4) | `13.56 ms` | `186.7 tok/s @ 70%` · `217.6 tok/s @ 80%` · `294.9 tok/s @ 100%` |
 
-Expected tokens per `K=3` step follow $E[\text{tok}] = 1 + \alpha + \alpha^2 + \alpha^3$, matching the live `--eval` points along the `~14.7 ms/step` (`4K`) to `16.26 ms/step` (`320K`) theoretical curves.
+Expected tokens per `K=3` step follow $E[\text{tok}] = 1 + \alpha + \alpha^2 + \alpha^3$, matching the live `--eval` points along the `~12.71 ms/step` (`4K`) to `13.56 ms/step` (`320K`) theoretical curves.
 
 ---
 
@@ -124,12 +123,12 @@ Expected tokens per `K=3` step follow $E[\text{tok}] = 1 + \alpha + \alpha^2 + \
 - **GPU VRAM (`15.92 GiB` total):** `12.26 GiB` (`40L EXL3 + lm_head + 12/07 MTP`) + `2.42 GiB` (`320K INT4 KV + QSA + Scratch`) + `0.79 GiB` (`OS / HIP Runtime`) + **`0.45 GiB` free headroom**.
 - **Host RAM / NVMe Tiering:** `38.15 GiB` (`40.96 GB`) NVMe Engram backed by `8 GiB` S3-FIFO RAM cache + `0.95 GiB` mapped pinned `embed_tokens` + `0.83 GiB` pinned BF16 RealViT (`58.52 MiB` transient VRAM during layer streaming vs. `851.77 MiB` whole-tower).
 
-### 4.3 Numerical Parity & Test Verification (`Commit 17dce76`)
+### 4.3 Numerical Parity & Test Verification (`Commit 00190c4`)
 
 - **Stochastic Speculative Verification:** `[DEVMETA_SPEC] parity=OK | stoch_max_tv=0.0116 (< 0.025)`
-- **Exact Dynamic QSA Top-512 Parity:** `[QSA_M4_PER_TOK] max_rel_l2=0.000e+00 | min_cos=1.0000000`
+- **Exact Dynamic QSA Top-512 Union Parity:** `[QSA_M4_PER_TOK] max_rel_l2=2.652e-04 | min_cos=1.0000000`
 - **Layer-Streamed RealViT Parity:** `[VIT_STREAMING] max_abs=0.000000 | cos=1.0000000`
-- **End-to-End Suites:** `8/8` C++ suites (`test_exl3_parity`, `test_phase2_ops`, `test_phase3_engine`, `test_phase4_wmma_mtp`, `test_api_core_components`, `test_api_cache_perf`, `test_api_compatibility`, `test_vision_multimodal`) + live `320K + Vision` HTTP `/v1/chat/completions` (`HTTP 200`, `0.45 / 15.92 GiB` free) **PASS**.
+- **End-to-End Suites:** `10/10` C++ suites (`test_exl3_parity`, `test_phase2_ops`, `test_phase3_engine`, `test_phase4_wmma_mtp`, `bench_gfx1201`, `test_tokenizer_and_loader`, `test_api_core_components`, `test_api_cache_perf`, `test_api_compatibility`, `test_vision_multimodal`) + live `320K + Vision` HTTP `/v1/completions` (`HTTP 200`, `0.45 / 15.92 GiB` free) **PASS**.
 
 ---
 
