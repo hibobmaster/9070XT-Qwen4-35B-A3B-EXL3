@@ -6,7 +6,7 @@ cards styled for Hugging Face model cards and X (Twitter).
 All numbers are taken directly from live measured `qwen4_server` sweeps,
 `eval_competition_suites.py`, `eval_thinking_efforts.py`, safetensors headers,
 and C++ parity tests on AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 10.1.0 / HIP 7.16,
-commit 00190c4).
+commit 266042b).
 
 Usage:
     uv run --with matplotlib --with pillow python3 scripts/plot_benchmarks.py
@@ -53,7 +53,7 @@ ROSE = "#FB7185"       # OOM FP16 KV comparison
 
 FOOTER_TEXT = (
     "AMD RX 9070 XT 16 GB (gfx1201, 640 GB/s) · Core Ultra 5 230F · 22 GiB RAM · "
-    "ROCm 10.1.0 (HIP 7.16) · 327,680 ctx INT4 KV + RealViT · 0.45 / 15.92 GiB free · Commit 00190c4"
+    "ROCm 10.1.0 (HIP 7.16) · 327,680 ctx INT4 KV + RealViT · 1.00 / 15.92 GiB free · Commit 266042b"
 )
 BADGE_TEXT = "RX 9070 XT 16 GB · ROCm 10.1.0"
 
@@ -77,23 +77,23 @@ plt.rcParams.update({
 
 # 1. Context-Length Decode & VRAM Sweep (--no-vision --benchmark --ctx N)
 CTX_VALS = [4096, 16384, 32768, 65536, 131072, 262144, 327680]
-CTX_M1_TPS = [118.0, 116.0, 115.3, 115.9, 113.6, 109.1, 108.2]
-CTX_M1_MS = [8.47, 8.62, 8.67, 8.63, 8.81, 9.17, 9.24]
-CTX_K3_70_TPS = [199.4, 206.3, 204.6, 206.1, 200.5, 190.9, 186.7]
-CTX_K3_80_TPS = [232.3, 240.4, 238.5, 240.2, 233.7, 222.5, 217.6]
-CTX_K3_100_TPS = [314.8, 325.8, 323.1, 325.5, 316.7, 301.5, 294.9]
-CTX_VRAM_TOTAL_USED = [13.43, 13.54, 13.63, 13.84, 14.25, 15.06, 15.47]
-CTX_VRAM_FREE = [2.49, 2.38, 2.29, 2.08, 1.67, 0.86, 0.45]
+CTX_M1_TPS = [139.4, 139.2, 134.6, 134.6, 130.2, 125.9, 122.7]
+CTX_M1_MS = [7.17, 7.18, 7.43, 7.43, 7.68, 7.95, 8.15]
+CTX_K3_70_TPS = [244.0, 245.3, 238.6, 238.7, 231.2, 219.5, 213.6]
+CTX_K3_80_TPS = [284.4, 285.9, 278.0, 278.1, 269.4, 255.8, 249.0]
+CTX_K3_100_TPS = [385.4, 387.4, 376.7, 376.9, 365.1, 346.6, 337.4]
+CTX_VRAM_TOTAL_USED = [12.88, 12.99, 13.08, 13.29, 13.69, 14.51, 14.92]
+CTX_VRAM_FREE = [3.04, 2.93, 2.84, 2.63, 2.23, 1.41, 1.00]
 
 # 2. Live HTTP Prompt Processing (pp), Cold vs Warm Prefix-Cache TTFT, and Live tg
 # Measured on --ctx 327680 + RealViT server (`Qwen4-35B-A3B-EXL3-16GB`)
-HTTP_PROMPT_TOKS = [422, 942, 1828, 3645, 7260, 14702, 29699]
-HTTP_PROMPT_LABELS = ["~0.5K\n(422)", "~1K\n(942)", "~2K\n(1,828)", "~4K\n(3,645)", "~8K\n(7,260)", "~16K\n(14,702)", "~32K\n(29,699)"]
-HTTP_PP_TOKS = [2624.8, 3210.1, 3101.5, 3370.6, 3220.2, 3203.8, 3168.1]
-HTTP_COLD_TTFT_MS = [160.78, 293.45, 589.39, 1081.42, 2254.54, 4588.97, 9374.27]
-HTTP_WARM_TTFT_MS = [15.34, 15.47, 15.48, 16.50, 16.34, 16.15, 16.16]
-HTTP_CACHE_SPEEDUP = [10.5, 19.0, 38.1, 65.5, 138.0, 284.1, 580.0]
-HTTP_LIVE_TG_TOKS = [160.3, 130.5, 148.7, 152.4, 169.6, 179.6, 139.1]
+HTTP_PROMPT_TOKS = [510, 1045, 2128, 4283, 8282, 16725, 33727]
+HTTP_PROMPT_LABELS = ["~0.5K\n(510)", "~1K\n(1,045)", "~2K\n(2,128)", "~4K\n(4,283)", "~8K\n(8,282)", "~16K\n(16,725)", "~32K\n(33,727)"]
+HTTP_PP_TOKS = [2973.3, 3565.9, 3725.3, 3414.7, 3412.8, 3491.3, 3543.9]
+HTTP_COLD_TTFT_MS = [171.52, 293.05, 571.23, 1254.27, 2426.72, 4790.50, 9516.95]
+HTTP_WARM_TTFT_MS = [14.17, 14.13, 14.30, 14.51, 14.62, 14.19, 14.18]
+HTTP_CACHE_SPEEDUP = [12.1, 20.7, 40.0, 86.5, 166.0, 337.5, 670.9]
+HTTP_LIVE_TG_TOKS = [148.0, 278.8, 145.2, 159.5, 173.5, 162.6, 164.0]
 
 # 3. Real-World 5-Task --eval Live Decode (C=1, Default auto K + recovery)
 TASKS_5 = [
@@ -103,14 +103,14 @@ TASKS_5 = [
     "Tool Calling\n(XML format)",
     "Thinking\n(effort=low)",
 ]
-TASK_QWEN_GREEDY_TPS = [241.7, 190.5, 196.8, 218.5, 208.4]
-TASK_QWEN_GREEDY_ACC = [100.0, 66.9, 73.3, 81.2, 71.6]
-TASK_QWEN_STOCH_TPS = [158.1, 194.3, 171.9, 233.0, 201.7]
-TASK_QWEN_STOCH_ACC = [83.3, 78.2, 66.2, 84.4, 70.2]
-TASK_CYBER_GREEDY_TPS = [204.1, 205.8, 189.3, 235.4, 206.9]
-TASK_CYBER_GREEDY_ACC = [75.0, 77.4, 72.5, 84.4, 71.0]
-TASK_CYBER_STOCH_TPS = [196.7, 217.3, 182.0, 226.6, 193.5]
-TASK_CYBER_STOCH_ACC = [75.0, 81.1, 68.8, 84.4, 67.9]
+TASK_QWEN_GREEDY_TPS = [151.0, 212.5, 222.0, 264.7, 225.5]
+TASK_QWEN_GREEDY_ACC = [46.9, 65.4, 70.2, 84.4, 71.6]
+TASK_QWEN_STOCH_TPS = [220.8, 222.3, 210.1, 259.9, 224.7]
+TASK_QWEN_STOCH_ACC = [83.3, 75.7, 70.0, 84.4, 69.6]
+TASK_CYBER_GREEDY_TPS = [147.1, 229.4, 213.8, 253.2, 231.9]
+TASK_CYBER_GREEDY_ACC = [42.9, 77.4, 71.6, 84.4, 71.0]
+TASK_CYBER_STOCH_TPS = [146.7, 249.6, 215.0, 259.8, 238.5]
+TASK_CYBER_STOCH_ACC = [42.9, 85.7, 71.7, 84.4, 76.0]
 
 # 4. Frontier Quality Suites (Qwen4-35B-A3B-EXL3-16GB, commit 550992c508 w/ QSA)
 COMP_SUITES = ["AIME 2025\n(30/30)", "GPQA Diamond\n(50 MCQ)", "LiveCodeBench\nv6 (30)", "Combined\n(110 Tasks)"]
@@ -169,8 +169,8 @@ DOMAINS_11 = [
 VRAM_SEGMENTS = [
     ("40L EXL3 + lm_head + 12/07 MTP", 12.26, CYAN),
     ("320K INT4 KV + QSA + Scratch", 2.42, VIOLET),
-    ("OS / HIP Runtime", 0.79, SLATE),
-    ("Free Headroom", 0.45, EMERALD),
+    ("OS / HIP Runtime", 0.24, SLATE),
+    ("Free Headroom", 1.00, EMERALD),
 ]
 
 
@@ -287,15 +287,15 @@ def save_fig(fig: plt.Figure, filename: str) -> None:
 def build_card_01() -> None:
     fig = new_canvas(
         "Qwen4-35B EXL3 (16 GB Single-GPU): Speed & Quality",
-        "Native C++/HIP engine on RX 9070 XT — 194–201 tok/s live decode, 3,371 tok/s WMMA prefill, flat 320K speed, and 90.0% AIME 2025",
+        "Native C++/HIP engine on RX 9070 XT — 218–228 tok/s live decode, 3,725 tok/s WMMA prefill, flat 320K speed, and 90.0% AIME 2025",
     )
 
     kpi_y, kpi_h, kpi_w, kpi_gap = 0.715, 0.155, 0.222, 0.0173
     kpis = [
-        (CYAN, "200.6 tok/s", "Live Speculative Decode (C=1)", "Qwen4 200.6 (greedy) · Cyber-Frost 194.1 (stoch)"),
-        (EMERALD, "3,371 tok/s", "Batched WMMA Prefill (pp)", "15–17 ms warm prefix-cache TTFT (580x)"),
+        (CYAN, "227.9 tok/s", "Live Speculative Decode (C=1)", "Cyber-Frost 227.9 · Qwen4 219.7 tok/s (stoch)"),
+        (EMERALD, "3,725 tok/s", "Batched WMMA Prefill (pp)", "14–15 ms warm prefix-cache TTFT (671x)"),
         (VIOLET, "90.0% AIME 25", "Frontier Reasoning (xhigh)", "27/30 AIME · 86.0% GPQA · 98% 50-Task"),
-        (AMBER, "320K Ctx + ViT", "All-In 15.92 GiB VRAM", "0.0388 KL vs BF16 · 0.45 GiB VRAM free"),
+        (AMBER, "320K Ctx + ViT", "All-In 15.92 GiB VRAM", "0.0388 KL vs BF16 · 1.00 GiB VRAM free"),
     ]
     for i, (acc, val, lbl, det) in enumerate(kpis):
         add_kpi_card(fig, 0.030 + i * (kpi_w + kpi_gap), kpi_y, kpi_w, kpi_h, acc, val, lbl, det)
@@ -304,7 +304,7 @@ def build_card_01() -> None:
     add_card(
         fig, 0.030, 0.075, 0.460, 0.612,
         title="Decode Throughput (tg) Across Context Length",
-        subtitle="Qwen4-35B-A3B EXL3-16GB: <9% drop across an 80x context expansion (4K -> 320K)",
+        subtitle="Qwen4-35B-A3B EXL3-16GB: ~12% drop across an 80x context expansion (4K -> 320K)",
     )
     ax1 = fig.add_axes([0.078, 0.155, 0.394, 0.440])
     style_axes(ax1, "both")
@@ -325,8 +325,8 @@ def build_card_01() -> None:
     ax1.set_xticks([4096, 16384, 32768, 65536, 131072, 327680])
     ax1.get_xaxis().set_major_formatter(mticker.FixedFormatter(["4K", "16K", "32K", "64K", "128K", "320K"]))
     ax1.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax1.set_ylim(60, 272)
-    ax1.set_yticks([75, 100, 125, 150, 175, 200, 225, 250])
+    ax1.set_ylim(75, 322)
+    ax1.set_yticks([100, 150, 200, 250, 300])
     ax1.set_xlabel("Context Depth (Tokens, log2 scale)", fontsize=9.8, color=TEXT_SEC)
     ax1.set_ylabel("Decode Throughput (tok/s)", fontsize=10.0, color=TEXT_SEC)
     leg1 = ax1.legend(
@@ -401,7 +401,7 @@ def build_card_01() -> None:
 def build_card_02() -> None:
     fig = new_canvas(
         "Context-Length Scaling: Prefill, Decode & Prefix Cache TTFT",
-        "3:1 hybrid attention (30x O(1) DeltaNet + 10x QSA Top-512) sustains flat decode to 320K with 15–17 ms prefix-cache TTFT",
+        "3:1 hybrid attention (30x O(1) DeltaNet + 10x QSA Top-512) sustains flat decode to 320K with 14–15 ms prefix-cache TTFT",
     )
 
     # Top-Left: Token Generation (tg) vs Context Depth (512 -> 320K)
@@ -417,7 +417,7 @@ def build_card_02() -> None:
     # Shaded sparse QSA region (>2048 tokens)
     ax1.axvspan(2048, 450000, color=VIOLET, alpha=0.06, zorder=1)
     ax1.axvline(2048, color=VIOLET, linestyle=":", linewidth=1.1, alpha=0.6)
-    ax1.text(2350, 274, "QSA Sparse Top-512 Active (>2K ctx)", fontsize=8.0, color=VIOLET, fontweight="bold", va="top")
+    ax1.text(2350, 328, "QSA Sparse Top-512 Active (>2K ctx)", fontsize=8.0, color=VIOLET, fontweight="bold", va="top")
 
     ax1.plot(CTX_VALS, CTX_K3_80_TPS, color=EMERALD, marker="s", markersize=5.5, linewidth=2.1, label="MTP K=3 @ 80% Accept")
     ax1.plot(CTX_VALS, CTX_K3_70_TPS, color=CYAN, marker="o", markersize=5.5, linewidth=2.1, label="MTP K=3 @ 70% Accept")
@@ -428,14 +428,14 @@ def build_card_02() -> None:
     ax1.annotate(f"{CTX_K3_80_TPS[0]:.1f}", (CTX_VALS[0], CTX_K3_80_TPS[0]), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8.0, fontweight="bold", color=EMERALD)
     ax1.annotate(f"{CTX_K3_80_TPS[-1]:.1f}", (CTX_VALS[-1], CTX_K3_80_TPS[-1]), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8.0, fontweight="bold", color=EMERALD)
     ax1.annotate(f"{CTX_M1_TPS[-1]:.1f}", (CTX_VALS[-1], CTX_M1_TPS[-1]), textcoords="offset points", xytext=(0, -13), ha="center", fontsize=8.0, fontweight="bold", color=VIOLET)
-    ax1.annotate(f"{HTTP_LIVE_TG_TOKS[0]:.1f}", (HTTP_PROMPT_TOKS[0], HTTP_LIVE_TG_TOKS[0]), textcoords="offset points", xytext=(4, 7), ha="left", fontsize=8.0, fontweight="bold", color=AMBER)
+    ax1.annotate(f"{HTTP_LIVE_TG_TOKS[0]:.1f}", (HTTP_PROMPT_TOKS[0], HTTP_LIVE_TG_TOKS[0]), textcoords="offset points", xytext=(0, -13), ha="center", fontsize=8.0, fontweight="bold", color=AMBER)
 
     ax1.set_xlim(320, 450000)
     ax1.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 327680])
     ax1.get_xaxis().set_major_formatter(mticker.FixedFormatter(["0.5K", "1K", "2K", "4K", "8K", "16K", "32K", "64K", "128K", "320K"]))
     ax1.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax1.set_ylim(50, 286)
-    ax1.set_yticks([50, 100, 150, 200, 250])
+    ax1.set_ylim(70, 338)
+    ax1.set_yticks([100, 150, 200, 250, 300])
     ax1.set_ylabel("Decode (tok/s)", fontsize=9.3, color=TEXT_SEC)
     leg1 = ax1.legend(
         loc="lower left", frameon=True, facecolor=BG_CARD_DARK,
@@ -456,7 +456,7 @@ def build_card_02() -> None:
     ax2.plot(HTTP_PROMPT_TOKS, HTTP_PP_TOKS, color=CYAN, marker="o", markersize=6.8, linewidth=2.4, label="Batched WMMA Prefill (pp)")
     ax2.fill_between(HTTP_PROMPT_TOKS, HTTP_PP_TOKS, color=CYAN, alpha=0.14)
 
-    pp_offs = [(8, 8), (0, 9), (0, -15), (0, 9), (0, 9), (0, 9), (-6, -15)]
+    pp_offs = [(8, 8), (0, 9), (0, 9), (0, -15), (0, -15), (0, 9), (-6, 9)]
     for i, (px, py) in enumerate(zip(HTTP_PROMPT_TOKS, HTTP_PP_TOKS)):
         dx, dy = pp_offs[i]
         ax2.annotate(
@@ -469,7 +469,7 @@ def build_card_02() -> None:
     ax2.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768])
     ax2.get_xaxis().set_major_formatter(mticker.FixedFormatter(["512", "1K", "2K", "4K", "8K", "16K", "32K"]))
     ax2.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax2.set_ylim(0, 4150)
+    ax2.set_ylim(0, 4450)
     ax2.set_yticks([0, 1000, 2000, 3000, 4000])
     ax2.set_xlabel("Prompt Length (Tokens, log2 scale)", fontsize=9.3, color=TEXT_SEC)
     ax2.set_ylabel("Prefill (tok/s)", fontsize=9.3, color=TEXT_SEC)
@@ -478,7 +478,7 @@ def build_card_02() -> None:
     add_card(
         fig, 0.510, 0.075, 0.460, 0.792,
         title="Time-to-First-Token (TTFT): Cold vs. Warm Prefix Cache",
-        subtitle="Effort-invariant Tier 1 snapshots cut 32K TTFT from 9.4s to 16.2 ms (580.0x)",
+        subtitle="Effort-invariant Tier 1 snapshots cut 32K TTFT from 9.5s to 14.2 ms (670.9x)",
     )
     ax3 = fig.add_axes([0.595, 0.195, 0.356, 0.565])
     style_axes(ax3, "x")
@@ -520,7 +520,7 @@ def build_card_02() -> None:
     fig.patches.append(banner)
     fig.text(
         0.740, 0.121,
-        "Tier 1 Restore: 0.038 ms avg · 97.6% Engram RAM Hit Rate · 100% Follow-up Cache Hit",
+        "Tier 1 Restore: 0.043 ms avg · 97.6% Engram RAM Hit Rate · 100% Follow-up Cache Hit",
         fontsize=8.9, fontweight="bold", color=EMERALD, ha="center", va="center",
     )
 
@@ -549,10 +549,10 @@ def build_card_03() -> None:
     h1 = 0.19
     offs1 = [-1.5 * h1, -0.5 * h1, 0.5 * h1, 1.5 * h1]
     series1 = [
-        ("Qwen4 Greedy (200.6)", TASK_QWEN_GREEDY_TPS, TASK_QWEN_GREEDY_ACC, "#60A5FA"),
-        ("Qwen4 Stoch (187.4)", TASK_QWEN_STOCH_TPS, TASK_QWEN_STOCH_ACC, CYAN),
-        ("Cyber-Frost Greedy (200.1)", TASK_CYBER_GREEDY_TPS, TASK_CYBER_GREEDY_ACC, VIOLET),
-        ("Cyber-Frost Stoch (194.1)", TASK_CYBER_STOCH_TPS, TASK_CYBER_STOCH_ACC, EMERALD),
+        ("Qwen4 Greedy (217.6)", TASK_QWEN_GREEDY_TPS, TASK_QWEN_GREEDY_ACC, "#60A5FA"),
+        ("Qwen4 Stoch (219.7)", TASK_QWEN_STOCH_TPS, TASK_QWEN_STOCH_ACC, CYAN),
+        ("Cyber-Frost Greedy (221.6)", TASK_CYBER_GREEDY_TPS, TASK_CYBER_GREEDY_ACC, VIOLET),
+        ("Cyber-Frost Stoch (227.9)", TASK_CYBER_STOCH_TPS, TASK_CYBER_STOCH_ACC, EMERALD),
     ]
     for idx, (lbl, tps, acc, col) in enumerate(series1):
         ax1.barh(y1 + offs1[idx], tps, h1 * 0.92, color=col, label=lbl)
@@ -566,8 +566,8 @@ def build_card_03() -> None:
     ax1.set_yticks(y1)
     ax1.set_yticklabels(TASKS_5, fontsize=9.3, color=TEXT_PRI)
     ax1.invert_yaxis()
-    ax1.set_xlim(0, 345)
-    ax1.set_xticks([0, 50, 100, 150, 200, 250, 300])
+    ax1.set_xlim(0, 378)
+    ax1.set_xticks([0, 50, 100, 150, 200, 250, 300, 350])
     ax1.set_xlabel("Live Decode Speed (tok/s) & MTP Accept Rate", fontsize=9.6, color=TEXT_SEC)
     leg1 = ax1.legend(
         loc="lower center", bbox_to_anchor=(0.48, 1.015), ncol=2,
@@ -588,19 +588,19 @@ def build_card_03() -> None:
     a_pct = np.linspace(0.0, 100.0, 201)
     a = a_pct / 100.0
     e_toks = 1.0 + a + a**2 + a**3
-    tps_4k = 1000.0 * e_toks / 12.71
-    tps_320k = 1000.0 * e_toks / 13.56
+    tps_4k = 1000.0 * e_toks / 10.38
+    tps_320k = 1000.0 * e_toks / 11.86
 
-    ax2.plot(a_pct, tps_4k, color=CYAN, linewidth=2.3, label="K=3 Curve @ 4K ctx (12.71 ms/step)")
-    ax2.plot(a_pct, tps_320k, color=VIOLET, linewidth=2.1, linestyle="--", label="K=3 Curve @ 320K ctx (13.56 ms/step)")
-    ax2.axhline(118.0, color=SLATE, linestyle=":", linewidth=1.3, label="M=1 No-Spec Baseline (118.0 @ 4K)")
+    ax2.plot(a_pct, tps_4k, color=CYAN, linewidth=2.3, label="K=3 Curve @ 4K ctx (10.38 ms/step)")
+    ax2.plot(a_pct, tps_320k, color=VIOLET, linewidth=2.1, linestyle="--", label="K=3 Curve @ 320K ctx (11.86 ms/step)")
+    ax2.axhline(139.4, color=SLATE, linestyle=":", linewidth=1.3, label="M=1 No-Spec Baseline (139.4 @ 4K)")
 
     # Overlay measured live operating points
     pts = [
-        (72.3, 200.6, "Qwen4 Greedy\n200.6 (72.3%)", (-86, 18), CYAN),
-        (71.0, 187.4, "Qwen4 Stoch\n187.4 (71.0%)", (-64, -40), TEXT_PRI),
-        (71.8, 194.1, "Cyber Stoch\n194.1 (71.8%)", (24, -22), EMERALD),
-        (84.4, 235.4, "XML Tool Call\n235.4 (84.4%)", (-86, 16), AMBER),
+        (69.2, 217.6, "Qwen4 Greedy\n217.6 (69.2%)", (-88, 18), CYAN),
+        (71.9, 219.7, "Qwen4 Stoch\n219.7 (71.9%)", (-62, -28), TEXT_PRI),
+        (75.1, 227.9, "Cyber Stoch\n227.9 (75.1%)", (24, -28), EMERALD),
+        (84.4, 264.7, "XML Tool Call\n264.7 (84.4%)", (-86, 18), AMBER),
     ]
     for px, py, lbl, (dx, dy), col in pts:
         ax2.scatter([px], [py], color=col, s=55, zorder=6, edgecolors=BG_FIG, linewidths=1.0)
@@ -612,8 +612,8 @@ def build_card_03() -> None:
         )
 
     ax2.set_xlim(25, 103)
-    ax2.set_ylim(85, 345)
-    ax2.set_yticks([100, 150, 200, 250, 300])
+    ax2.set_ylim(95, 415)
+    ax2.set_yticks([100, 150, 200, 250, 300, 350, 400])
     ax2.set_xlabel("MTP Token Acceptance Rate (%)", fontsize=9.2, color=TEXT_SEC)
     ax2.set_ylabel("Effective tok/s", fontsize=9.2, color=TEXT_SEC)
     leg2 = ax2.legend(
@@ -626,7 +626,7 @@ def build_card_03() -> None:
     add_card(
         fig, 0.530, 0.075, 0.440, 0.376,
         title="Decode Step Latency Anatomy (@ 320K Context)",
-        subtitle="Measured at pos=327,675 · 1.16x M=1 time verifies 4 tokens in parallel",
+        subtitle="Measured at pos=327,675 · 1.12x M=1 time verifies 4 tokens in parallel",
     )
     ax3 = fig.add_axes([0.635, 0.160, 0.316, 0.195])
     style_axes(ax3, "x")
@@ -637,13 +637,13 @@ def build_card_03() -> None:
         "M=1 Raw Decode\n(40L HIP Graph)",
         "MTP Draft Layer\n(1x mtp.layers.0)",
     ]
-    anat_ms = [13.56, 10.74, 9.24, 0.94]
+    anat_ms = [11.86, 9.12, 8.15, 0.91]
     anat_cols = [EMERALD, VIOLET, CYAN, AMBER]
     anat_notes = [
-        "13.56 ms  (187–295 tok/s)",
-        "10.74 ms  (1.16x of M=1)",
-        "9.24 ms  (108.2 tok/s)",
-        "0.94 ms  (0.10x of M=1)",
+        "11.86 ms  (214–337 tok/s)",
+        "9.12 ms  (1.12x of M=1)",
+        "8.15 ms  (122.7 tok/s)",
+        "0.91 ms  (0.11x of M=1)",
     ]
     y3 = np.arange(len(anat_labels))
     ax3.barh(y3, anat_ms, height=0.58, color=anat_cols)
@@ -653,7 +653,7 @@ def build_card_03() -> None:
     ax3.set_yticks(y3)
     ax3.set_yticklabels(anat_labels, fontsize=8.7, color=TEXT_PRI)
     ax3.invert_yaxis()
-    ax3.set_xlim(0, 23.5)
+    ax3.set_xlim(0, 21.0)
     ax3.set_xticks([0, 5, 10, 15, 20])
     ax3.set_xlabel("Step Latency (ms · Lower Is Better)", fontsize=9.1, color=TEXT_SEC)
 
@@ -672,7 +672,7 @@ def build_card_03() -> None:
 def build_card_04() -> None:
     fig = new_canvas(
         "Single-GPU 16 GB Memory Scaling & System Verification",
-        "INT4 Paged KV + QSA Indexer + O(1) DeltaNet fits 327,680 context + RealViT inside 15.92 GiB where FP16 KV OOMs past ~120K",
+        "INT4 Paged KV + QSA Indexer + O(1) DeltaNet fits 327,680 context + RealViT inside 15.92 GiB where FP16 KV OOMs past ~145K",
     )
 
     # Left Card (full height): VRAM Footprint vs Context Length (4K -> 320K)
@@ -686,38 +686,38 @@ def build_card_04() -> None:
 
     # Use even categorical positions for clean readable stacked area progression
     xc = np.arange(len(CTX_VALS))
-    os_arr = np.full(len(CTX_VALS), 0.79)
+    os_arr = np.full(len(CTX_VALS), 0.24)
     wt_arr = np.full(len(CTX_VALS), 12.26)
     kv_arr = np.array(CTX_VRAM_TOTAL_USED) - os_arr - wt_arr
     tot_arr = np.array(CTX_VRAM_TOTAL_USED)
 
     # Standard FP16 KV comparison (11 full-attn layers * 2 * 2 heads * 256 dim * 2 B = 22,528 B/tok)
-    base_non_kv = 0.79 + 12.26 + 0.35
+    base_non_kv = 0.24 + 12.26 + 0.35
     fp16_tot = base_non_kv + (np.array(CTX_VALS) * 22528.0) / (1024.0**3)
 
     ax1.stackplot(
         xc, os_arr, wt_arr, kv_arr,
-        labels=["OS / HIP Runtime (0.79 GiB)", "40L EXL3 + 12/07 MTP Weights (12.26 GiB)", "INT4 Paged KV + QSA + Scratch (0.38–2.42 GiB)"],
+        labels=["OS / HIP Runtime (0.24 GiB)", "40L EXL3 + 12/07 MTP Weights (12.26 GiB)", "INT4 Paged KV + QSA + Scratch (0.38–2.42 GiB)"],
         colors=[SLATE, CYAN, VIOLET], alpha=0.88, zorder=2,
     )
-    ax1.plot(xc, tot_arr, color=EMERALD, marker="o", markersize=6.0, linewidth=2.2, zorder=4, label="Measured Total Used (0.45 GiB Free @ 320K)")
-    ax1.plot(xc, fp16_tot, color=ROSE, linestyle="--", marker="x", markersize=6.5, linewidth=2.2, zorder=4, label="Standard FP16 KV Projection (OOM > ~120K)")
+    ax1.plot(xc, tot_arr, color=EMERALD, marker="o", markersize=6.0, linewidth=2.2, zorder=4, label="Measured Total Used (1.00 GiB Free @ 320K)")
+    ax1.plot(xc, fp16_tot, color=ROSE, linestyle="--", marker="x", markersize=6.5, linewidth=2.2, zorder=4, label="Standard FP16 KV Projection (OOM > ~145K)")
     ax1.fill_between(xc, 15.92, np.maximum(fp16_tot, 15.92), color=ROSE, alpha=0.14, zorder=1.5)
 
     ax1.axhline(15.92, color=AMBER, linestyle="--", linewidth=1.6, zorder=5)
     ax1.text(0.05, 16.18, "RX 9070 XT 16 GB VRAM Limit (15.92 GiB)", fontsize=8.8, fontweight="bold", color=AMBER)
 
     ax1.annotate(
-        "FP16 KV: 20.28 GiB\n(+4.36 GiB OOM!)",
-        xy=(6, fp16_tot[-1]), xytext=(4.05, 19.3),
+        "FP16 KV: 19.73 GiB\n(+3.81 GiB OOM!)",
+        xy=(6, fp16_tot[-1]), xytext=(4.05, 19.0),
         fontsize=8.4, fontweight="bold", color=ROSE,
         bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_CARD_DARK, edgecolor=ROSE, linewidth=0.9),
         arrowprops=dict(arrowstyle="->", color=ROSE, lw=1.1),
         zorder=6,
     )
     ax1.annotate(
-        "320K INT4: 15.47 GiB\n(0.45 GiB Free)",
-        xy=(6, tot_arr[-1]), xytext=(3.85, 14.35),
+        "320K INT4: 14.92 GiB\n(1.00 GiB Free)",
+        xy=(6, tot_arr[-1]), xytext=(3.85, 13.85),
         fontsize=8.4, fontweight="bold", color=EMERALD,
         bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_CARD_DARK, edgecolor=EMERALD, linewidth=0.9),
         arrowprops=dict(arrowstyle="->", color=EMERALD, lw=1.1),
@@ -747,7 +747,7 @@ def build_card_04() -> None:
     add_card(
         fig, 0.510, 0.545, 0.460, 0.322,
         title="All-In 16 GB VRAM Snapshot (320K Ctx + RealViT)",
-        subtitle="15.92 GiB total GDDR6 · 0.45 GiB free headroom · zero GTT spillover",
+        subtitle="15.92 GiB total GDDR6 · 1.00 GiB free headroom · zero GTT spillover",
     )
     ax2 = fig.add_axes([0.528, 0.700, 0.424, 0.072])
     ax2.set_zorder(3)
@@ -829,10 +829,10 @@ def build_card_04() -> None:
     vlines = [
         "• Stoch Spec Verify: [DEVMETA_SPEC] parity=OK, TVD=0.0116 (< 0.025)",
         "• QSA Top-512 Union: [QSA_M4_PER_TOK] rel_l2=2.7e-4, cos=1.0000000",
+        "• Prefill WMMA FA2: [PREFILL_GRAPH] parity=EXACT · IDX 0.415 ms/L",
         "• RealViT Streaming: [VIT_STREAMING] max_abs=0.0000, cos=1.0000000",
-        "• 320K + Vision HTTP /v1/completions: HTTP 200 (0.45 GiB free)",
-        "• Zero-Spill Kernels: DeltaNet (0B), Sampling (0B), MoE Dedup (0B)",
-        "• Suites: exl3, phase2-4, tok, api_core/cache/compat, vision PASS",
+        "• 320K + Vision HTTP /v1/completions: HTTP 200 (1.00 GiB free)",
+        "• Fused Kernels: DeltaNet 4-way, QSA QKVG, HC, MoE M=4 Dedup",
     ]
     for j, vl in enumerate(vlines):
         fig.text(0.538, 0.228 - j * 0.023, vl, fontsize=8.1, color=TEXT_PRI, va="top", family="monospace")
@@ -911,7 +911,7 @@ def build_card_05() -> None:
     add_card(
         fig, 0.590, 0.485, 0.380, 0.382,
         title="Test-Time Compute Scaling (Avg Tokens)",
-        subtitle="At ~195 tok/s live decode: xhigh GPQA averages ~20s, AIME ~44s",
+        subtitle="At ~220 tok/s live decode: xhigh GPQA averages ~18s, AIME ~39s",
     )
     ax2 = fig.add_axes([0.638, 0.542, 0.315, 0.238])
     style_axes(ax2, "both")
