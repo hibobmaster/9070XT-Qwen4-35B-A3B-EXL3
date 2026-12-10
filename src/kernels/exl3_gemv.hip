@@ -683,8 +683,8 @@ void exl3_argmax_stage2_kernel(
 // 4. Single-Launch Split-K EXL3 GEMV Kernel (fused input WHT + inline L2 reduce + output WHT)
 //    Eliminates 150 separate splitk_reduce_wht_kernel launches per decode token!
 // ============================================================================
-template <int BITS, int M_BATCH, bool STAGE_X_LDS, bool FUSE_IN_WHT, bool FUSE_OUT_WHT>
-__global__ __launch_bounds__(256)
+template <int BITS, int M_BATCH, int K_WARPS, bool STAGE_X_LDS, bool FUSE_IN_WHT, bool FUSE_OUT_WHT>
+__global__ __launch_bounds__(256 * K_WARPS)
 void exl3_gemv_splitk_kernel(
     const uint16_t* __restrict__ trellis,
     const __half* __restrict__ x_in,    // [M_BATCH, K]
@@ -699,9 +699,12 @@ void exl3_gemv_splitk_kernel(
     extern __shared__ uint32_t smem[];
 
     constexpr int kTileU32 = BITS * 8;
+    constexpr int kNumWarps = 8 * K_WARPS;
     const int lane_id = threadIdx.x & 31;
     const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-    const int nb      = (blockIdx.x << 3) + warp_id;
+    const int n_warp  = warp_id & 7;
+    const int k_warp  = warp_id >> 3;
+    const int nb      = (blockIdx.x << 3) + n_warp;
     const int split_id = blockIdx.y;
     const int tiles_n = N >> 4;
     const int chunks_k = K >> 7;
@@ -712,13 +715,17 @@ void exl3_gemv_splitk_kernel(
     const int chunks_slice = chunk_end - chunk_begin;
 
     if constexpr (STAGE_X_LDS) {
-        stage_x_to_lds<M_BATCH, 8, FUSE_IN_WHT>(
+        stage_x_to_lds<M_BATCH, kNumWarps, FUSE_IN_WHT>(
             smem, x_in, suh, K, chunk_begin, chunks_slice, warp_id, lane_id);
         lds_barrier();
     }
 
-    const int kb_begin = chunk_begin << 3;
-    const int kb_end   = chunk_end << 3;
+    const int split_kb_begin = chunk_begin << 3;
+    const int split_tiles_k  = chunks_slice << 3;
+    const int local_kb_begin = (K_WARPS == 1) ? 0 : ((split_tiles_k * k_warp) / K_WARPS);
+    const int local_kb_end   = (K_WARPS == 1) ? split_tiles_k : ((split_tiles_k * (k_warp + 1)) / K_WARPS);
+    const int kb_begin       = split_kb_begin + local_kb_begin;
+    const int kb_end         = split_kb_begin + local_kb_end;
 
     const int r_pair    = lane_id & 3;
     const int r_in_tile = r_pair << 1;
@@ -746,7 +753,7 @@ void exl3_gemv_splitk_kernel(
             tile_ptr += k_stride_u32;
 
             if constexpr (STAGE_X_LDS) {
-                fma_tile_lds<M_BATCH>(s_x_u2, kb - kb_begin, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+                fma_tile_lds<M_BATCH>(s_x_u2, kb - split_kb_begin, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
             } else {
                 fma_tile_global<M_BATCH>(x_in, K, (kb << 4) + r_in_tile, f00, f01, f10, f11, acc_lo, acc_hi);
             }
@@ -759,7 +766,7 @@ void exl3_gemv_splitk_kernel(
             tile_ptr += k_stride_u32;
 
             if constexpr (STAGE_X_LDS) {
-                fma_tile_lds<M_BATCH>(s_x_u2, kb - kb_begin, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+                fma_tile_lds<M_BATCH>(s_x_u2, kb - split_kb_begin, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
             } else {
                 fma_tile_global<M_BATCH>(x_in, K, (kb << 4) + r_in_tile, f00, f01, f10, f11, acc_lo, acc_hi);
             }
@@ -772,13 +779,49 @@ void exl3_gemv_splitk_kernel(
         acc_hi[m] = gemv_quad_sum_f32(acc_hi[m]);
     }
 
-    if (r_pair == 0) {
-        const int col = nb * 16 + c_in_tile;
-        #pragma unroll
-        for (int m = 0; m < M_BATCH; ++m) {
-            float* dst = partial_out + (static_cast<size_t>(m) * k_splits + split_id) * N + col;
-            dst[0] = acc_lo[m];
-            dst[8] = acc_hi[m];
+    if constexpr (K_WARPS == 1) {
+        if (r_pair == 0) {
+            const int col = nb * 16 + c_in_tile;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                float* dst = partial_out + (static_cast<size_t>(m) * k_splits + split_id) * N + col;
+                dst[0] = acc_lo[m];
+                dst[8] = acc_hi[m];
+            }
+        }
+    } else {
+        // Reduce K_WARPS intra-block halves in LDS (overlapping smem[0] after x_rot reads complete!)
+        if constexpr (STAGE_X_LDS) {
+            lds_barrier();
+        }
+        float* s_kred = reinterpret_cast<float*>(smem);
+        if (r_pair == 0 && k_warp > 0) {
+            const int lcol = n_warp * 16 + c_in_tile;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                float* dst = s_kred + ((k_warp - 1) * M_BATCH + m) * 128 + lcol;
+                dst[0] = acc_lo[m];
+                dst[8] = acc_hi[m];
+            }
+        }
+        lds_barrier();
+        if (r_pair == 0 && k_warp == 0) {
+            const int lcol = n_warp * 16 + c_in_tile;
+            const int col  = nb * 16 + c_in_tile;
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                float lo = acc_lo[m];
+                float hi = acc_hi[m];
+                #pragma unroll
+                for (int kw = 1; kw < K_WARPS; ++kw) {
+                    const float* src = s_kred + ((kw - 1) * M_BATCH + m) * 128 + lcol;
+                    lo += src[0];
+                    hi += src[8];
+                }
+                float* dst = partial_out + (static_cast<size_t>(m) * k_splits + split_id) * N + col;
+                dst[0] = lo;
+                dst[8] = hi;
+            }
         }
     }
 
@@ -798,32 +841,79 @@ void exl3_gemv_splitk_kernel(
             s_is_last = 0;
         }
     }
-    __syncthreads();
+    lds_barrier();
 
-    if (s_is_last && warp_id < M_BATCH) {
-        const int m = warp_id;
-        const int col = (blockIdx.x << 7) + (lane_id << 2);
-        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-        const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
-        for (int s = 0; s < k_splits; ++s) {
-            const float* sp = base + static_cast<size_t>(s) * N;
-            const float2 p01 = gemv_load_l2_f2(sp);
-            const float2 p23 = gemv_load_l2_f2(sp + 2);
-            v0 += p01.x;
-            v1 += p01.y;
-            v2 += p23.x;
-            v3 += p23.y;
-        }
+    if (s_is_last) {
+        if constexpr (K_WARPS >= 4) {
+            // Parallel 4-warp-per-token L2 reduction (4 * M_BATCH <= 16 warps <= 32 warps):
+            // Cuts 16-split L2 latency by 4x using only 4 * M_BATCH * 128 floats in smem!
+            float* s_l2 = reinterpret_cast<float*>(smem);
+            if (warp_id < 4 * M_BATCH) {
+                const int m = warp_id >> 2;
+                const int g = warp_id & 3;
+                const int c4 = lane_id << 2;
+                const int col = (blockIdx.x << 7) + c4;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
+                for (int s = g; s < k_splits; s += 4) {
+                    const float* sp = base + static_cast<size_t>(s) * N;
+                    const float2 p01 = gemv_load_l2_f2(sp);
+                    const float2 p23 = gemv_load_l2_f2(sp + 2);
+                    v0 += p01.x; v1 += p01.y; v2 += p23.x; v3 += p23.y;
+                }
+                *reinterpret_cast<float4*>(s_l2 + (g * M_BATCH + m) * 128 + c4) =
+                    make_float4(v0, v1, v2, v3);
+            }
+            lds_barrier();
+            if (warp_id < M_BATCH) {
+                const int m = warp_id;
+                const int c4 = lane_id << 2;
+                const int col = (blockIdx.x << 7) + c4;
+                const float4 q0 = *reinterpret_cast<const float4*>(s_l2 + (0 * M_BATCH + m) * 128 + c4);
+                const float4 q1 = *reinterpret_cast<const float4*>(s_l2 + (1 * M_BATCH + m) * 128 + c4);
+                const float4 q2 = *reinterpret_cast<const float4*>(s_l2 + (2 * M_BATCH + m) * 128 + c4);
+                const float4 q3 = *reinterpret_cast<const float4*>(s_l2 + (3 * M_BATCH + m) * 128 + c4);
+                float v0 = (q0.x + q1.x) + (q2.x + q3.x);
+                float v1 = (q0.y + q1.y) + (q2.y + q3.y);
+                float v2 = (q0.z + q1.z) + (q2.z + q3.z);
+                float v3 = (q0.w + q1.w) + (q2.w + q3.w);
 
-        __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
-        if constexpr (FUSE_OUT_WHT) {
-            wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
-            const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
-            dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
-            dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
-        } else {
-            dst2[0] = __floats2half2_rn(v0, v1);
-            dst2[1] = __floats2half2_rn(v2, v3);
+                __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
+                if constexpr (FUSE_OUT_WHT) {
+                    wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+                    const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
+                    dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
+                    dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
+                } else {
+                    dst2[0] = __floats2half2_rn(v0, v1);
+                    dst2[1] = __floats2half2_rn(v2, v3);
+                }
+            }
+        } else if (warp_id < M_BATCH) {
+            const int m = warp_id;
+            const int col = (blockIdx.x << 7) + (lane_id << 2);
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
+            for (int s = 0; s < k_splits; ++s) {
+                const float* sp = base + static_cast<size_t>(s) * N;
+                const float2 p01 = gemv_load_l2_f2(sp);
+                const float2 p23 = gemv_load_l2_f2(sp + 2);
+                v0 += p01.x;
+                v1 += p01.y;
+                v2 += p23.x;
+                v3 += p23.y;
+            }
+
+            __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
+            if constexpr (FUSE_OUT_WHT) {
+                wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+                const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
+                dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
+                dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
+            } else {
+                dst2[0] = __floats2half2_rn(v0, v1);
+                dst2[1] = __floats2half2_rn(v2, v3);
+            }
         }
     }
 }
@@ -1041,8 +1131,7 @@ inline int choose_k_splits(int K, int N, int bpw) {
     // all 32 WGPs participate instead of stalling 32 K-tiles serially on 2-4 WGPs.
     // For medium N (n_blocks in 8..16 -> N in 1024..2048), split K when weight > 1.5 MiB.
     const size_t weight_bytes = (static_cast<size_t>(K) * N * bpw) >> 3;
-    if (n_blocks > 4 && weight_bytes <= (1536u * 1024u)) return 1;
-
+    if (n_blocks > 8 && weight_bytes <= (1536u * 1024u)) return 1;
     const int target = 64 / (n_blocks > 0 ? n_blocks : 1);
     int splits = 1;
     while (splits * 2 <= target && splits * 2 <= chunks_k && splits < 16) {
@@ -1171,30 +1260,58 @@ void launch_gemv_typed(
     } else {
         const int chunks_k = K >> 7;
         const int max_chunks_per_split = (chunks_k + k_splits - 1) / k_splits;
+        const int min_chunks_per_split = chunks_k / k_splits;
         const size_t x_lds_bytes = static_cast<size_t>(M_BATCH) * (max_chunks_per_split << 7) * sizeof(__half);
         const bool stage_x_lds = (x_lds_bytes <= kMaxLdsXBytes);
+        // Use K_WARPS=4 (1024 threads) on <=32-WG split-K (e.g. hc_down K=8192,N=256) to hit 1024 waves + 4x parallel L2 reduce!
+        // For 64-WG split-K (e.g. out_proj K=4096,N=2048), K_WARPS=1 avoids intra-WG LDS reduce barriers and stays faster for M=4.
+        const bool use_kw4 = (min_chunks_per_split >= 4) && (n_blocks * k_splits <= 32);
+        const bool use_kw2 = !use_kw4 && (min_chunks_per_split >= 2) && (n_blocks * k_splits <= 32);
+        const int kw_red_rows = use_kw4 ? 4 : (use_kw2 ? 1 : 0);
+        const size_t kred_bytes = static_cast<size_t>(kw_red_rows) * M_BATCH * 128 * sizeof(float);
+        const size_t smem_sk = std::max(stage_x_lds ? x_lds_bytes : 0ul, kred_bytes);
 
         if constexpr (FUSE_IN_WHT) {
-            exl3_gemv_splitk_kernel<BITS, M_BATCH, true, true, true>
-                <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
-                    d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
+            if (use_kw4) {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 4, true, true, true>
+                    <<<dim3(n_blocks, k_splits), dim3(1024), smem_sk, stream>>>(
+                        d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
+            } else if (use_kw2) {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 2, true, true, true>
+                    <<<dim3(n_blocks, k_splits), dim3(512), smem_sk, stream>>>(
+                        d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
+            } else {
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, true, true, true>
+                    <<<dim3(n_blocks, k_splits), dim3(256), smem_sk, stream>>>(
+                        d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
+            }
         } else if (stage_x_lds) {
             if (fuse_out_wht) {
-                exl3_gemv_splitk_kernel<BITS, M_BATCH, true, false, true>
-                    <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
-                        d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
+                if (use_kw4) {
+                    exl3_gemv_splitk_kernel<BITS, M_BATCH, 4, true, false, true>
+                        <<<dim3(n_blocks, k_splits), dim3(1024), smem_sk, stream>>>(
+                            d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
+                } else if (use_kw2) {
+                    exl3_gemv_splitk_kernel<BITS, M_BATCH, 2, true, false, true>
+                        <<<dim3(n_blocks, k_splits), dim3(512), smem_sk, stream>>>(
+                            d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
+                } else {
+                    exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, true, false, true>
+                        <<<dim3(n_blocks, k_splits), dim3(256), smem_sk, stream>>>(
+                            d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
+                }
             } else {
-                exl3_gemv_splitk_kernel<BITS, M_BATCH, true, false, false>
-                    <<<dim3(n_blocks, k_splits), dim3(256), x_lds_bytes, stream>>>(
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, true, false, false>
+                    <<<dim3(n_blocks, k_splits), dim3(256), smem_sk, stream>>>(
                         d_trellis, d_x_in, nullptr, d_partial, d_y_out, nullptr, K, N, k_splits);
             }
         } else {
             if (fuse_out_wht) {
-                exl3_gemv_splitk_kernel<BITS, M_BATCH, false, false, true>
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, false, false, true>
                     <<<dim3(n_blocks, k_splits), dim3(256), 0, stream>>>(
                         d_trellis, d_x_in, nullptr, d_partial, d_y_out, d_svh, K, N, k_splits);
             } else {
-                exl3_gemv_splitk_kernel<BITS, M_BATCH, false, false, false>
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, false, false, false>
                     <<<dim3(n_blocks, k_splits), dim3(256), 0, stream>>>(
                         d_trellis, d_x_in, nullptr, d_partial, d_y_out, nullptr, K, N, k_splits);
             }
@@ -1466,6 +1583,446 @@ void exl3_hc_up_silu_gated_mix_fp16(
         case 8: dispatch_hc_up_m<8>(w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count, M, stream); break;
         default: throw std::invalid_argument("exl3_hc_up_silu_gated_mix_fp16: unsupported bpw");
     }
+}
+
+// ============================================================================
+// 6. Fused Linear-Attention (DeltaNet) Input Projections + Inline Conv1d-SiLU + a/b Proj
+//    Grid: 100 WGs (64 qkv+conv + 32 z + 4 ab) x 512 threads (K_WARPS=2 = 1600 waves, 1-wave fit!)
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ float gemv_warp_sum_f32(float v) {
+    v += gemv_lane_xor1_f32(v);
+    v += gemv_lane_xor2_f32(v);
+    v += gemv_lane_xor4_f32(v);
+    v += gemv_lane_xor8_f32(v);
+    v += gemv_lane_xor16_f32(v);
+    return v;
+}
+
+template <int M_BATCH>
+__global__ __launch_bounds__(512)
+void deltanet_in_proj_fused_kernel(
+    const uint16_t* __restrict__ qkv_trellis,
+    const __half* __restrict__ qkv_suh,
+    const __half* __restrict__ qkv_svh,
+    const uint16_t* __restrict__ z_trellis,
+    const __half* __restrict__ z_suh,
+    const __half* __restrict__ z_svh,
+    const __half* __restrict__ in_proj_a_w,
+    const __half* __restrict__ in_proj_b_w,
+    const __half* __restrict__ conv_w,
+    __half* __restrict__ conv_state,
+    const __half* __restrict__ x_in,
+    __half* __restrict__ qkv_conv_out,
+    __half* __restrict__ z_out,
+    __half* __restrict__ a_out,
+    __half* __restrict__ b_out)
+{
+    constexpr int BITS = 6;
+    constexpr int K = 2048;
+    constexpr int K_WARPS = 2;
+    constexpr int kTileU32 = BITS * 8;
+    constexpr int tiles_k = K >> 4;  // 128
+    constexpr float kLog2E = 1.44269504088896340736f;
+
+    const int blk     = static_cast<int>(blockIdx.x);
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int lane_id = tid & 31;
+    const int warp_id = __builtin_amdgcn_readfirstlane(tid >> 5);  // 0..15
+
+    // WGs 96..99 (64 warps total): FP16 a/b projections (warps 0..31 -> a, 32..63 -> b)
+    if (blk >= 96) {
+        const int w_global = ((blk - 96) << 4) + warp_id;  // 0..63
+        const bool is_b = (w_global >= 32);
+        const int hv = w_global & 31;
+        const __half* w_row = (is_b ? in_proj_b_w : in_proj_a_w) + static_cast<size_t>(hv) * K;
+        __half* out_ptr = is_b ? b_out : a_out;
+
+        float acc[M_BATCH];
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) acc[m] = 0.0f;
+
+        for (int k = lane_id * 8; k < K; k += 256) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+            const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x_in + static_cast<size_t>(m) * K + k);
+                const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+                acc[m] = fdot2_h2(x2[0], w2[0], acc[m]);
+                acc[m] = fdot2_h2(x2[1], w2[1], acc[m]);
+                acc[m] = fdot2_h2(x2[2], w2[2], acc[m]);
+                acc[m] = fdot2_h2(x2[3], w2[3], acc[m]);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            const float s = gemv_warp_sum_f32(acc[m]);
+            if (lane_id == 0) {
+                out_ptr[static_cast<size_t>(m) * 32 + hv] = __float2half_rn(s);
+            }
+        }
+        return;
+    }
+
+    const bool is_z = (blk >= 64);
+    const int local_blk = is_z ? (blk - 64) : blk;
+    const int N         = is_z ? 4096 : 8192;
+    const int tiles_n   = N >> 4;
+    const uint16_t* trellis = is_z ? z_trellis : qkv_trellis;
+    const __half* suh       = is_z ? z_suh     : qkv_suh;
+    const __half* svh       = is_z ? z_svh     : qkv_svh;
+
+    extern __shared__ uint32_t smem[];
+    __shared__ __half s_conv[M_BATCH][128];
+
+    stage_x_to_lds<M_BATCH, 8 * K_WARPS, true>(
+        smem, x_in, suh, K, 0, K >> 7, warp_id, lane_id);
+    lds_barrier();
+
+    const int n_warp = warp_id & 7;
+    const int k_warp = warp_id >> 3;
+    const int kb_begin = (tiles_k * k_warp) / K_WARPS;
+    const int kb_end   = (tiles_k * (k_warp + 1)) / K_WARPS;
+    const int nb_base  = local_blk << 3;
+    const int nb       = nb_base + n_warp;
+    const int r_pair   = lane_id & 3;
+    const int c_in_tile = lane_id >> 2;
+
+    const uint2* s_x_u2 = reinterpret_cast<const uint2*>(smem);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    const size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+    const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(kb_begin) * tiles_n + nb) * kTileU32;
+
+    float acc_lo[M_BATCH];
+    float acc_hi[M_BATCH];
+    #pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        acc_lo[m] = 0.0f;
+        acc_hi[m] = 0.0f;
+    }
+
+    TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(tile_ptr, lane_id);
+    tile_ptr += k_stride_u32;
+    #pragma unroll 2
+    for (int kb = kb_begin; kb < kb_end - 1; ++kb) {
+        TrellisRaw<BITS> raw_nxt = load_trellis_raw<BITS>(tile_ptr, lane_id);
+        tile_ptr += k_stride_u32;
+        __half2 f00, f01, f10, f11;
+        decode_trellis_raw<BITS>(raw_cur, lane_id, f00, f01, f10, f11);
+        raw_cur = raw_nxt;
+        fma_tile_lds<M_BATCH>(s_x_u2, kb, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+    }
+    {
+        __half2 f00, f01, f10, f11;
+        decode_trellis_raw<BITS>(raw_cur, lane_id, f00, f01, f10, f11);
+        fma_tile_lds<M_BATCH>(s_x_u2, kb_end - 1, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        acc_lo[m] = gemv_quad_sum_f32(acc_lo[m]);
+        acc_hi[m] = gemv_quad_sum_f32(acc_hi[m]);
+    }
+
+    lds_barrier();
+    float* s_red = reinterpret_cast<float*>(smem);
+    if (r_pair == 0) {
+        const int local_col = n_warp * 16 + c_in_tile;
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            float* dst = s_red + (k_warp * M_BATCH + m) * 128 + local_col;
+            dst[0] = acc_lo[m];
+            dst[8] = acc_hi[m];
+        }
+    }
+    lds_barrier();
+
+    if (warp_id < M_BATCH) {
+        const int m = warp_id;
+        const int c4 = lane_id << 2;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        #pragma unroll
+        for (int kw = 0; kw < K_WARPS; ++kw) {
+            const float4 p = *reinterpret_cast<const float4*>(
+                s_red + (kw * M_BATCH + m) * 128 + c4);
+            v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        }
+        wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+        const int global_col = (local_blk << 7) + c4;
+        const uint2 svh_u2 = *reinterpret_cast<const uint2*>(svh + global_col);
+        const __half2 s01 = *reinterpret_cast<const __half2*>(&svh_u2.x);
+        const __half2 s23 = *reinterpret_cast<const __half2*>(&svh_u2.y);
+        const __half2 y01 = __hmul2(__floats2half2_rn(v0, v1), s01);
+        const __half2 y23 = __hmul2(__floats2half2_rn(v2, v3), s23);
+
+        if (is_z) {
+            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&y01);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(&y23);
+            const uint64_t packed64 = (static_cast<uint64_t>(w1) << 32) | static_cast<uint64_t>(w0);
+            *reinterpret_cast<uint64_t*>(z_out + static_cast<size_t>(m) * 4096 + global_col) = packed64;
+        } else {
+            __half2* dst2 = reinterpret_cast<__half2*>(s_conv[m] + c4);
+            dst2[0] = y01;
+            dst2[1] = y23;
+        }
+    }
+
+    if (!is_z) {
+        lds_barrier();
+        if (tid < 128) {
+            const int c = (local_blk << 7) + tid;
+            __half* st = conv_state + static_cast<size_t>(c) * 3;
+            const __half* cw = conv_w + static_cast<size_t>(c) * 4;
+            const float w0 = __half2float(cw[0]);
+            const float w1 = __half2float(cw[1]);
+            const float w2 = __half2float(cw[2]);
+            const float w3 = __half2float(cw[3]);
+            float s0 = __half2float(st[0]);
+            float s1 = __half2float(st[1]);
+            float s2 = __half2float(st[2]);
+            #pragma unroll
+            for (int m = 0; m < M_BATCH; ++m) {
+                const float xf = __half2float(s_conv[m][tid]);
+                const float acc = fmaf(xf, w3, fmaf(s2, w2, fmaf(s1, w1, s0 * w0)));
+                const float act = acc / (1.0f + exp2f(-acc * kLog2E));
+                qkv_conv_out[static_cast<size_t>(m) * 8192 + c] = __float2half_rn(act);
+                s0 = s1;
+                s1 = s2;
+                s2 = xf;
+            }
+            st[0] = __float2half_rn(s0);
+            st[1] = __float2half_rn(s1);
+            st[2] = __float2half_rn(s2);
+        }
+    }
+}
+
+// ============================================================================
+// 7. Fused Full-Attention (QSA) Input Projections: q_proj + k_proj + v_proj + optional index_qk_proj
+//    Grid: (N_q + N_k + N_v + N_idx) / 128 = 77 WGs x 512 threads (K_WARPS=2 = 1232 waves, 1-wave fit!)
+// ============================================================================
+template <int M_BATCH>
+__global__ __launch_bounds__(512)
+void qsa_qkv_idx_proj_fused_kernel(
+    const uint16_t* __restrict__ q_trellis, const __half* __restrict__ q_suh, const __half* __restrict__ q_svh, int N_q, __half* __restrict__ q_out,
+    const uint16_t* __restrict__ k_trellis, const __half* __restrict__ k_suh, const __half* __restrict__ k_svh, int N_k, __half* __restrict__ k_out,
+    const uint16_t* __restrict__ v_trellis, const __half* __restrict__ v_suh, const __half* __restrict__ v_svh, int N_v, __half* __restrict__ v_out,
+    const uint16_t* __restrict__ i_trellis, const __half* __restrict__ i_suh, const __half* __restrict__ i_svh, int N_i, __half* __restrict__ i_out,
+    const __half* __restrict__ x_in,
+    int K)
+{
+    constexpr int BITS = 6;
+    constexpr int K_WARPS = 2;
+    constexpr int kTileU32 = BITS * 8;
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int nq_blks = N_q >> 7;
+    const int nk_blks = N_k >> 7;
+    const int nv_blks = N_v >> 7;
+
+    const uint16_t* trellis;
+    const __half* suh;
+    const __half* svh;
+    __half* y_out;
+    int N;
+    int local_blk;
+    if (blk < nq_blks) {
+        trellis = q_trellis; suh = q_suh; svh = q_svh; y_out = q_out; N = N_q; local_blk = blk;
+    } else if (blk < nq_blks + nk_blks) {
+        trellis = k_trellis; suh = k_suh; svh = k_svh; y_out = k_out; N = N_k; local_blk = blk - nq_blks;
+    } else if (blk < nq_blks + nk_blks + nv_blks) {
+        trellis = v_trellis; suh = v_suh; svh = v_svh; y_out = v_out; N = N_v; local_blk = blk - (nq_blks + nk_blks);
+    } else {
+        trellis = i_trellis; suh = i_suh; svh = i_svh; y_out = i_out; N = N_i; local_blk = blk - (nq_blks + nk_blks + nv_blks);
+    }
+
+    extern __shared__ uint32_t smem[];
+    const int lane_id = threadIdx.x & 31;
+    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int n_warp  = warp_id & 7;
+    const int k_warp  = warp_id >> 3;
+    const int tiles_k = K >> 4;
+    const int tiles_n = N >> 4;
+
+    stage_x_to_lds<M_BATCH, 8 * K_WARPS, true>(
+        smem, x_in, suh, K, 0, K >> 7, warp_id, lane_id);
+    lds_barrier();
+
+    const int kb_begin = (tiles_k * k_warp) / K_WARPS;
+    const int kb_end   = (tiles_k * (k_warp + 1)) / K_WARPS;
+    const int nb_base  = local_blk << 3;
+    const int nb       = nb_base + n_warp;
+    const int r_pair   = lane_id & 3;
+    const int c_in_tile = lane_id >> 2;
+
+    const uint2* s_x_u2 = reinterpret_cast<const uint2*>(smem);
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    const size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+    const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(kb_begin) * tiles_n + nb) * kTileU32;
+
+    float acc_lo[M_BATCH];
+    float acc_hi[M_BATCH];
+    #pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        acc_lo[m] = 0.0f;
+        acc_hi[m] = 0.0f;
+    }
+
+    TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(tile_ptr, lane_id);
+    tile_ptr += k_stride_u32;
+    #pragma unroll 2
+    for (int kb = kb_begin; kb < kb_end - 1; ++kb) {
+        TrellisRaw<BITS> raw_nxt = load_trellis_raw<BITS>(tile_ptr, lane_id);
+        tile_ptr += k_stride_u32;
+        __half2 f00, f01, f10, f11;
+        decode_trellis_raw<BITS>(raw_cur, lane_id, f00, f01, f10, f11);
+        raw_cur = raw_nxt;
+        fma_tile_lds<M_BATCH>(s_x_u2, kb, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+    }
+    {
+        __half2 f00, f01, f10, f11;
+        decode_trellis_raw<BITS>(raw_cur, lane_id, f00, f01, f10, f11);
+        fma_tile_lds<M_BATCH>(s_x_u2, kb_end - 1, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_BATCH; ++m) {
+        acc_lo[m] = gemv_quad_sum_f32(acc_lo[m]);
+        acc_hi[m] = gemv_quad_sum_f32(acc_hi[m]);
+    }
+
+    lds_barrier();
+    float* s_red = reinterpret_cast<float*>(smem);
+    if (r_pair == 0) {
+        const int local_col = n_warp * 16 + c_in_tile;
+        #pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+            float* dst = s_red + (k_warp * M_BATCH + m) * 128 + local_col;
+            dst[0] = acc_lo[m];
+            dst[8] = acc_hi[m];
+        }
+    }
+    lds_barrier();
+
+    if (warp_id < M_BATCH) {
+        const int m = warp_id;
+        const int c4 = lane_id << 2;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        #pragma unroll
+        for (int kw = 0; kw < K_WARPS; ++kw) {
+            const float4 p = *reinterpret_cast<const float4*>(
+                s_red + (kw * M_BATCH + m) * 128 + c4);
+            v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        }
+        wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+        const int global_col = (local_blk << 7) + c4;
+        const uint2 svh_u2 = *reinterpret_cast<const uint2*>(svh + global_col);
+        const __half2 s01 = *reinterpret_cast<const __half2*>(&svh_u2.x);
+        const __half2 s23 = *reinterpret_cast<const __half2*>(&svh_u2.y);
+        const __half2 y01 = __hmul2(__floats2half2_rn(v0, v1), s01);
+        const __half2 y23 = __hmul2(__floats2half2_rn(v2, v3), s23);
+        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&y01);
+        const uint32_t w1 = *reinterpret_cast<const uint32_t*>(&y23);
+        const uint64_t packed64 = (static_cast<uint64_t>(w1) << 32) | static_cast<uint64_t>(w0);
+        *reinterpret_cast<uint64_t*>(y_out + static_cast<size_t>(m) * N + global_col) = packed64;
+    }
+}
+
+}  // namespace
+
+void exl3_deltanet_in_proj_fused_fp16(
+    const Exl3LinearGpu& w_qkv,
+    const Exl3LinearGpu& w_z,
+    const __half* d_in_proj_a_w,
+    const __half* d_in_proj_b_w,
+    const __half* d_conv_w,
+    __half* d_conv_state,
+    const __half* d_x_norm,
+    __half* d_qkv_conv_out,
+    __half* d_z_out,
+    __half* d_a_out,
+    __half* d_b_out,
+    int M,
+    hipStream_t stream)
+{
+    const size_t x_lds_bytes = static_cast<size_t>(M) * 2048 * sizeof(__half);
+    const size_t red_bytes   = static_cast<size_t>(2) * M * 128 * sizeof(float);
+    const size_t smem_bytes  = std::max(x_lds_bytes, red_bytes);
+    dim3 grid(100);
+    dim3 block(512);
+    switch (M) {
+        case 1: deltanet_in_proj_fused_kernel<1><<<grid, block, smem_bytes, stream>>>(
+            w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
+            d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+        case 2: deltanet_in_proj_fused_kernel<2><<<grid, block, smem_bytes, stream>>>(
+            w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
+            d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+        case 3: deltanet_in_proj_fused_kernel<3><<<grid, block, smem_bytes, stream>>>(
+            w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
+            d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+        case 4: deltanet_in_proj_fused_kernel<4><<<grid, block, smem_bytes, stream>>>(
+            w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
+            d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+        default:
+            throw std::invalid_argument("exl3_deltanet_in_proj_fused_fp16: M must be in [1..4]");
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void exl3_qsa_qkv_idx_proj_fused_fp16(
+    const Exl3LinearGpu& w_q,
+    const Exl3LinearGpu& w_k,
+    const Exl3LinearGpu& w_v,
+    const Exl3LinearGpu* w_idx,
+    const __half* d_x_norm,
+    __half* d_q_raw_out,
+    __half* d_k_out,
+    __half* d_v_out,
+    __half* d_idx_qk_out,
+    int M,
+    hipStream_t stream)
+{
+    const int N_i = (w_idx != nullptr) ? w_idx->N : 0;
+    const int total_blks = (w_q.N + w_k.N + w_v.N + N_i) >> 7;
+    const size_t x_lds_bytes = static_cast<size_t>(M) * w_q.K * sizeof(__half);
+    const size_t red_bytes   = static_cast<size_t>(2) * M * 128 * sizeof(float);
+    const size_t smem_bytes  = std::max(x_lds_bytes, red_bytes);
+    const uint16_t* i_t = (w_idx != nullptr) ? w_idx->trellis : nullptr;
+    const __half*   i_suh = (w_idx != nullptr) ? w_idx->suh : nullptr;
+    const __half*   i_svh = (w_idx != nullptr) ? w_idx->svh : nullptr;
+    dim3 grid(total_blks);
+    dim3 block(512);
+    switch (M) {
+        case 1: qsa_qkv_idx_proj_fused_kernel<1><<<grid, block, smem_bytes, stream>>>(
+            w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
+            w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
+            w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
+            i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
+        case 2: qsa_qkv_idx_proj_fused_kernel<2><<<grid, block, smem_bytes, stream>>>(
+            w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
+            w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
+            w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
+            i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
+        case 3: qsa_qkv_idx_proj_fused_kernel<3><<<grid, block, smem_bytes, stream>>>(
+            w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
+            w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
+            w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
+            i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
+        case 4: qsa_qkv_idx_proj_fused_kernel<4><<<grid, block, smem_bytes, stream>>>(
+            w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
+            w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
+            w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
+            i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
+        default:
+            throw std::invalid_argument("exl3_qsa_qkv_idx_proj_fused_fp16: M must be in [1..4]");
+    }
+    HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace qwen4

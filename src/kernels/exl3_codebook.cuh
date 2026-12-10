@@ -223,7 +223,7 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
         raw.u1 = ptr[lid];
     } else if constexpr (BITS == 6) {
         // 48 uint32 words (192 bytes): lane 2k -> (47/3k-1, 3k, 3k+1), lane 2k+1 -> (3k, 3k+1, 3k+2).
-        // Keep 3 separate aligned 32-bit loads (avoiding unaligned 64-bit cacheline-split penalty).
+        // Keep 3 separate aligned 32-bit loads (zero ds_bpermute LDS contention on gfx1201!).
         const uint32_t i1 = (lid >> 1) * 3u + (lid & 1u);
         const uint32_t i2 = (i1 == 47u) ? 0u : (i1 + 1u);
         const uint32_t i0 = (i1 == 0u) ? 47u : (i1 - 1u);
@@ -287,7 +287,7 @@ __device__ __forceinline__ void decode_trellis_raw(
         w1 = s >> 4;
         w0 = s >> 8;
     } else if constexpr (BITS == 6) {
-        const uint32_t sh = static_cast<uint32_t>(((lane_id & 1) ^ 1) << 4);
+        const uint32_t sh  = static_cast<uint32_t>(((lane_id & 1) ^ 1) << 4);
         const uint32_t lo  = rshift_pair(raw.u1, raw.u2, sh);
         const uint32_t mid = rshift_pair(raw.u0, raw.u1, sh);
         const uint32_t m0  = rshift_pair(mid, lo, 18u);

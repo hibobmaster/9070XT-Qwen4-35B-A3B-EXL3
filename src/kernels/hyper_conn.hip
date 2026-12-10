@@ -1073,14 +1073,16 @@ void hc_block_inject_proj_general_kernel(
     }
 }
 
-// Fused Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..512)
+// Fused [Optional Prior Inject Add] + Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..512)
+template <bool FUSE_INJECT>
 __global__ __launch_bounds__(256)
 void hc_norm_and_inject_proj_2k_kernel(
-    const __half* __restrict__ streams,        // [M, 4, 2048]
+    __half* __restrict__ streams,              // [M, 4, 2048] (in-place updated if FUSE_INJECT)
+    const __half* __restrict__ sub_out,        // [M, 2048] (used if FUSE_INJECT)
     const __half* __restrict__ hc_norm_w,      // [4, 2048]
     const __half* __restrict__ block_inject_w, // [4, 8192]
     __half* __restrict__ hc_normed,            // [M, 4, 2048]
-    float* __restrict__ inject_w,              // [M, 4]
+    float* __restrict__ inject_w,              // [M, 4] (read prev if FUSE_INJECT, write next at done==4)
     float eps)
 {
     constexpr int D = 2048;
@@ -1102,14 +1104,33 @@ void hc_norm_and_inject_proj_2k_kernel(
 
     float xf[8];
     float sum_sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 p = __half22float2(x2[i]);
-        xf[i * 2 + 0] = p.x;
-        xf[i * 2 + 1] = p.y;
-        sum_sq = fmaf(p.x, p.x, fmaf(p.y, p.y, sum_sq));
+    if constexpr (FUSE_INJECT) {
+        const float prev_b = inject_w[static_cast<size_t>(m) * 4 + g];
+        const uint4 sv = *reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(m) * D + col);
+        const __half2* s2 = reinterpret_cast<const __half2*>(&sv);
+        uint4 upd_v;
+        __half2* upd2 = reinterpret_cast<__half2*>(&upd_v);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 xp = __half22float2(x2[i]);
+            const float2 sp = __half22float2(s2[i]);
+            const __half2 h = __floats2half2_rn(fmaf(prev_b, sp.x, xp.x), fmaf(prev_b, sp.y, xp.y));
+            upd2[i] = h;
+            const float2 hp = __half22float2(h);
+            xf[i * 2 + 0] = hp.x;
+            xf[i * 2 + 1] = hp.y;
+            sum_sq = fmaf(hp.x, hp.x, fmaf(hp.y, hp.y, sum_sq));
+        }
+        *reinterpret_cast<uint4*>(streams + group_off) = upd_v;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 p = __half22float2(x2[i]);
+            xf[i * 2 + 0] = p.x;
+            xf[i * 2 + 1] = p.y;
+            sum_sq = fmaf(p.x, p.x, fmaf(p.y, p.y, sum_sq));
+        }
     }
-
     sum_sq = warp_reduce_sum(sum_sq);
     __shared__ float s_warp[4][8];
     if (lane == 0) s_warp[0][warp] = sum_sq;
@@ -1416,6 +1437,128 @@ void dense_gemm_wmma_fp16_kernel(
             if (has_nxt) {
                 s_A[nxt][row_idx][k_sub] = ax;
                 s_B[nxt][row_idx][k_sub] = bx;
+                hc_lds_barrier();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const int out_n = bn + warp_n * 32 + in * 16 + lane_lo;
+            if (out_n < N) {
+                const int out_m_base = bm + warp_m * 32 + im * 16 + lane_hi * 8;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int out_m = out_m_base + e;
+                    if (out_m < M) {
+                        y[static_cast<size_t>(out_m) * N + out_n] = __float2half_rn(acc[im][in][e]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Double-Buffered Native RDNA 4 (gfx1201) 8-Wave32 128x64x32 FP16 WMMA kernel:
+// 2x B-tile reuse, 1 hc_lds_barrier per K=32 (half the barriers!), 8 WMMAs/warp/step.
+__global__ __launch_bounds__(256)
+void dense_gemm_wmma_128x64_k32_fp16_kernel(
+    const __half* __restrict__ x,  // [M, K]
+    const __half* __restrict__ w,  // [N, K]
+    __half* __restrict__ y,        // [M, N]
+    int M,
+    int K,
+    int N)
+{
+    const int bm = blockIdx.y * 128;
+    const int bn = blockIdx.x * 64;
+    const int tid = threadIdx.x;        // 0..255
+    const int warp = tid >> 5;          // 0..7
+    const int lane = tid & 31;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int warp_m = warp >> 1;       // 0..3
+    const int warp_n = warp & 1;        // 0..1
+
+    __shared__ uint4 s_A[2][2][128][3]; // [buf][ks=0..1][row=0..127][sub=0..1] = 24 KiB
+    __shared__ uint4 s_B[2][2][64][3];  // [buf][ks=0..1][col=0..63][sub=0..1]  = 12 KiB
+
+    hc_fp32x8_t acc[2][2];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im)
+        #pragma unroll
+        for (int in = 0; in < 2; ++in)
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int a_row = tid >> 1;         // 0..127
+    const int a_sub = tid & 1;          // 0 or 1
+    const int b_row = tid >> 2;         // 0..63
+    const int b_ks  = (tid >> 1) & 1;   // 0 or 1
+    const int b_sub = tid & 1;          // 0 or 1
+    const bool a_ok = (bm + a_row < M);
+    const bool b_ok = (bn + b_row < N);
+
+    const __half* x_ptr = x + static_cast<size_t>(bm + a_row) * K + (a_sub << 3);
+    const __half* w_ptr = w + static_cast<size_t>(bn + b_row) * K + (b_ks << 4) + (b_sub << 3);
+    const int n_steps = K >> 5;
+
+    if (n_steps > 0) {
+        if (a_ok) {
+            s_A[0][0][a_row][a_sub] = *reinterpret_cast<const uint4*>(x_ptr);
+            s_A[0][1][a_row][a_sub] = *reinterpret_cast<const uint4*>(x_ptr + 16);
+        } else {
+            s_A[0][0][a_row][a_sub] = make_uint4(0u, 0u, 0u, 0u);
+            s_A[0][1][a_row][a_sub] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        s_B[0][b_ks][b_row][b_sub] = b_ok ? *reinterpret_cast<const uint4*>(w_ptr) : make_uint4(0u, 0u, 0u, 0u);
+        hc_lds_barrier();
+
+        for (int step = 0; step < n_steps; ++step) {
+            const int buf = step & 1;
+            const int nxt = buf ^ 1;
+            const bool has_nxt = (step + 1 < n_steps);
+
+            uint4 ax0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 ax1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 bx  = make_uint4(0u, 0u, 0u, 0u);
+            if (has_nxt) {
+                const int k_off = (step + 1) << 5;
+                if (a_ok) {
+                    ax0 = *reinterpret_cast<const uint4*>(x_ptr + k_off);
+                    ax1 = *reinterpret_cast<const uint4*>(x_ptr + k_off + 16);
+                }
+                if (b_ok) {
+                    bx = *reinterpret_cast<const uint4*>(w_ptr + k_off);
+                }
+            }
+
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                hc_fp16x8_t a_frag[2], b_frag[2];
+                #pragma unroll
+                for (int im = 0; im < 2; ++im) {
+                    const uint4 av = s_A[buf][ks][warp_m * 32 + im * 16 + lane_lo][lane_hi];
+                    a_frag[im] = *reinterpret_cast<const hc_fp16x8_t*>(&av);
+                }
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    const uint4 bv = s_B[buf][ks][warp_n * 32 + in * 16 + lane_lo][lane_hi];
+                    b_frag[in] = *reinterpret_cast<const hc_fp16x8_t*>(&bv);
+                }
+                #pragma unroll
+                for (int im = 0; im < 2; ++im)
+                    #pragma unroll
+                    for (int in = 0; in < 2; ++in)
+                        acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                            a_frag[im], b_frag[in], acc[im][in]);
+            }
+
+            if (has_nxt) {
+                s_A[nxt][0][a_row][a_sub] = ax0;
+                s_A[nxt][1][a_row][a_sub] = ax1;
+                s_B[nxt][b_ks][b_row][b_sub] = bx;
                 hc_lds_barrier();
             }
         }
@@ -1972,13 +2115,36 @@ void hc_norm_and_inject_proj_fp16(
 {
     if (M <= 0 || D <= 0) return;
     if (D == 2048 && M <= 512) {
-        hc_norm_and_inject_proj_2k_kernel<<<dim3(4, M), dim3(256), 0, stream>>>(
-            d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+        hc_norm_and_inject_proj_2k_kernel<false><<<dim3(4, M), dim3(256), 0, stream>>>(
+            const_cast<__half*>(d_streams), nullptr, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
         HIP_CHECK(hipGetLastError());
         return;
     }
     rmsnorm_centered_grouped_fp16(d_streams, d_hc_norm_w, d_hc_normed, M, 4, D, eps, stream);
     hc_block_inject_proj_fp16(d_hc_normed, d_block_inject_w, d_inject_w, M, 4 * D, stream);
+}
+
+void hc_inject_add_norm_proj_fp16(
+    __half* d_streams,
+    const __half* d_sub_out,
+    const __half* d_hc_norm_w,
+    const __half* d_block_inject_w,
+    __half* d_hc_normed,
+    float* d_inject_w,
+    int M,
+    int D,
+    float eps,
+    hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    if (D == 2048 && M <= 512) {
+        hc_norm_and_inject_proj_2k_kernel<true><<<dim3(4, M), dim3(256), 0, stream>>>(
+            d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
+    hc_inject_add_dynamic_fp16(d_streams, d_sub_out, d_inject_w, M, D, stream);
+    hc_norm_and_inject_proj_fp16(d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, M, D, eps, stream);
 }
 
 void hc_inject_add_dynamic_fp16(
@@ -2024,9 +2190,15 @@ void dense_gemv_fp16(
     } else if (M >= 16 && (K & 15) == 0 && (N & 15) == 0 &&
                (reinterpret_cast<uintptr_t>(d_x) & 15) == 0 &&
                (reinterpret_cast<uintptr_t>(d_w) & 15) == 0) {
-        dim3 wmma_grid((N + 63) / 64, (M + 63) / 64);
-        dense_gemm_wmma_fp16_kernel<<<wmma_grid, dim3(128), 0, stream>>>(
-            d_x, d_w, d_y, M, K, N);
+        if (M >= 128 && (K & 31) == 0 && ((N + 63) / 64) * ((M + 127) / 128) >= 32) {
+            dim3 wmma_grid((N + 63) / 64, (M + 127) / 128);
+            dense_gemm_wmma_128x64_k32_fp16_kernel<<<wmma_grid, dim3(256), 0, stream>>>(
+                d_x, d_w, d_y, M, K, N);
+        } else {
+            dim3 wmma_grid((N + 63) / 64, (M + 63) / 64);
+            dense_gemm_wmma_fp16_kernel<<<wmma_grid, dim3(128), 0, stream>>>(
+                d_x, d_w, d_y, M, K, N);
+        }
     } else {
         dense_gemv_general_m_kernel<<<dim3((N + 7) / 8, (M + 3) / 4), block, 0, stream>>>(
             d_x, d_w, d_y, M, K, N);

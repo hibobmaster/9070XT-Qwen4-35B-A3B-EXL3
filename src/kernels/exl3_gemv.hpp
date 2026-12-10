@@ -77,6 +77,38 @@ void exl3_hc_up_silu_gated_mix_fp16(
     int M,
     hipStream_t stream = nullptr);
 
+// Fused Linear-Attention (DeltaNet) Input Projections + Causal Conv1d-SiLU + a/b Projection (M in [1..4]):
+// Replaces 4 sequential kernels (in_proj_qkv, in_proj_z, conv1d_silu, proj_ab) with ONE single launch!
+void exl3_deltanet_in_proj_fused_fp16(
+    const Exl3LinearGpu& w_qkv,      // K=2048, N=8192, bpw=6
+    const Exl3LinearGpu& w_z,        // K=2048, N=4096, bpw=6
+    const __half* d_in_proj_a_w,     // [32, 2048] FP16
+    const __half* d_in_proj_b_w,     // [32, 2048] FP16
+    const __half* d_conv_w,          // [8192, 4] FP16
+    __half* d_conv_state,            // [8192, 3] FP16 (updated in-place)
+    const __half* d_x_norm,          // [M, 2048] FP16
+    __half* d_qkv_conv_out,          // [M, 8192] FP16
+    __half* d_z_out,                 // [M, 4096] FP16
+    __half* d_a_out,                 // [M, 32] FP16
+    __half* d_b_out,                 // [M, 32] FP16
+    int M,
+    hipStream_t stream = nullptr);
+
+// Fused Full-Attention (QSA) Input Projections: q_proj + k_proj + v_proj + optional index_qk_proj (M in [1..4]):
+// Replaces 4 sequential kernels + split-K L2 atomic reductions with ONE single zero-atomic launch!
+void exl3_qsa_qkv_idx_proj_fused_fp16(
+    const Exl3LinearGpu& w_q,        // K=2048, N=8192, bpw=6
+    const Exl3LinearGpu& w_k,        // K=2048, N=512,  bpw=6
+    const Exl3LinearGpu& w_v,        // K=2048, N=512,  bpw=6
+    const Exl3LinearGpu* w_idx,      // optional K=2048, N=640, bpw=6 (nullable)
+    const __half* d_x_norm,          // [M, 2048] FP16
+    __half* d_q_raw_out,             // [M, 8192] FP16
+    __half* d_k_out,                 // [M, 512] FP16
+    __half* d_v_out,                 // [M, 512] FP16
+    __half* d_idx_qk_out,            // [M, 640] FP16 (nullable if w_idx == nullptr)
+    int M,
+    hipStream_t stream = nullptr);
+
 // Raw EXL3 GEMV in rotated space (no input/output WHT, useful for microbenchmarking raw BW
 // or when WHT is shared across 8 MoE experts).
 void exl3_gemv_raw(

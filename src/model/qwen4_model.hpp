@@ -290,7 +290,7 @@ private:
                                    int32_t suppress_tok_id = -1,
                                    bool use_last_hidden = false);
 
-    void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream);
+    void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject = false);
     void run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream);
     void run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream);
     void run_layer_devpos(int l, hipStream_t stream);
@@ -314,7 +314,8 @@ private:
                              int mtp_start_pos, int mtp_M, int slot, hipStream_t stream);
     void mtp_sync_after_main(int main_start_pos, int M, hipStream_t stream, int slot = 0);
     void run_mtp_draft_devpos(const __half* d_hid_src, int cand_offset,
-                              SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream);
+                              SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream,
+                              bool greedy_only = false);
     void allocate_runtime_buffers();
     void free_all();
 
@@ -352,7 +353,8 @@ private:
     HipGraphRunner graph_mtp_draft_;         // benchmark_mtp_decode 1 x mtp.layers.0 + lm_head
     HipGraphRunner graph_mtp_draft_devpos_[2];  // devpos MTP draft graphs (j=0: d_last_hidden_streams_, j=1: d_mtp_chain_hid_)
     HipGraphRunner graph_mtp_chain_[4];         // fused K=1..3 chained MTP draft graphs (indices 1..3)
-    HipGraphRunner graph_mtp_kv_sync_m1_;       // M=1 devpos MTP KV-only sync graph (12 kernels -> 1 launch)
+    HipGraphRunner graph_mtp_chain_greedy_[4];  // fused K=1..3 greedy MTP draft graphs (fused argmax, zero logits write!)
+    HipGraphRunner graph_mtp_kv_sync_m_[4];     // M=1..3 devpos MTP KV-only sync graphs (12 kernels -> 1 launch!)
     bool prefill_graph_full_captured_[5]  = {false, false, false, false, false};  // buckets: M = {32, 64, 128, 256, 512}
     bool prefill_graph_split_captured_[5] = {false, false, false, false, false};
     HipGraphRunner graph_prefill_full_[5];

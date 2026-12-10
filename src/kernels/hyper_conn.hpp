@@ -182,6 +182,20 @@ void hc_norm_and_inject_proj_fp16(
     float eps = 1e-6f,
     hipStream_t stream = nullptr);
 
+// Fused Qwen4MoeTextGatedResidual inject + next layer's Grouped Centered RMSNorm + Block Inject Projection:
+// Eliminates 78 kernel launches + 78 d_streams_ round-trips per 40-layer forward pass (decode AND prefill).
+void hc_inject_add_norm_proj_fp16(
+    __half* d_streams,              // [M, 4, D] (updated in-place)
+    const __half* d_sub_out,        // [M, D]
+    const __half* d_hc_norm_w,      // [4, D]
+    const __half* d_block_inject_w, // [4, 4*D]
+    __half* d_hc_normed,            // [M, 4, D]
+    float* d_inject_w,              // [M, 4] FP32 (read prev, overwrite with next!)
+    int M,
+    int D,                          // 2048
+    float eps = 1e-6f,
+    hipStream_t stream = nullptr);
+
 // Qwen4MoeTextGatedResidual stream injection with per-token dynamic weights [M, 4]:
 //   streams[m, c, d] += sub_out[m, d] * inject_w[m, c]
 void hc_inject_add_dynamic_fp16(

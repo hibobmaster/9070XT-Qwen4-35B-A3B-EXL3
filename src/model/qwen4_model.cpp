@@ -108,7 +108,8 @@ void Qwen4DecodeEngine::free_all() {
     graph_mtp_draft_devpos_[0].reset();
     graph_mtp_draft_devpos_[1].reset();
     for (int k = 0; k < 4; ++k) graph_mtp_chain_[k].reset();
-    graph_mtp_kv_sync_m1_.reset();
+    for (int k = 0; k < 4; ++k) graph_mtp_chain_greedy_[k].reset();
+    for (int m = 0; m < 4; ++m) graph_mtp_kv_sync_m_[m].reset();
     for (int b = 0; b < 5; ++b) {
         graph_prefill_full_[b].reset();
         graph_prefill_seg0_[b].reset();
@@ -1471,10 +1472,15 @@ void Qwen4DecodeEngine::load_from_checkpoint(
                 free_b / 1073741824.0, total_b / 1073741824.0);
 }
 
-void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream) {
+void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject) {
     const int D = cfg_.hidden_size;
-    hc_norm_and_inject_proj_fp16(d_streams_, hc.hc_norm, hc.block_inject_w,
-                                 d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+    if (fuse_prev_inject) {
+        hc_inject_add_norm_proj_fp16(d_streams_, d_sub_out_, hc.hc_norm, hc.block_inject_w,
+                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+    } else {
+        hc_norm_and_inject_proj_fp16(d_streams_, hc.hc_norm, hc.block_inject_w,
+                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+    }
     if (M <= kMaxDecodeM) {
         exl3_gemv_forward(hc.input_mix_down, d_hc_normed_, d_hc_mid_, d_x_rot_, d_partial_, M, stream);
         if (D == 2048 && cfg_.hc_count == 4) {
@@ -1518,15 +1524,27 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
             1, cfg_.hc_count, D, cfg_.rms_eps, stream);
     }
 
-    run_hc_mix_in(lw.attn_hc, 1, stream);
+    const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
+    const bool emit_exit_inject  = (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
+    run_hc_mix_in(lw.attn_hc, 1, stream, fuse_entry_inject);
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
-        exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, 1, stream);
-        exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, 1, stream);
-        deltanet_conv1d_silu_step(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, 8192, stream);
-        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
-                              d_a_, d_b_, 1, D, cfg_.deltanet.num_v_heads, stream);
+        if (la.in_proj_qkv.bpw == 6 && la.in_proj_z.bpw == 6 &&
+            la.in_proj_qkv.K == 2048 && la.in_proj_qkv.N == 8192 &&
+            la.in_proj_z.K == 2048 && la.in_proj_z.N == 4096 &&
+            cfg_.deltanet.num_v_heads == 32) {
+            exl3_deltanet_in_proj_fused_fp16(
+                la.in_proj_qkv, la.in_proj_z, la.in_proj_a_w, la.in_proj_b_w,
+                la.conv1d_w, d_conv_states_[l], d_x_norm_,
+                d_qkv_conv_, d_z_, d_a_, d_b_, 1, stream);
+        } else {
+            exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, 1, stream);
+            exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, 1, stream);
+            deltanet_conv1d_silu_step(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, 8192, stream);
+            deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                                  d_a_, d_b_, 1, D, cfg_.deltanet.num_v_heads, stream);
+        }
         deltanet_recurrent_decode_step(
             d_qkv_conv_,
             d_qkv_conv_ + 2048,
@@ -1536,15 +1554,25 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
         exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     } else {
         const auto& fa = lw.full_attn;
-        exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_partial_, 1, stream);
-        exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, 1, stream);
-        exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, 1, stream);
+        const bool has_idx = (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr);
+        if (fa.q_proj.bpw == 6 && fa.k_proj.bpw == 6 && fa.v_proj.bpw == 6 &&
+            (!has_idx || fa.index_qk_proj.bpw == 6)) {
+            exl3_qsa_qkv_idx_proj_fused_fp16(
+                fa.q_proj, fa.k_proj, fa.v_proj, has_idx ? &fa.index_qk_proj : nullptr,
+                d_x_norm_, d_q_raw_, d_k_, d_v_, d_idx_qk_, 1, stream);
+        } else {
+            exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_partial_, 1, stream);
+            exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, 1, stream);
+            exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, 1, stream);
+            if (has_idx) {
+                exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, 1, stream);
+            }
+        }
         qsa_prep_qkv_append_fused_fp16(
             d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
             d_step_meta_, 0, 1, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
             cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
-        if (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr) {
-            exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, 1, stream);
+        if (has_idx) {
             qsa_indexer_step_devpos(
                 d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_, d_page_table_,
                 d_step_meta_, 0, 1,
@@ -1558,11 +1586,12 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
             cfg_.qsa, 32, stream, d_attn_gate_);
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     }
-    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, 1, D, stream);
 
-    run_hc_mix_in(lw.mlp_hc, 1, stream);
+    run_hc_mix_in(lw.mlp_hc, 1, stream, /*fuse_prev_inject=*/true);
     moe_decode_exl3_forward(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, stream);
-    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, 1, D, stream);
+    if (emit_exit_inject) {
+        hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, 1, D, stream);
+    }
 }
 
 void Qwen4DecodeEngine::run_layer_batch(
@@ -1584,15 +1613,27 @@ void Qwen4DecodeEngine::run_layer_batch(
             M, cfg_.hc_count, D, cfg_.rms_eps, stream);
     }
 
-    run_hc_mix_in(lw.attn_hc, M, stream);
+    const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
+    const bool emit_exit_inject  = (l < 0) || (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
+    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
-        exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, M, stream);
-        exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, M, stream);
-        deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, conv_state, d_qkv_conv_, M, 8192, stream);
-        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
-                              d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
+        if (M <= kMaxDecodeM && la.in_proj_qkv.bpw == 6 && la.in_proj_z.bpw == 6 &&
+            la.in_proj_qkv.K == 2048 && la.in_proj_qkv.N == 8192 &&
+            la.in_proj_z.K == 2048 && la.in_proj_z.N == 4096 &&
+            cfg_.deltanet.num_v_heads == 32) {
+            exl3_deltanet_in_proj_fused_fp16(
+                la.in_proj_qkv, la.in_proj_z, la.in_proj_a_w, la.in_proj_b_w,
+                la.conv1d_w, conv_state, d_x_norm_,
+                d_qkv_conv_, d_z_, d_a_, d_b_, M, stream);
+        } else {
+            exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, M, stream);
+            exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, M, stream);
+            deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, conv_state, d_qkv_conv_, M, 8192, stream);
+            deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                                  d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
+        }
         deltanet_recurrent_decode_batch(
             d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
             dn_state, d_dn_out_, M, cfg_.deltanet, stream);
@@ -1605,15 +1646,24 @@ void Qwen4DecodeEngine::run_layer_batch(
         const int idx_score_stride = per_tok_sel ? max_compressed_blocks_ : 0;
         const int attn_sel_stride  = per_tok_sel ? (cfg_.qsa.indexer_block_budget + 1) : 0;
 
-        exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_partial_, M, stream);
-        exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, M, stream);
-        exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, M, stream);
+        if (M <= kMaxDecodeM && fa.q_proj.bpw == 6 && fa.k_proj.bpw == 6 && fa.v_proj.bpw == 6 &&
+            (!has_idx || fa.index_qk_proj.bpw == 6)) {
+            exl3_qsa_qkv_idx_proj_fused_fp16(
+                fa.q_proj, fa.k_proj, fa.v_proj, has_idx ? &fa.index_qk_proj : nullptr,
+                d_x_norm_, d_q_raw_, d_k_, d_v_, d_idx_qk_, M, stream);
+        } else {
+            exl3_gemv_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_partial_, M, stream);
+            exl3_gemv_forward(fa.k_proj, d_x_norm_, d_k_, d_x_rot_, d_partial_, M, stream);
+            exl3_gemv_forward(fa.v_proj, d_x_norm_, d_v_, d_x_rot_, d_partial_, M, stream);
+            if (has_idx) {
+                exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, M, stream);
+            }
+        }
         qsa_prep_qkv_append_fused_fp16(
             d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
             use_devpos ? d_step_meta_ : nullptr, pos, M, d_q_, d_attn_gate_, k_pages, v_pages,
             cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
         if (has_idx) {
-            exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, M, stream);
             qsa_indexer_step_devpos(
                 d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_, d_page_table_,
                 use_devpos ? d_step_meta_ : nullptr, use_devpos ? 0 : pos, M,
@@ -1641,11 +1691,12 @@ void Qwen4DecodeEngine::run_layer_batch(
         }
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     }
-    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
 
-    run_hc_mix_in(lw.mlp_hc, M, stream);
+    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
     moe_decode_exl3_batch(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, M, stream);
-    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+    if (emit_exit_inject) {
+        hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+    }
 }
 
 void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipStream_t stream, bool use_devpos) {
@@ -1663,7 +1714,9 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
             M, cfg_.hc_count, D, cfg_.rms_eps, stream);
     }
 
-    run_hc_mix_in(lw.attn_hc, M, stream);
+    const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
+    const bool emit_exit_inject  = (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
+    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
@@ -1701,11 +1754,11 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
             max_compressed_blocks_);
         exl3_wmma_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
     }
-    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
-
-    run_hc_mix_in(lw.mlp_hc, M, stream);
+    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
     moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
-    hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+    if (emit_exit_inject) {
+        hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+    }
 }
 
 void Qwen4DecodeEngine::run_segment_0_1(int M, hipStream_t stream) {
@@ -1829,9 +1882,9 @@ void Qwen4DecodeEngine::mtp_kv_only_forward(
 {
     if (mtp_M <= 0 || !has_mtp_layer_ || !has_mtp_fc_) return;
     stage_mtp_meta_and_pos(mtp_start_pos, mtp_M, mtp_rope_shift_, stream, slot);
-    if (mtp_M == 1 && d_hid_src == d_streams_ &&
+    if (mtp_M >= 1 && mtp_M <= 3 && d_hid_src == d_streams_ &&
         d_emb_src == (d_x_ + cfg_.hidden_size) && persistent_graphs_captured_) {
-        graph_mtp_kv_sync_m1_.launch(stream);
+        graph_mtp_kv_sync_m_[mtp_M].launch(stream);
     } else {
         mtp_kv_only_kernels(d_hid_src, d_emb_src, mtp_M, stream);
     }
@@ -1871,7 +1924,8 @@ void Qwen4DecodeEngine::mtp_sync_after_main(
 
 void Qwen4DecodeEngine::run_mtp_draft_devpos(
     const __half* d_hid_src, int cand_offset,
-    SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream)
+    SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream,
+    bool greedy_only)
 {
     const FinalHyperConnMixerGpu& mixer = has_mtp_hc_mixer_ ? mtp_hc_mixer_ : final_hc_mixer_;
     mtp_combine_streams_fp16(d_hid_src, d_x_, d_streams_, 1, stream);
@@ -1879,11 +1933,16 @@ void Qwen4DecodeEngine::run_mtp_draft_devpos(
                     d_mtp_k_pages_, d_mtp_v_pages_,
                     d_mtp_idx_k_cache_, d_mtp_idx_k_tail_, stream, /*use_devpos=*/true);
     run_final_hc_mixer(mixer, 1, stream);
-    exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
-    sample_and_export_draft_dist_fp16(
-        d_logits_, d_seen_mask_, cfg_.vocab_size,
-        d_samp_meta_, cand_offset, d_out_draft, d_out_tok, stream,
-        d_samp_stage_vals_, d_samp_stage_ids_);
+    if (greedy_only) {
+        exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
+                                 d_argmax_vals_, d_argmax_ids_, d_out_tok, 1, stream);
+    } else {
+        exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
+        sample_and_export_draft_dist_fp16(
+            d_logits_, d_seen_mask_, cfg_.vocab_size,
+            d_samp_meta_, cand_offset, d_out_draft, d_out_tok, stream,
+            d_samp_stage_vals_, d_samp_stage_ids_);
+    }
 }
 
 void Qwen4DecodeEngine::ensure_persistent_graphs_captured() {
@@ -1924,40 +1983,46 @@ void Qwen4DecodeEngine::ensure_persistent_graphs_captured() {
         graph_mtp_draft_devpos_[1].capture(compute_stream_, [&](hipStream_t s) {
             run_mtp_draft_devpos(d_mtp_chain_hid_, 2, d_draft_dists_ + 1, h_pinned_out_tok_, s);
         });
-        graph_mtp_kv_sync_m1_.capture(compute_stream_, [&](hipStream_t s) {
-            mtp_kv_only_kernels(d_streams_, d_x_ + cfg_.hidden_size, 1, s);
-        });
-        hip_graph_captures_ += 3;
+        for (int km = 1; km <= 3; ++km) {
+            graph_mtp_kv_sync_m_[km].capture(compute_stream_, [&](hipStream_t s) {
+                mtp_kv_only_kernels(d_streams_, d_x_ + cfg_.hidden_size, km, s);
+            });
+        }
+        hip_graph_captures_ += 5;
         if (d_mapped_embed_bf16_ != nullptr && d_mtp_draft_toks_ != nullptr) {
             const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
             for (int K_cap = 1; K_cap <= 3; ++K_cap) {
-                graph_mtp_chain_[K_cap].capture(compute_stream_, [&](hipStream_t s) {
-                    run_mtp_draft_devpos(d_last_hidden_streams_, 1, d_draft_dists_ + 0, d_mtp_draft_toks_ + 0, s);
-                    if (K_cap >= 2) {
-                        HIP_CHECK(hipMemcpyAsync(d_mtp_tail_after_d0_, d_mtp_idx_k_tail_,
-                                                 sizeof(QsaIndexerTailState), hipMemcpyDeviceToDevice, s));
-                        HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_, hid_bytes, hipMemcpyDeviceToDevice, s));
-                        mtp_chain_prep_next_step_gpu(
-                            d_step_meta_, d_pos_ids_, d_samp_meta_, d_mtp_draft_toks_ + 0,
-                            1, cfg_.qsa.indexer_block_budget, s);
-                        embed_gather_bf16_to_fp16_gpu(
-                            d_mapped_embed_bf16_, d_mtp_draft_toks_ + 0, cfg_.vocab_size, cfg_.hidden_size, d_x_, s);
-                        run_mtp_draft_devpos(d_mtp_chain_hid_, 2, d_draft_dists_ + 1, d_mtp_draft_toks_ + 1, s);
-                    }
-                    if (K_cap >= 3) {
-                        HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_, hid_bytes, hipMemcpyDeviceToDevice, s));
-                        mtp_chain_prep_next_step_gpu(
-                            d_step_meta_, d_pos_ids_, d_samp_meta_, d_mtp_draft_toks_ + 1,
-                            2, cfg_.qsa.indexer_block_budget, s);
-                        embed_gather_bf16_to_fp16_gpu(
-                            d_mapped_embed_bf16_, d_mtp_draft_toks_ + 1, cfg_.vocab_size, cfg_.hidden_size, d_x_, s);
-                        run_mtp_draft_devpos(d_mtp_chain_hid_, 3, d_draft_dists_ + 2, d_mtp_draft_toks_ + 2, s);
-                    }
-                    HIP_CHECK(hipMemcpyAsync(h_pinned_out_tok_, d_mtp_draft_toks_,
-                                             static_cast<size_t>(K_cap) * sizeof(int32_t),
-                                             hipMemcpyDeviceToHost, s));
-                });
-                ++hip_graph_captures_;
+                auto capture_mtp_chain = [&](HipGraphRunner& runner, bool greedy_only) {
+                    runner.capture(compute_stream_, [&](hipStream_t s) {
+                        run_mtp_draft_devpos(d_last_hidden_streams_, 1, d_draft_dists_ + 0, d_mtp_draft_toks_ + 0, s, greedy_only);
+                        if (K_cap >= 2) {
+                            HIP_CHECK(hipMemcpyAsync(d_mtp_tail_after_d0_, d_mtp_idx_k_tail_,
+                                                     sizeof(QsaIndexerTailState), hipMemcpyDeviceToDevice, s));
+                            HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_, hid_bytes, hipMemcpyDeviceToDevice, s));
+                            mtp_chain_prep_next_step_gpu(
+                                d_step_meta_, d_pos_ids_, d_samp_meta_, d_mtp_draft_toks_ + 0,
+                                1, cfg_.qsa.indexer_block_budget, s);
+                            embed_gather_bf16_to_fp16_gpu(
+                                d_mapped_embed_bf16_, d_mtp_draft_toks_ + 0, cfg_.vocab_size, cfg_.hidden_size, d_x_, s);
+                            run_mtp_draft_devpos(d_mtp_chain_hid_, 2, d_draft_dists_ + 1, d_mtp_draft_toks_ + 1, s, greedy_only);
+                        }
+                        if (K_cap >= 3) {
+                            HIP_CHECK(hipMemcpyAsync(d_mtp_chain_hid_, d_streams_, hid_bytes, hipMemcpyDeviceToDevice, s));
+                            mtp_chain_prep_next_step_gpu(
+                                d_step_meta_, d_pos_ids_, d_samp_meta_, d_mtp_draft_toks_ + 1,
+                                2, cfg_.qsa.indexer_block_budget, s);
+                            embed_gather_bf16_to_fp16_gpu(
+                                d_mapped_embed_bf16_, d_mtp_draft_toks_ + 1, cfg_.vocab_size, cfg_.hidden_size, d_x_, s);
+                            run_mtp_draft_devpos(d_mtp_chain_hid_, 3, d_draft_dists_ + 2, d_mtp_draft_toks_ + 2, s, greedy_only);
+                        }
+                        HIP_CHECK(hipMemcpyAsync(h_pinned_out_tok_, d_mtp_draft_toks_,
+                                                 static_cast<size_t>(K_cap) * sizeof(int32_t),
+                                                 hipMemcpyDeviceToHost, s));
+                    });
+                    ++hip_graph_captures_;
+                };
+                capture_mtp_chain(graph_mtp_chain_[K_cap], false);
+                capture_mtp_chain(graph_mtp_chain_greedy_[K_cap], true);
             }
         }
     }
@@ -2838,7 +2903,6 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                             sampling_mark_seen_token(d_seen_mask_, rec_tok, cfg_.vocab_size, compute_stream_);
                         }
                         mtp_sync_after_main(pos, M, compute_stream_, 0);
-                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
                         pos += M;
                         live_seq.insert(live_seq.end(), rec_batch, rec_batch + M);
                         pending_valid.clear();
@@ -2922,7 +2986,6 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 if (!need_next) {
                     exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kNone, /*use_hip_graph=*/true);
                     mtp_sync_after_main(pos, M, compute_stream_, 0);
-                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
                 } else if (is_deterministic) {
                     exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kArgmax, /*use_hip_graph=*/true);
                     mtp_sync_after_main(pos, M, compute_stream_, 0);
@@ -3029,7 +3092,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 ensure_persistent_graphs_captured();
 
                 if (d_mapped_embed_bf16_ != nullptr && d_mtp_draft_toks_ != nullptr) {
-                    graph_mtp_chain_[target_k].launch(compute_stream_);
+                    (is_deterministic ? graph_mtp_chain_greedy_[target_k] : graph_mtp_chain_[target_k]).launch(compute_stream_);
                     HIP_CHECK(hipStreamSynchronize(compute_stream_));
                     if (target_k >= 2) mtp_d1_ran = 1;
 
