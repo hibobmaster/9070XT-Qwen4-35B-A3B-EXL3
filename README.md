@@ -2,21 +2,26 @@
 
 A standalone **C++20 + HIP** LLM inference engine and multi-protocol HTTP server engineered to run **35B-A3B EXL3 models** (`Qwen4-35B-A3B-EXL3-16GB` and `Cyber-Frost-35B-EXL3-16GB`) at **full 327,680 (320K) context + Vision** inside a single **16 GB AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4)** GPU with zero GTT spillover and zero Python overhead in the hot path.
 
+On the RX 9070 XT, Qwen4 now delivers **267.5 tok/s greedy** and **261.2 tok/s sampled** in the five-prompt evaluation. The 47-token algebra prompt reaches its first token in **52.8 ms**. See the [before and after measurements](benchmarks/README.md#rx-9070-xt-inference-update) for the settings and run-to-run variation.
+
 ![Qwen4-35B EXL3 Speed & Quality](benchmarks/01_hero_speed_and_quality.png)
 
 ---
 
-## Highlights (Measured on Single RX 9070 XT 16 GB · ROCm 10.1.0 / HIP 7.16)
+## Performance on the RX 9070 XT 16 GB
 
-| Metric | Measured Result | Notes |
-| :--- | :---: | :--- |
-| **Live Speculative Decode (`C=1`, `--eval`)** | **217.6 – 227.9 tok/s** | Qwen4 `217.6` (greedy) / `219.7` (stoch), Cyber-Frost `221.6` / `227.9 tok/s`, peaking at `259.8–264.7 tok/s` |
-| **Batched WMMA Prefill (`pp`, `512 → 32K`)** | **2,973 – 3,725 tok/s** | Peak `3,725.3 tok/s` at `2K`, `3,491.3` at `16K`, `3,543.9 tok/s` at `33.7K` (`M=256/512` chunked prefill) |
-| **Warm Prefix-Cache `TTFT` (`0.5K → 32K`)** | **14.1 – 14.6 ms** | **`670.9x`** speedup at `33.7K` tokens (`9,517.0 ms → 14.2 ms`), `0.043 ms` average Tier 1 restore |
-| **Context-Length Decode (`4K → 320K`)** | **139.4 → 122.7 tok/s** (`M=1`) | `~12%` drop over `80x` expansion; `M=4` verify `1.08x–1.12x` (`284.4 → 249.0 tok/s` `K=3 @ 80%`) |
-| **All-In VRAM (`327,680` ctx + RealViT)** | **14.92 / 15.92 GiB** | **`1.00 GiB` free** (FP16 KV projects to `19.73 GiB` and OOMs past `~145K`) |
-| **Frontier Reasoning (`xhigh`, 32K budget)** | **90.0% AIME 2025 (27/30)** | **86.0%** GPQA Diamond (`43/50`) · **63.3%** LiveCodeBench v6 (`19/30`) · **98.0%** 50-task suite (`49/50`) |
-| **EXL3 vs. BF16 Fidelity (`128,266` tok)** | **KL 0.03877 · 94.26% Top-1** | EXL3 PPL `2.291` vs. BF16 `2.300` (`2.67 bpw` mixed-precision MoE) |
+The engine measurements below use commit `2ccdff6`. Decode rates are medians of three runs per checkpoint and sampling mode.
+
+| Measurement | Result | Conditions |
+| :--- | ---: | :--- |
+| Qwen4 live decode | **267.5 / 261.2 tok/s** | Greedy / sampled, up 20.9% / 18.1% over `4a86bf2` |
+| Cyber-Frost live decode | **273.3 / 272.2 tok/s** | Greedy / sampled on the same five tasks |
+| Qwen4 cold prefill | **3,810–4,412 tok/s** | 504 to 33,738 tokens using HTTP completions |
+| Cached time to first token | **9.6–11.7 ms** | Each follow-up adds one token to its stored prompt |
+| Raw single-token decode | **138.5 → 124.9 tok/s** | 4K to 320K context, vision disabled |
+| VRAM with vision enabled | **14.87 / 15.92 GiB** | 1.05 GiB free after the HTTP sweep at 327,680 context |
+
+The earlier quality evaluation recorded 90.0% on AIME 2025, 86.0% on GPQA Diamond and 63.3% on LiveCodeBench v6 at `xhigh`. The benchmark update retains these results and the original BF16 fidelity measurements.
 
 See **[benchmarks/README.md](benchmarks/README.md)** for full context sweeps, prompt-processing/TTFT tables, per-workload numbers, VRAM breakdowns, quality evaluations, and reproducibility commands.
 
@@ -26,11 +31,11 @@ See **[benchmarks/README.md](benchmarks/README.md)** for full context sweeps, pr
 
 See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 
-- **RDNA 4 (`gfx1201`) EXL3 Kernels & Mixed-BPW MoE:** Custom Wave32 EXL3 `mcg` GEMV and `gfx12` `16×16×16` WMMA kernels (`M=256/512` chunked prefill) with dynamic per-layer mixed precision (`2/3/4 bpw` routed experts + `6 bpw` dense projections + `8 bpw` hyper-connections).
+- **RDNA 4 (`gfx1201`) EXL3 Kernels & Mixed-BPW MoE:** Custom Wave32 EXL3 `mcg` GEMV and `gfx12` `16×16×16` WMMA kernels (prefill chunks of up to 512 tokens, 16 or 32 routed rows per expert tile) with dynamic per-layer mixed precision (`2/3/4 bpw` routed experts + `6 bpw` dense projections + `8 bpw` hyper-connections).
 - **3:1 Hybrid Attention + Exact Dynamic QSA Indexer:**
   - `30` **Gated DeltaNet** linear-attention layers with `O(1)` FP32 recurrent state (`~61 MiB` total across any context length).
   - `10` **Full-Attention + QSA** layers (`16` Q / `2` KV heads, `head_dim=256`, INT4 group-32 paged KV cache) with exact `fdot2` + `11/10/11-bit` warp radix + Wave32 bitonic **Top-512** block selection (`>2K` context).
-- **Fused HIP-Graph MTP Speculative Decoding:** Native `mtp.layers.0` drafting (`K=1..3` / adaptive `auto` via mapped pinned `embed_tokens`), 2-stage multi-block parallel sampling & verification (`[DEVMETA_SPEC] TVD=0.0116`), and Case-1 recovery after rejections.
+- **Fused HIP-Graph MTP Speculative Decoding:** Native `mtp.layers.0` drafting (`K=1..3` / adaptive `auto` via mapped pinned `embed_tokens`), 2-stage multi-block parallel sampling & verification (`[DEVMETA_SPEC] TVD=0.0116`), and partial commits that keep verified tokens on a rejection.
 - **Tiered NVMe Engram Memory:** Streams the `38.15 GiB` (`40.96 GB`) Layer-2 Engram table over `io_uring` (`O_DIRECT`) backed by an `8 GiB` host-RAM `S3-FIFO` cache and async prewarm overlapped with MTP drafting.
 - **Effort-Invariant Prefix Cache:** `32`-slot pre-pooled pinned-RAM snapshot cache supporting mid-conversation thinking-level switches (`off`/`low`/`high`/`xhigh`) without invalidating prior turn KV/recurrent state.
 - **Layer-Streamed Qwen4-VL Vision:** Offloads the `0.83 GiB` BF16 Vision tower (`model.visual.*`) to pinned host RAM and streams weights layer-by-layer (`58.52 MiB` transient VRAM vs. `851.77 MiB` whole-tower, bit-exact parity) with PNG, JPEG, WebP, BMP, PPM, and GIF decoding.
@@ -90,7 +95,7 @@ Multi-model root directory auto-discovery + hot-swap:
 # 5-task live answer-quality & speculative throughput evaluation (official Qwen4 sampling)
 ./build/qwen4_server --load-weights --model-dir /path/to/model --no-vision --eval
 
-# Greedy mode for deterministic speculative evaluation
+# Greedy mode for speculative evaluation
 ./build/qwen4_server --load-weights --model-dir /path/to/model --no-vision --eval --greedy
 
 # Single prompt CLI test
@@ -109,7 +114,7 @@ Multi-model root directory auto-discovery + hot-swap:
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
 | `--no-prefix-cache` / `--no-hip-graph` / `--no-batched-prefill` / `--no-speculative` | enabled | Disable individual runtime subsystems for ablation/debugging |
 | `QWEN4_MTP_TARGET_K` | `auto` | Speculative draft depth: `auto` (adaptive EMA `1..3`) or fixed `1`, `2`, `3` |
-| `QWEN4_MTP_CASE1_RECOVERY` | `1` | Enable (`1`) or disable (`0`) 1-token recovery after speculative rejection |
+| `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
 | `QWEN4_MTP_ROPE_SHIFT` | `0` | Optional integer RoPE position offset for MTP layer |
 
 ---

@@ -1,0 +1,53 @@
+{
+  "engine": "2ccdff6",
+  "baseline": "4a86bf2",
+  "context": [
+    {"tokens": 4096, "decode_ms": 7.22, "decode_tps": 138.5, "draft_ms": 0.83, "verify_ms": 7.78, "step_ms": 10.27, "tps_70": 246.7, "tps_80": 287.5, "tps_100": 389.6, "free_gib": 3.2},
+    {"tokens": 16384, "decode_ms": 7.19, "decode_tps": 139.1, "draft_ms": 0.83, "verify_ms": 7.69, "step_ms": 10.18, "tps_70": 248.9, "tps_80": 290.1, "tps_100": 393.1, "free_gib": 3.09},
+    {"tokens": 32768, "decode_ms": 7.33, "decode_tps": 136.4, "draft_ms": 0.83, "verify_ms": 7.74, "step_ms": 10.24, "tps_70": 247.5, "tps_80": 288.4, "tps_100": 390.8, "free_gib": 3.0},
+    {"tokens": 65536, "decode_ms": 7.32, "decode_tps": 136.7, "draft_ms": 0.84, "verify_ms": 7.9, "step_ms": 10.43, "tps_70": 242.9, "tps_80": 283.1, "tps_100": 383.5, "free_gib": 2.8},
+    {"tokens": 131072, "decode_ms": 7.54, "decode_tps": 132.6, "draft_ms": 0.86, "verify_ms": 8.17, "step_ms": 10.75, "tps_70": 235.6, "tps_80": 274.6, "tps_100": 372.1, "free_gib": 2.39},
+    {"tokens": 262144, "decode_ms": 7.89, "decode_tps": 126.8, "draft_ms": 0.89, "verify_ms": 8.74, "step_ms": 11.42, "tps_70": 221.8, "tps_80": 258.5, "tps_100": 350.2, "free_gib": 1.57},
+    {"tokens": 327680, "decode_ms": 8.01, "decode_tps": 124.9, "draft_ms": 0.91, "verify_ms": 8.94, "step_ms": 11.66, "tps_70": 217.2, "tps_80": 253.1, "tps_100": 343.0, "free_gib": 1.17}
+  ],
+  "http": [
+    {"tokens": 504, "cold_ms": 114.225087, "warm_ms": 11.741918, "decode_tps": 189.3307317669852, "tier": "tier1_snapshot"},
+    {"tokens": 1036, "cold_ms": 237.57384, "warm_ms": 11.711534, "decode_tps": 179.22205922154112, "tier": "tier1_snapshot"},
+    {"tokens": 2104, "cold_ms": 482.236416, "warm_ms": 11.62339, "decode_tps": 167.02393584685873, "tier": "tier1_snapshot"},
+    {"tokens": 4282, "cold_ms": 1123.832032, "warm_ms": 11.7012, "decode_tps": 200.16107361916283, "tier": "tier1_snapshot"},
+    {"tokens": 8281, "cold_ms": 2154.259372, "warm_ms": 11.524841, "decode_tps": 255.1651955726131, "tier": "tier1_snapshot"},
+    {"tokens": 16737, "cold_ms": 4288.740771, "warm_ms": 10.831676, "decode_tps": 246.58313705293995, "tier": "tier1_snapshot"},
+    {"tokens": 33738, "cold_ms": 8632.494168, "warm_ms": 9.597938, "decode_tps": 252.1492886863258, "tier": "tier1_snapshot"}
+  ],
+  "http_metrics": {"restore_ms": 0.0452636, "engram_hit_pct": 98.1075, "server_free_gib": 1.05, "total_gib": 15.92},
+  "baseline_greedy": [
+    {"tps": 222.8, "accept_pct": 69.2, "algebra_ttft_ms": 110.8, "task_tps": [153.9, 220.5, 223.0, 265.7, 236.4], "task_accept_pct": [46.9, 66.4, 70.2, 84.4, 71.6]},
+    {"tps": 214.2, "accept_pct": 69.5, "algebra_ttft_ms": 111.0, "task_tps": [155.0, 214.4, 204.9, 264.5, 235.9], "task_accept_pct": [46.9, 70.5, 68.6, 84.4, 71.6]},
+    {"tps": 221.2, "accept_pct": 68.7, "algebra_ttft_ms": 110.9, "task_tps": [154.7, 216.4, 223.1, 249.0, 236.4], "task_accept_pct": [46.9, 64.9, 70.2, 81.2, 71.6]}
+  ],
+  "baseline_sampled": [
+    {"tps": 221.1, "accept_pct": 71.9, "algebra_ttft_ms": 111.1, "task_tps": [221.9, 226.1, 211.3, 261.7, 225.2], "task_accept_pct": [83.3, 75.7, 70.0, 84.4, 69.6]},
+    {"tps": 224.8, "accept_pct": 73.7, "algebra_ttft_ms": 111.9, "task_tps": [223.2, 225.6, 220.3, 261.0, 224.5], "task_accept_pct": [83.3, 75.7, 74.2, 84.4, 69.6]},
+    {"tps": 220.9, "accept_pct": 71.9, "algebra_ttft_ms": 110.8, "task_tps": [223.0, 225.6, 211.3, 262.0, 224.7], "task_accept_pct": [83.3, 75.7, 70.0, 84.4, 69.6]}
+  ],
+  "qwen_greedy": [
+    {"tps": 271.8, "accept_pct": 84.2, "algebra_ttft_ms": 53.4, "task_tps": [200.2, 288.4, 256.7, 308.8, 298.4], "task_accept_pct": [61.1, 91.9, 76.2, 100.0, 94.6]},
+    {"tps": 267.5, "accept_pct": 83.4, "algebra_ttft_ms": 52.8, "task_tps": [199.9, 276.9, 250.7, 308.0, 298.7], "task_accept_pct": [61.1, 86.9, 75.9, 100.0, 94.6]},
+    {"tps": 267.2, "accept_pct": 82.2, "algebra_ttft_ms": 52.6, "task_tps": [199.9, 279.4, 251.2, 309.0, 294.5], "task_accept_pct": [61.1, 89.6, 73.7, 100.0, 92.1]}
+  ],
+  "qwen_sampled": [
+    {"tps": 261.2, "accept_pct": 80.8, "algebra_ttft_ms": 53.2, "task_tps": [222.2, 262.8, 247.6, 304.2, 275.8], "task_accept_pct": [83.3, 84.3, 74.2, 100.0, 84.8]},
+    {"tps": 260.9, "accept_pct": 81.3, "algebra_ttft_ms": 53.2, "task_tps": [221.8, 265.1, 248.0, 303.5, 273.2], "task_accept_pct": [83.3, 85.3, 75.1, 100.0, 84.8]},
+    {"tps": 265.9, "accept_pct": 82.3, "algebra_ttft_ms": 50.2, "task_tps": [221.7, 266.5, 256.6, 310.6, 274.6], "task_accept_pct": [83.3, 85.3, 77.2, 100.0, 84.8]}
+  ],
+  "cyber_greedy": [
+    {"tps": 264.1, "accept_pct": 86.3, "algebra_ttft_ms": 53.2, "task_tps": [254.6, 288.0, 244.9, 298.4, 277.3], "task_accept_pct": [100.0, 98.3, 75.0, 100.0, 94.8]},
+    {"tps": 273.5, "accept_pct": 86.5, "algebra_ttft_ms": 52.7, "task_tps": [259.4, 296.4, 250.7, 306.9, 293.7], "task_accept_pct": [100.0, 98.3, 75.5, 100.0, 94.8]},
+    {"tps": 273.3, "accept_pct": 86.3, "algebra_ttft_ms": 52.6, "task_tps": [260.1, 296.9, 248.1, 307.4, 296.7], "task_accept_pct": [100.0, 98.3, 75.0, 100.0, 94.8]}
+  ],
+  "cyber_sampled": [
+    {"tps": 199.7, "accept_pct": 83.7, "algebra_ttft_ms": 53.8, "task_tps": [257.6, 112.3, 189.7, 300.3, 295.1], "task_accept_pct": [100.0, 83.1, 74.0, 100.0, 93.8]},
+    {"tps": 272.2, "accept_pct": 86.4, "algebra_ttft_ms": 53.1, "task_tps": [257.1, 260.8, 256.7, 303.1, 295.2], "task_accept_pct": [100.0, 83.1, 79.7, 100.0, 93.8]},
+    {"tps": 273.1, "accept_pct": 86.4, "algebra_ttft_ms": 53.2, "task_tps": [258.4, 290.5, 247.5, 303.5, 296.3], "task_accept_pct": [100.0, 94.6, 75.4, 100.0, 93.8]}
+  ]
+}

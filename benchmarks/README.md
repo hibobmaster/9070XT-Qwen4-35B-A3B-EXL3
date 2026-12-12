@@ -1,10 +1,22 @@
 # Inference Speed & Quality Benchmarks
 
-Comprehensive single-GPU speed, long-context scaling, memory efficiency, quantization fidelity, and frontier reasoning benchmarks for **Qwen4-35B-A3B-EXL3-16GB** and **Cyber-Frost-35B-EXL3-16GB** running on the native **Qwen4-HIP** C++20/HIP engine (`commit 266042b`).
+## RX 9070 XT inference update
 
-All six `2400×1350` (`16:9`, 150 DPI) charts in this directory are generated reproducibly by [../scripts/plot_benchmarks.py](../scripts/plot_benchmarks.py).
+These measurements compare engine `2ccdff6` with `4a86bf2` on the same RX 9070 XT, using Qwen4-35B-A3B-EXL3-16GB and the default 327,680-token context allocation. Each figure is the median of three separate processes. The prompts are short and the evaluator disables prefix reuse. Decode throughput excludes prefill and the first generated token of each prompt.
 
----
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Greedy decode | 221.2 tok/s | 267.5 tok/s | +20.9% |
+| Sampled decode | 221.1 tok/s | 261.2 tok/s | +18.1% |
+| Greedy draft acceptance | 69.2% | 83.4% | +14.2 points |
+| Sampled draft acceptance | 71.9% | 81.3% | +9.4 points |
+| Time to first token, 47-token algebra prompt, greedy | 110.9 ms | 52.8 ms | −52.4% |
+
+The optimized runs ranged from 267.2 to 271.8 tok/s greedy and 260.9 to 265.9 tok/s sampled. Generated lengths varied across runs on both builds, including with greedy decoding. The acceptance and throughput gains depend on the workload. Raw single-token decode remained close to baseline.
+
+The partial-commit test compared all 24 combinations of batch length, accepted prefix length and QSA alignment. The restored recurrent state and histories matched a direct prefix run byte for byte. Different batch sizes can still change token scores. In four additional greedy prompts, speculative and single-token decoding matched exactly on three, including a 4,195-token lookup. On the fourth, the generated Python loop used `result = result * i` instead of `result *= i`. Every draft was accepted on that prompt, so no state recovery occurred.
+
+The [measurement file](inference.json) contains the individual runs used in the charts. The [plotting script](../scripts/plot_benchmarks.py) regenerates six 2400 × 1350 PNGs. Sections 1–4 use the new performance and verification results. Sections 5–6 retain the earlier quality and fidelity data.
 
 ## Testbed & Reproducibility Profile
 
@@ -16,126 +28,113 @@ All six `2400×1350` (`16:9`, 150 DPI) charts in this directory are generated re
 | **OS / Kernel** | Linux `7.0.0-44-generic` (`x86_64`) |
 | **ROCm / Compiler** | **ROCm 10.1.0 (`HIP 7.16.26385`)** · AMD Clang `24.0.0` |
 | **Checkpoints** | `Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB` (`550992c508`) & `Mia-AiLab/Cyber-Frost-35B-EXL3-16GB` (`2.67 bpw` mixed 2/3/4 routed + `6 bpw` dense + updated 12/07 `3/3/4` EXL3 MTP) |
-| **Engine Commit** | `266042b` (`--ctx 327680`, INT4 group-32 Paged KV, fused DeltaNet/QSA/HC decode, M=4 MoE dedup, double-buffered WMMA + FA2 INT4 prefill, M=1..3 MTP KV-sync graphs, layer-streamed RealViT) |
+| **Engine** | `2ccdff6` with INT4 paged KV, adaptive MTP, partial commits and grouped WMMA prefill |
 
----
+## 1. Speed and quality overview
 
-## 1. Executive Summary (Speed & Quality)
+![Qwen4 before and after live throughput and earlier quality results](01_hero_speed_and_quality.png)
 
-![Hero Speed & Quality Summary](01_hero_speed_and_quality.png)
+The five-prompt evaluation uses a single request at a time. For Qwen4 the draft acceptance rate rose by **14.2 percentage points** in greedy mode and **9.4 points** in sampled mode. The engine keeps the accepted prefix after a rejection, avoiding a second pass over those tokens.
 
-- **Single-User (`C=1`) Speculative Decode (`--eval`):** **`219.7 tok/s`** (`Qwen4-35B`, stochastic) / **`217.6 tok/s`** (greedy) and **`227.9 tok/s`** (`Cyber-Frost-35B`, stochastic) / **`221.6 tok/s`** (greedy); up to **`264.7 tok/s`** (XML Tool Calling) and **`249.6 tok/s`** (Multi-Step Math).
-- **Batched WMMA Prompt Processing (`pp`):** Scales up to **`3,725.3 tok/s`** (`2K` prompt) and sustains **`3,412.8–3,543.9 tok/s`** through `33.7K` prompt depth.
-- **Prefix-Cache Warm `TTFT`:** Stays flat at **`14.1–14.6 ms`** from `0.5K` to `33.7K` prompt tokens (**`670.9x`** faster than cold `33.7K` prefill).
-- **Long-Context Stability (`4K → 320K`):** Raw `M=1` decode scales from **`139.4 → 122.7 tok/s`** across an `80x` context expansion (`~12%` drop), while `M=4` verify stays at **`1.08x–1.12x`** of `M=1` (`7.83–9.12 ms`).
-- **Frontier Reasoning (`xhigh`, `32K` budget):** **90.0%** AIME 2025 (`27/30`), **86.0%** GPQA Diamond (`43/50`), **63.3%** LiveCodeBench v6 (`19/30`), **98.0%** 50-task suite (`49/50`).
+## 2. Context length, prefill and time to first token
 
----
+![Context scaling for raw and projected decode, HTTP prefill and cached latency](02_speed_context_and_prefill.png)
 
-## 2. Context-Length Scaling: Prefill (`pp`), Decode (`tg`) & Prefix-Cache `TTFT`
+### 2.1 Decode and VRAM sweep
 
-![Context-Length Scaling: Prefill, Decode & Prefix Cache TTFT](02_speed_context_and_prefill.png)
+For each row, `--benchmark --no-vision` places the decode step five tokens before the end of the allocated window. Raw decode, draft and verification latencies are measured. The three-token step time combines three draft calls and one four-row verification batch. The last three columns project throughput under fixed conditional acceptance rates.
 
-### 2.1 Context-Length Decode & VRAM Sweep (`4K → 320K`)
+| Context | Free VRAM | Raw decode | Raw time | Draft | Verify 4 | Step | 70% | 80% | 100% |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 3.20 GiB | 138.5 tok/s | 7.22 ms | 0.83 ms | 7.78 ms | 10.27 ms | 246.7 tok/s | 287.5 tok/s | 389.6 tok/s |
+| 16K | 3.09 GiB | 139.1 tok/s | 7.19 ms | 0.83 ms | 7.69 ms | 10.18 ms | 248.9 tok/s | 290.1 tok/s | 393.1 tok/s |
+| 32K | 3.00 GiB | 136.4 tok/s | 7.33 ms | 0.83 ms | 7.74 ms | 10.24 ms | 247.5 tok/s | 288.4 tok/s | 390.8 tok/s |
+| 64K | 2.80 GiB | 136.7 tok/s | 7.32 ms | 0.84 ms | 7.90 ms | 10.43 ms | 242.9 tok/s | 283.1 tok/s | 383.5 tok/s |
+| 128K | 2.39 GiB | 132.6 tok/s | 7.54 ms | 0.86 ms | 8.17 ms | 10.75 ms | 235.6 tok/s | 274.6 tok/s | 372.1 tok/s |
+| 256K | 1.57 GiB | 126.8 tok/s | 7.89 ms | 0.89 ms | 8.74 ms | 11.42 ms | 221.8 tok/s | 258.5 tok/s | 350.2 tok/s |
+| 320K | 1.17 GiB | 124.9 tok/s | 8.01 ms | 0.91 ms | 8.94 ms | 11.66 ms | 217.2 tok/s | 253.1 tok/s | 343.0 tok/s |
 
-Measured via `./build/qwen4_server --load-weights --model-dir .../Qwen4-35B-A3B-EXL3-16GB --no-vision --benchmark --ctx <N>` at position `pos = ctx - 5`:
+Raw throughput declines 9.8% over the 80-fold context increase. Thirty layers retain fixed-size DeltaNet state. Above 2K tokens, the ten full-attention layers use QSA to choose the top 512 compressed blocks.
 
-| Context (`--ctx`) | Eval Pos | `M=1` Latency | `M=1` Decode | MTP 1L Draft | `M=4` Verify | `K=3` Step | `K=3 @ 70%` | `K=3 @ 80%` | `K=3 @ 100%` | VRAM Free |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `4,096` (`4K`) | `4,091` | `7.17 ms` | `139.4 tok/s` | `0.83 ms` | `7.89 ms` (`1.10x`) | `10.38 ms` | `244.0 tok/s` | `284.4 tok/s` | `385.4 tok/s` | `3.04 / 15.92 GiB` |
-| `16,384` (`16K`) | `16,379` | `7.18 ms` | `139.2 tok/s` | `0.83 ms` | `7.83 ms` (`1.09x`) | `10.32 ms` | `245.3 tok/s` | `285.9 tok/s` | `387.4 tok/s` | `2.93 / 15.92 GiB` |
-| `32,768` (`32K`) | `32,763` | `7.43 ms` | `134.6 tok/s` | `0.87 ms` | `8.01 ms` (`1.08x`) | `10.62 ms` | `238.6 tok/s` | `278.0 tok/s` | `376.7 tok/s` | `2.84 / 15.92 GiB` |
-| `65,536` (`64K`) | `65,531` | `7.43 ms` | `134.6 tok/s` | `0.85 ms` | `8.07 ms` (`1.09x`) | `10.61 ms` | `238.7 tok/s` | `278.1 tok/s` | `376.9 tok/s` | `2.63 / 15.92 GiB` |
-| `131,072` (`128K`) | `131,067` | `7.68 ms` | `130.2 tok/s` | `0.86 ms` | `8.36 ms` (`1.09x`) | `10.96 ms` | `231.2 tok/s` | `269.4 tok/s` | `365.1 tok/s` | `2.23 / 15.92 GiB` |
-| `262,144` (`256K`) | `262,139` | `7.95 ms` | `125.9 tok/s` | `0.90 ms` | `8.85 ms` (`1.11x`) | `11.54 ms` | `219.5 tok/s` | `255.8 tok/s` | `346.6 tok/s` | `1.41 / 15.92 GiB` |
-| `327,680` (`320K`) | `327,675` | `8.15 ms` | `122.7 tok/s` | `0.91 ms` | `9.12 ms` (`1.12x`) | `11.86 ms` | `213.6 tok/s` | `249.0 tok/s` | `337.4 tok/s` | `1.00 / 15.92 GiB` |
+### 2.2 HTTP prompt processing
 
-> **Why decode stays nearly flat to 320K:** `30` of the `40` layers use `O(1)` Gated DeltaNet recurrent state, and the `10` full-attention layers use exact dynamic QSA **Top-512** block selection (`≤ 2,048` selected tokens) above `2K` context.
+The [prefix-cache benchmark](../scripts/bench_prefix_cache.py) uses `POST /v1/completions` with the 320K window and vision enabled. It warms the engine once, then sends seven synthetic technical reports. Each pair consists of one uncached prompt and a follow-up with one additional token. The script checks both the number of tokens prefilled and the full prefix hit. The results use server timings and exclude network latency. Cold prefill throughput divides the prompt token count by time to first token (TTFT).
 
-### 2.2 Live HTTP Prompt Processing (`pp`), Cold vs. Warm Prefix-Cache `TTFT` & Live `tg` (`0.5K → 32K`)
+| Prompt tokens | Cold prefill | Cold TTFT | Cached TTFT | Cold / cached | Cold decode |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 504 | 4,412.3 tok/s | 114.23 ms | 11.74 ms | 9.7× | 189.3 tok/s |
+| 1,036 | 4,360.7 tok/s | 237.57 ms | 11.71 ms | 20.3× | 179.2 tok/s |
+| 2,104 | 4,363.0 tok/s | 482.24 ms | 11.62 ms | 41.5× | 167.0 tok/s |
+| 4,282 | 3,810.2 tok/s | 1,123.83 ms | 11.70 ms | 96.0× | 200.2 tok/s |
+| 8,281 | 3,844.0 tok/s | 2,154.26 ms | 11.52 ms | 186.9× | 255.2 tok/s |
+| 16,737 | 3,902.5 tok/s | 4,288.74 ms | 10.83 ms | 395.9× | 246.6 tok/s |
+| 33,738 | 3,908.3 tok/s | 8,632.49 ms | 9.60 ms | 899.4× | 252.1 tok/s |
 
-Measured over live SSE `POST /v1/completions` against the `--ctx 327680` server with RealViT enabled (`1.00 / 15.92 GiB` free), using unique technical multi-topic documents per length (`temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`, `use_prefix_cache=true`):
+All seven follow-ups hit Tier 1 snapshots, reusing **66,682** prompt tokens. The server reported an average restore time of **0.045 ms** and **98.1%** Engram cache hits across the sweep. Sampling used temperature 0.7, top-p 0.8, top-k 20 and presence penalty 1.5, with a 96-token output limit.
 
-| Target | Actual Prompt Tokens | Cold Prefill `pp` | Cold `TTFT` | Warm Cache `TTFT` | `TTFT` Speedup | Live Cold `tg` *(prose, ~57% acc)* |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `~0.5K` | `510` | `2,973.3 tok/s` | `171.52 ms` | **`14.17 ms`** | **`12.1x`** | `148.0 tok/s` |
-| `~1K` | `1,045` | `3,565.9 tok/s` | `293.05 ms` | **`14.13 ms`** | **`20.7x`** | `278.8 tok/s` |
-| `~2K` | `2,128` | **`3,725.3 tok/s`** | `571.23 ms` | **`14.30 ms`** | **`40.0x`** | `145.2 tok/s` |
-| `~4K` | `4,283` | `3,414.7 tok/s` | `1,254.27 ms` | **`14.51 ms`** | **`86.5x`** | `159.5 tok/s` |
-| `~8K` | `8,282` | `3,412.8 tok/s` | `2,426.72 ms` | **`14.62 ms`** | **`166.0x`** | `173.5 tok/s` |
-| `~16K` | `16,725` | `3,491.3 tok/s` | `4,790.50 ms` | **`14.19 ms`** | **`337.5x`** | `162.6 tok/s` |
-| `~32K` | `33,727` | `3,543.9 tok/s` | `9,516.95 ms` | **`14.18 ms`** | **`670.9x`** | `164.0 tok/s` |
+## 3. Live workloads and speculative decoding
 
-*Telemetry (`/v1/metrics`):* `avg_restore_ms = 0.043 ms` per Tier 1 snapshot hit, `100%` prefix-cache hit rate across all follow-up queries (`66,700` cached prompt tokens), and `97.6%` Engram RAM cache hit rate (`avg_nvme_us = 28.1 µs`).
+![Live workload throughput, fixed-depth projections and measured step times](03_speed_workloads_and_speculative.png)
 
----
+### 3.1 Five-task evaluation
 
-## 3. Real-World Workload Profile & Speculative Decoding (`C=1`)
+Each cell gives median decode throughput and median draft acceptance over three fresh processes with `--no-vision --eval`. Overall figures use the per-run `EVAL SUMMARY`, which accounts for each task's generated token count and decode time.
 
-![Real-World Workload Throughput & Speculative Decoding Profile](03_speed_workloads_and_speculative.png)
+| Task | Qwen4 greedy | Qwen4 sampled | Cyber-Frost greedy | Cyber-Frost sampled |
+| :--- | ---: | ---: | ---: | ---: |
+| Factual QA | 199.9 tok/s (61.1%) | 221.8 tok/s (83.3%) | 259.4 tok/s (100.0%) | 257.6 tok/s (100.0%) |
+| Multi-step math | 279.4 tok/s (89.6%) | 265.1 tok/s (85.3%) | 296.4 tok/s (98.3%) | 260.8 tok/s (83.1%) |
+| Python code | 251.2 tok/s (75.9%) | 248.0 tok/s (75.1%) | 248.1 tok/s (75.0%) | 247.5 tok/s (75.4%) |
+| XML tool call | 308.8 tok/s (100.0%) | 304.2 tok/s (100.0%) | 306.9 tok/s (100.0%) | 303.1 tok/s (100.0%) |
+| Algebra (low effort) | 298.4 tok/s (94.6%) | 274.6 tok/s (84.8%) | 293.7 tok/s (94.8%) | 295.2 tok/s (93.8%) |
+| **Overall** | 267.5 tok/s (83.4%) | 261.2 tok/s (81.3%) | 273.3 tok/s (86.3%) | 272.2 tok/s (86.4%) |
 
-### 3.1 Live 5-Task `--eval` Throughput & Acceptance Rate (`C=1` Interactive)
+Cyber-Frost ranged from 264.1 to 273.5 tok/s greedy and 199.7 to 273.1 tok/s sampled. The lower sampled run includes slower math and Python responses. All three runs are included.
 
-Measured via `./build/qwen4_server --load-weights --model-dir <model> --no-vision --eval [--greedy]` with default adaptive `QWEN4_MTP_TARGET_K=auto` and Case-1 recovery (`1.00 / 15.92 GiB` VRAM free):
+### 3.2 Step cost at 320K
 
-| Workload (`--eval`) | Qwen4 Greedy | Qwen4 Stoch | Cyber-Frost Greedy | Cyber-Frost Stoch |
-| :--- | :---: | :---: | :---: | :---: |
-| **1. Factual QA (Engram)** (`off`) | `151.0 tok/s` (`46.9%`) | **`220.8 tok/s` (`83.3%`)** | `147.1 tok/s` (`42.9%`) | `146.7 tok/s` (`42.9%`) |
-| **2. Multi-Step Math** (`off`) | `212.5 tok/s` (`65.4%`) | `222.3 tok/s` (`75.7%`) | `229.4 tok/s` (`77.4%`) | **`249.6 tok/s` (`85.7%`)** |
-| **3. Python Code Generation** (`off`) | **`222.0 tok/s` (`70.2%`)** | `210.1 tok/s` (`70.0%`) | `213.8 tok/s` (`71.6%`) | `215.0 tok/s` (`71.7%`) |
-| **4. Tool Calling (XML format)** (`off`) | **`264.7 tok/s` (`84.4%`)** | `259.9 tok/s` (`84.4%`) | `253.2 tok/s` (`84.4%`) | `259.8 tok/s` (`84.4%`) |
-| **5. Thinking Mode** (`effort=low`) | `225.5 tok/s` (`71.6%`) | `224.7 tok/s` (`69.6%`) | `231.9 tok/s` (`71.0%`) | **`238.5 tok/s` (`76.0%`)** |
-| **Overall `--eval` Summary (Default `auto`)** | **`217.6 tok/s` (`69.2%`)** | **`219.7 tok/s` (`71.9%`)** | **`221.6 tok/s` (`72.1%`)** | **`227.9 tok/s` (`75.1%`)** |
+At position 327,675, raw decode took **8.01 ms** and a four-row verification batch took **8.94 ms**. The benchmark estimates **11.66 ms** for three drafts plus verification from the unrounded component times. At a constant conditional acceptance rate $a$, expected tokens per step are $1+a+a^2+a^3$. The live engine varies the draft depth and incurs additional costs such as sampling and rejection handling.
 
-### 3.2 Decode Step Latency Anatomy (`@ 320K Context`, `pos=327,675`)
+## 4. Memory and verification
 
-| Operation | Measured Latency | Ratio / Throughput |
-| :--- | :---: | :--- |
-| **`M=1` Raw Decode** (40L HIP Graph) | `8.15 ms` | `122.7 tok/s` baseline |
-| **MTP Draft Layer** (`1× mtp.layers.0` + head) | `0.91 ms` | `0.11x` of `M=1` |
-| **`M=4` Verify Batch** (40L HIP Graph + head) | `9.12 ms` | **`1.12x` of `M=1`** for verifying 4 tokens |
-| **`K=3` Full Speculative Step** (Draft 3 + Verify 4) | `11.86 ms` | `213.6 tok/s @ 70%` · `249.0 tok/s @ 80%` · `337.4 tok/s @ 100%` |
+![Measured VRAM, projected FP16 use, server footprint and numerical checks](04_memory_scaling_and_specs.png)
 
-Expected tokens per `K=3` step follow $E[\text{tok}] = 1 + \alpha + \alpha^2 + \alpha^3$, matching the live `--eval` points along the `~10.38 ms/step` (`4K`) to `11.86 ms/step` (`320K`) theoretical curves.
+### 4.1 Text-only VRAM after model load
 
----
+The ten main attention layers and the MTP layer each store two KV heads with 256 elements for each key and value. INT4 uses 18 bytes per group of 32 elements, or 6,336 bytes per token across all eleven layers. The QSA index adds 396 bytes per token. The FP16 projection replaces just the KV payload with 22,528 bytes per token and keeps the QSA index and other allocations unchanged.
 
-## 4. Single-GPU 16 GB Memory Scaling & Lossless Verification
-
-![Single-GPU 16 GB Memory Scaling & System Verification](04_memory_scaling_and_specs.png)
-
-### 4.1 Measured VRAM Scaling vs. Standard FP16 KV Cache
-
-`O(1)` DeltaNet state across 30 linear-attention layers stays `~61 MiB` regardless of context length. The `11` full-attention layers (`10` main + `1` MTP, `2` KV heads, `head_dim=256`) require `6,688 B/tok` with group-32 INT4 KV + Int8 QSA indexer vs. `22,528 B/tok` for standard FP16 KV:
-
-| Context Window | Measured Total VRAM Used | Measured Free VRAM | Standard FP16 KV Projection |
+| Context | Measured used | Measured free | Projected with FP16 KV |
 | ---: | ---: | ---: | ---: |
-| `4,096` (`4K`) | `12.88 GiB` | `3.04 GiB` | `12.93 GiB` |
-| `16,384` (`16K`) | `12.99 GiB` | `2.93 GiB` | `13.19 GiB` |
-| `32,768` (`32K`) | `13.08 GiB` | `2.84 GiB` | `13.52 GiB` |
-| `65,536` (`64K`) | `13.29 GiB` | `2.63 GiB` | `14.19 GiB` |
-| `131,072` (`128K`) | `13.69 GiB` | `2.23 GiB` | `15.53 GiB` |
-| `262,144` (`256K`) | `14.51 GiB` | `1.41 GiB` | **`18.22 GiB` (OOM)** |
-| `327,680` (`320K`) | **`14.92 GiB`** | **`1.00 GiB`** | **`19.73 GiB` (`+3.81 GiB` OOM)** |
+| 4,096 | 12.72 GiB | 3.20 GiB | 12.78 GiB |
+| 16,384 | 12.83 GiB | 3.09 GiB | 13.08 GiB |
+| 32,768 | 12.92 GiB | 3.00 GiB | 13.41 GiB |
+| 65,536 | 13.12 GiB | 2.80 GiB | 14.11 GiB |
+| 131,072 | 13.53 GiB | 2.39 GiB | 15.51 GiB |
+| 262,144 | 14.35 GiB | 1.57 GiB | 18.30 GiB |
+| 327,680 | 14.75 GiB | 1.17 GiB | 19.69 GiB |
 
-### 4.2 Full `320K` + RealViT Memory Budget (`15.92 GiB` VRAM + Host/NVMe)
+### 4.2 Vision-enabled server
 
-- **GPU VRAM (`15.92 GiB` total):** `12.26 GiB` (`40L EXL3 + lm_head + 12/07 MTP`) + `2.42 GiB` (`320K INT4 KV + QSA + Scratch`) + `0.24 GiB` (`OS / HIP Runtime`) + **`1.00 GiB` free headroom**.
-- **Host RAM / NVMe Tiering:** `38.15 GiB` (`40.96 GB`) NVMe Engram backed by `8 GiB` S3-FIFO RAM cache + `0.95 GiB` mapped pinned `embed_tokens` + `0.83 GiB` pinned BF16 RealViT (`58.52 MiB` transient VRAM during layer streaming vs. `851.77 MiB` whole-tower).
+After the HTTP sweep, `/health` reported **1.05 GiB free out of 15.92 GiB**. The allocated 320K window accounts for 1.93 GiB of INT4 KV and 0.12 GiB of QSA index storage. Weights, scratch space, runtime and other allocations account for the remaining 12.82 GiB of used memory.
 
-### 4.3 Numerical Parity & Test Verification (`Commit 266042b`)
+The 0.83 GiB vision tower resides in pinned host RAM. Streaming a layer uses 58.52 MiB of temporary VRAM. The 38.15 GiB Engram table on NVMe uses an 8 GiB S3-FIFO host cache.
 
-- **Stochastic Speculative Verification:** `[DEVMETA_SPEC] parity=OK | stoch_max_tv=0.0116 (< 0.025)`
-- **Exact Dynamic QSA Top-512 Union Parity:** `[QSA_M4_PER_TOK] max_rel_l2=2.652e-04 | min_cos=1.0000000`
-- **Batched WMMA + FlashAttention-2 INT4 Prefill Parity:** `[PREFILL_GRAPH] parity=EXACT | [PREFIX_CACHE] parity=EXACT | [QSA_WMMA_IDX] 0.415 ms/layer`
-- **Layer-Streamed RealViT Parity:** `[VIT_STREAMING] max_abs=0.000000 | cos=1.0000000`
-- **End-to-End Suites:** `10/10` C++ suites (`test_exl3_parity`, `test_phase2_ops`, `test_phase3_engine`, `test_phase4_wmma_mtp`, `bench_gfx1201`, `test_tokenizer_and_loader`, `test_api_core_components`, `test_api_cache_perf`, `test_api_compatibility`, `test_vision_multimodal`) + live `320K + Vision` HTTP `/v1/completions` (`HTTP 200`, `1.00 / 15.92 GiB` free) **PASS**.
+### 4.3 Verification for `2ccdff6`
+
+All nine C++ test suites passed. The `bench_gfx1201` microbenchmark also ran successfully.
+
+- Partial speculative commits matched the reference FP32 recurrence and convolution, PLE and QSA histories at all 24 tested rejection points and alignments.
+- The 16-row and 32-row expert tile paths matched bit for bit. Batched Engram gathers of 4 and 129 rows matched individual gathers.
+- The stochastic verification test measured a maximum total variation distance of 0.0116. QSA Top-512 selection had a maximum relative L2 error of 2.652e-04.
+- Streaming the real checkpoint's vision tower matched whole-tower output exactly at 256 × 256 and 1024 × 768.
 
 ---
 
 ## 5. Frontier Quality Benchmarks & Test-Time Compute Scaling
 
 ![Frontier Quality Benchmarks & Test-Time Compute Scaling](05_quality_frontier_efforts.png)
+
+Sections 5 and 6 preserve the quality and quantization results published with `266042b`. These suites were not rerun for `2ccdff6`.
 
 Evaluated on **Qwen4-35B-A3B-EXL3-16GB (`550992c508`)** with the exact dynamic QSA Indexer (`--ctx 65536` for `xhigh`) and official Qwen4 sampling parameters:
 - **`off`:** `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5` (`max_tokens=2048`)
@@ -152,9 +151,9 @@ Evaluated on **Qwen4-35B-A3B-EXL3-16GB (`550992c508`)** with the exact dynamic Q
 
 | Suite (`xhigh`, `32K` budget) | Overall Score | Non-Truncated Accuracy | Truncated | Avg Think Tokens | Avg Total Tokens |
 | :--- | :---: | :---: | :---: | ---: | ---: |
-| **AIME 2025 (`30`)** | `27/30` (`90.0%`) | **`27/28` (`96.4%`)** | `2` | `7,774` | `8,501` (`~46s` @ `185 tok/s`) |
-| **GPQA Diamond (`50`)** | `43/50` (`86.0%`) | **`43/48` (`89.6%`)** | `2` | `3,499` | `3,871` (`~21s` @ `185 tok/s`) |
-| **LiveCodeBench v6 (`30`)** | `19/30` (`63.3%`) | **`19/25` (`76.0%`)** | `5` | `10,960` | `11,421` (`~62s` @ `185 tok/s`) |
+| **AIME 2025 (`30`)** | `27/30` (`90.0%`) | **`27/28` (`96.4%`)** | `2` | `7,774` | `8,501` |
+| **GPQA Diamond (`50`)** | `43/50` (`86.0%`) | **`43/48` (`89.6%`)** | `2` | `3,499` | `3,871` |
+| **LiveCodeBench v6 (`30`)** | `19/30` (`63.3%`) | **`19/25` (`76.0%`)** | `5` | `10,960` | `11,421` |
 
 ---
 
@@ -203,20 +202,40 @@ Evaluated on **Qwen4-35B-A3B-EXL3-16GB (`550992c508`)** with the exact dynamic Q
 
 ---
 
-## Reproducing Benchmarks & Regenerating Charts
+## Reproducing measurements and charts
+
+Set `MODEL_DIR` to the local checkpoint directory. The context and HTTP sweeps use Qwen4. Repeat the live evaluation with Cyber-Frost for its comparison columns.
 
 ```bash
-# 1. Context-length decode & VRAM sweep (repeat for 4096..327680)
-./build/qwen4_server --load-weights --model-dir /path/to/Qwen4-35B-A3B-EXL3-16GB --no-vision --benchmark --ctx 327680
+for ctx in 4096 16384 32768 65536 131072 262144 327680; do
+    ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --benchmark --ctx "$ctx"
+done
 
-# 2. Live 5-task speculative decode benchmark (official sampling / greedy)
-./build/qwen4_server --load-weights --model-dir /path/to/Qwen4-35B-A3B-EXL3-16GB --no-vision --eval
-./build/qwen4_server --load-weights --model-dir /path/to/Qwen4-35B-A3B-EXL3-16GB --no-vision --eval --greedy
+for run in 1 2 3; do
+    ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --eval --ctx 327680 --greedy
+    ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --eval --ctx 327680
+done
 
-# 3. 50-task reasoning effort & frontier competition evaluations (against running server)
+# Start a fresh server for the cache sweep.
+./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --ctx 327680 --host 127.0.0.1 --port 8080
+```
+
+In another terminal, run the cache sweep and read the server's final memory counters.
+
+```bash
+python3 scripts/bench_prefix_cache.py --port 8080
+curl -fsS http://127.0.0.1:8080/health
+```
+
+The plotting command uses the checked-in measurements and runs independently of the server. To chart a new run, update `benchmarks/inference.json` with the sweep results, the five `STATS` lines per evaluation in task order and the corresponding `EVAL SUMMARY` figures.
+
+```bash
+uv run --with matplotlib --with pillow python3 scripts/plot_benchmarks.py
+```
+
+The historical quality suites have separate runners for a server with the relevant evaluation datasets available.
+
+```bash
 python3 scripts/eval_thinking_efforts.py --host 127.0.0.1 --port 8080 --efforts off,low,high,xhigh
 python3 scripts/eval_competition_suites.py --host 127.0.0.1 --port 8080 --suites aime25,gpqa,lcb --efforts off,low,high,xhigh
-
-# 4. Regenerate all 6 PNG cards in benchmarks/
-uv run --with matplotlib --with pillow python3 scripts/plot_benchmarks.py
 ```
