@@ -479,6 +479,8 @@ uint32_t TieredEngramStore::allocate_slot_s3fifo(uint64_t key) {
             evict_small();
         }
     }
+    // The last small-queue pass may have promoted its only unpinned entry.
+    if (free_slots_.empty()) evict_main();
     uint32_t slot = free_slots_.back();
     free_slots_.pop_back();
     slot_key_[slot] = key;
@@ -704,29 +706,27 @@ void TieredEngramStore::gather_batch_to_host_impl(
     const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
     int M, __half* dst_fp16)
 {
-    if (M <= 0) return;
-    if (M > kMaxBatchM) M = kMaxBatchM;
-    populate_batch_slots(tok_m2, tok_m1, tok_cur, M, /*count_in_stats=*/true, /*record_ptrs=*/true);
-
-    for (int m = 0; m < M; ++m) {
-        const uint16_t* const* ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
-        const int cnt_m = scratch_counts_[static_cast<size_t>(m)];
-        if (cfg_.qwen4_concat_mode) {
-            concat_heads_avx2_f16c(ptrs_m, cnt_m,
-                                   dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
-        } else {
-            sum_rows_avx2_f16c(ptrs_m, cnt_m,
-                               dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim);
+    M = std::min(M, kMaxBatchM);
+    // A batch pins every referenced page until its reads and gathers finish.
+    // Bound each epoch by the worst-case distinct page count even for tiny
+    // caches. Keep a single contiguous host output and one DMA for all rows.
+    const int limit = static_cast<int>(std::min<size_t>(kMaxBatchM, cache_capacity_rows_ / kMaxHeads));
+    for (int start = 0; start < M; start += limit) {
+        const int count = std::min(M - start, limit);
+        const bool gather = dst_fp16 != nullptr;
+        populate_batch_slots(tok_m2 + start, tok_m1 + start, tok_cur + start, count,
+                             /*count_in_stats=*/gather, /*record_ptrs=*/gather);
+        if (!gather) continue;
+        for (int m = 0; m < count; ++m) {
+            const uint16_t* const* ptrs = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+            __half* out = dst_fp16 + static_cast<size_t>(start + m) * cfg_.embed_dim;
+            if (cfg_.qwen4_concat_mode) {
+                concat_heads_avx2_f16c(ptrs, scratch_counts_[m], out);
+            } else {
+                sum_rows_avx2_f16c(ptrs, scratch_counts_[m], out);
+            }
         }
     }
-}
-
-void TieredEngramStore::prewarm_batch_to_cache(
-    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur, int M)
-{
-    if (M <= 0) return;
-    if (M > kMaxBatchM) M = kMaxBatchM;
-    populate_batch_slots(tok_m2, tok_m1, tok_cur, M, /*count_in_stats=*/false, /*record_ptrs=*/false);
 }
 
 void TieredEngramStore::gather_batch_to_host(
@@ -833,6 +833,7 @@ void TieredEngramStore::prewarm_sequence(const int32_t* tokens, size_t len, bool
 
     uint64_t rows[kMaxHeads];
     int cnt = 0;
+    size_t epoch_start = 0;
     for (size_t idx = 0; idx < len; ++idx) {
         int32_t t2 = (idx >= 2) ? tokens[idx - 2] : cfg_.eos_token_id;
         int32_t t1 = (idx >= 1) ? tokens[idx - 1] : cfg_.eos_token_id;
@@ -857,8 +858,9 @@ void TieredEngramStore::prewarm_sequence(const int32_t* tokens, size_t len, bool
                 }
             }
         }
-        // Flush in chunks of 2048 pages so `slot_epoch_` never pins more than a tiny fraction of S3-FIFO
-        if (reqs.size() >= 2048) {
+        // Cache hits also pin pages, even when no I/O has been queued.
+        if (reqs.size() >= 2048 || idx + 1 - epoch_start >= cache_capacity_rows_ / kMaxHeads) {
+            epoch_start = idx + 1;
             auto t_a = std::chrono::steady_clock::now();
             reader_.read_batch(reqs.data(), static_cast<int>(reqs.size()));
             auto t_b = std::chrono::steady_clock::now();
@@ -967,7 +969,7 @@ void TieredEngramStore::worker_loop() {
         }
 
         if (prewarm_only) {
-            prewarm_batch_to_cache(t2.data(), t1.data(), t0.data(), M);
+            gather_batch_to_host_impl(t2.data(), t1.data(), t0.data(), M, nullptr);
         } else {
             gather_batch_to_host_impl(t2.data(), t1.data(), t0.data(), M, pinned_out_);
 

@@ -11,6 +11,7 @@
 #include "kernels/moe_grouped.hpp"
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
+#include "kernels/speculative_state.hpp"
 #include "loader/safetensors.hpp"
 
 #include <cstdint>
@@ -245,7 +246,7 @@ private:
                          int max_k,
                          int32_t eos_id,
                          int32_t im_end_id,
-                         bool allow_bigram,
+                         int min_match,
                          int32_t* out_drafts) const;
     void update_ngram_draft_table(const std::vector<int32_t>& full_seq, size_t gen_start_idx);
 
@@ -377,7 +378,7 @@ private:
     int mtp_rope_shift_ = 0;                 // 0 or 1: RoPE pos offset for mtp.layers.0
     int mtp_draft_target_k_ = 2;             // tuned 1..3 neural draft steps when adaptive is off
     bool mtp_adaptive_k_ = true;             // confidence-gated adaptive K (1..3)
-    bool mtp_case1_recovery_ = true;         // speculative recovery on Case 1 flush after rejection
+    bool mtp_case1_recovery_ = true;         // commit accepted rows without replay after rejection
     int32_t* d_mtp_draft_toks_ = nullptr;    // [3] device buffer for fused chained draft tokens
     const __half* mtp_pre_fc_norm_emb_ = nullptr;
     const __half* mtp_pre_fc_norm_hid_ = nullptr;
@@ -399,7 +400,7 @@ private:
     Exl3LinearGpu lm_head_{};
     FinalHyperConnMixerGpu final_hc_mixer_{};
 
-    // Runtime state & activations (sized for kMaxPrefillM = 256, zero malloc per token)
+    // Runtime state & activations (sized for kMaxPrefillM = 512, zero malloc per token)
     __half* d_streams_ = nullptr;       // [kMaxPrefillM, 4, 2048]
     __half* d_hc_normed_ = nullptr;     // [kMaxPrefillM, 8192]
     __half* d_hc_mid_ = nullptr;        // [kMaxPrefillM, 256]
@@ -436,6 +437,7 @@ private:
     // Contiguous GPU recurrent state slab (~61.5 MiB) + GPU D2D speculative rollback slab (~61.5 MiB)
     uint8_t* d_sublayer_arena_ = nullptr;
     uint8_t* d_recurrent_slab_ = nullptr;
+    VerifyLayer* d_verify_layers_ = nullptr;
     uint8_t* d_recurrent_backup_ = nullptr;
     size_t recurrent_slab_bytes_ = 0;
     size_t recurrent_main_bytes_ = 0;  // bytes before d_mtp_idx_k_tail_ (untouched by MTP draft!)

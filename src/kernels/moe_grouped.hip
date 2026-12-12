@@ -3,6 +3,8 @@
 #include "kernels/exl3_codebook.cuh"
 #include "core/hip_utils.hpp"
 
+#include <algorithm>
+#include <type_traits>
 #include <cfloat>
 #include <cstdint>
 #include <stdexcept>
@@ -2299,11 +2301,11 @@ void moe_prefill_build_tiles_kernel(
     int32_t* __restrict__ out_num_tiles,          // [1]
     int32_t* __restrict__ sorted_tok_slot,        // [M * 8]
     int32_t* __restrict__ inv_pos,                // [M * 8]
-    int total_assign)
+    int total_assign, int tile_rows)
 {
     const int tid = threadIdx.x;                  // 0..255
     const int cnt = expert_counts[tid];
-    const int n_tiles = (cnt + 15) >> 4;
+    const int n_tiles = (cnt + tile_rows - 1) / tile_rows;
 
     __shared__ int s_row_off[256];
     __shared__ int s_tile_off[256];
@@ -2330,8 +2332,8 @@ void moe_prefill_build_tiles_kernel(
         *out_num_tiles = s_tile_off[255];
     }
     for (int t = 0; t < n_tiles; ++t) {
-        const int off = t * 16;
-        tiles[tile_start + t] = {tid, row_start + off, min(16, cnt - off), 0};
+        const int off = t * tile_rows;
+        tiles[tile_start + t] = {tid, row_start + off, min(tile_rows, cnt - off), 0};
     }
     __syncthreads();
 
@@ -2393,10 +2395,11 @@ void moe_prefill_gather_wht_gu_kernel(
     }
 }
 
-// Unified 16x64 Expert-Grouped Native gfx1201 WMMA Kernel (4 Wave32s, 1x4 grid of 16x16 WMMA tiles)
-template <int BITS, bool IS_GATE_UP>
+// Each wave reuses its decoded weights across one or two 16-row fragments.
+// K is 2048 (gate/up) or 512 (down), always a whole number of 32-column steps.
+template <int BITS, bool IS_GATE_UP, int ROWS>
 __global__ __launch_bounds__(128)
-void moe_grouped_wmma_16x64_kernel(
+void moe_grouped_wmma_kernel(
     const MoeExpertTile* __restrict__ tiles,
     const int32_t* __restrict__ d_num_tiles,
     const uint16_t* __restrict__ trellis_0,
@@ -2436,10 +2439,10 @@ void moe_grouped_wmma_16x64_kernel(
     const int nb_warp = (bn >> 4) + warp;
     const uint32_t* b_ptr = trellis_u32 + static_cast<size_t>(nb_warp) * kTileU32;
 
-    __shared__ uint32_t s_A[2][16][12];
+    __shared__ uint32_t s_A[2][ROWS][12];
     __shared__ uint32_t s_B[2][64][12];
 
-    moe_fp32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    moe_fp32x8 acc[ROWS / 16] = {};
 
     const int lane_lo = lane & 15;
     const int lane_hi = lane >> 4;
@@ -2454,99 +2457,64 @@ void moe_grouped_wmma_16x64_kernel(
         s_B[slot][col_off + 8][r_pair + 4] = *reinterpret_cast<const uint32_t*>(&f11);
     };
 
-    if ((tiles_k & 1) == 0) {
-        const int a_row = tid >> 3;
-        const int a_sub = (tid >> 2) & 1;
-        const int a_u2  = (tid & 3) << 1;
-        const bool a_valid = (a_row < cnt);
+    const int a_row = tid / (128 / ROWS);
+    const int a_sub = (tid / (64 / ROWS)) & 1;
+    const bool a_valid = (a_row < cnt);
 
-        TrellisRaw<BITS> raw_cur0 = load_trellis_raw<BITS>(b_ptr, lane);
-        TrellisRaw<BITS> raw_cur1 = load_trellis_raw<BITS>(b_ptr + k_stride_u32, lane);
-        b_ptr += 2 * k_stride_u32;
-
-        for (int kb = 0; kb < tiles_k; kb += 2) {
-            TrellisRaw<BITS> raw_nxt0, raw_nxt1;
-            if (kb + 2 < tiles_k) {
-                raw_nxt0 = load_trellis_raw<BITS>(b_ptr, lane);
-                raw_nxt1 = load_trellis_raw<BITS>(b_ptr + k_stride_u32, lane);
-                b_ptr += 2 * k_stride_u32;
-            }
-
-            const int k_base = (kb << 4) + (a_sub << 4) + (a_u2 << 1);
-            if (a_valid) {
-                const uint2 v = *reinterpret_cast<const uint2*>(
-                    x_rot + static_cast<size_t>(start_row + a_row) * K + k_base);
-                s_A[a_sub][a_row][a_u2 + 0] = v.x;
-                s_A[a_sub][a_row][a_u2 + 1] = v.y;
-            } else {
-                s_A[a_sub][a_row][a_u2 + 0] = 0u;
-                s_A[a_sub][a_row][a_u2 + 1] = 0u;
-            }
-
-            {
-                __half2 f00, f01, f10, f11;
-                decode_trellis_raw<BITS>(raw_cur0, lane, f00, f01, f10, f11);
-                store_b(0, f00, f01, f10, f11);
-            }
-            {
-                __half2 f00, f01, f10, f11;
-                decode_trellis_raw<BITS>(raw_cur1, lane, f00, f01, f10, f11);
-                store_b(1, f00, f01, f10, f11);
-            }
-            raw_cur0 = raw_nxt0;
-            raw_cur1 = raw_nxt1;
-            moe_lds_barrier();
-
-            #pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                const uint4 av = *reinterpret_cast<const uint4*>(&s_A[s][lane_lo][lane_hi * 4]);
-                const uint4 bv = *reinterpret_cast<const uint4*>(&s_B[s][n_col  ][lane_hi * 4]);
-                const moe_fp16x8 a_frag = *reinterpret_cast<const moe_fp16x8*>(&av);
-                const moe_fp16x8 b_frag = *reinterpret_cast<const moe_fp16x8*>(&bv);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
-            }
-            moe_lds_barrier();
+    TrellisRaw<BITS> raw_cur0 = load_trellis_raw<BITS>(b_ptr, lane);
+    TrellisRaw<BITS> raw_cur1 = load_trellis_raw<BITS>(b_ptr + k_stride_u32, lane);
+    b_ptr += 2 * k_stride_u32;
+    for (int kb = 0; kb < tiles_k; kb += 2) {
+        TrellisRaw<BITS> raw_nxt0{}, raw_nxt1{};
+        if (kb + 2 < tiles_k) {
+            raw_nxt0 = load_trellis_raw<BITS>(b_ptr, lane);
+            raw_nxt1 = load_trellis_raw<BITS>(b_ptr + k_stride_u32, lane);
+            b_ptr += 2 * k_stride_u32;
         }
-    } else {
-        const int a_row = tid >> 3;
-        const int a_u32 = tid & 7;
-        const bool a_valid = (a_row < cnt);
-
-        TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(b_ptr, lane);
-        b_ptr += k_stride_u32;
-
-        for (int kb = 0; kb < tiles_k; ++kb) {
-            TrellisRaw<BITS> raw_nxt;
-            if (kb + 1 < tiles_k) {
-                raw_nxt = load_trellis_raw<BITS>(b_ptr, lane);
-                b_ptr += k_stride_u32;
-            }
-            const int k_base = kb << 4;
-            s_A[0][a_row][a_u32] = a_valid
-                ? reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(start_row + a_row) * K + k_base)[a_u32]
-                : 0u;
+        using Pack = std::conditional_t<ROWS == 16, uint2, uint4>;
+        constexpr int elems = sizeof(Pack) / sizeof(__half);
+        const int offset = (tid % (64 / ROWS)) * elems;
+        const int k_base = (kb << 4) + (a_sub << 4) + offset;
+        Pack v{};
+        if (a_valid) {
+            v = *reinterpret_cast<const Pack*>(x_rot + static_cast<size_t>(start_row + a_row) * K + k_base);
+        }
+        *reinterpret_cast<Pack*>(&s_A[a_sub][a_row][offset / 2]) = v;
+        {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
-            raw_cur = raw_nxt;
+            decode_trellis_raw<BITS>(raw_cur0, lane, f00, f01, f10, f11);
             store_b(0, f00, f01, f10, f11);
-            moe_lds_barrier();
-
-            const uint4 av = *reinterpret_cast<const uint4*>(&s_A[0][lane_lo][lane_hi * 4]);
-            const uint4 bv = *reinterpret_cast<const uint4*>(&s_B[0][n_col  ][lane_hi * 4]);
-            const moe_fp16x8 a_frag = *reinterpret_cast<const moe_fp16x8*>(&av);
-            const moe_fp16x8 b_frag = *reinterpret_cast<const moe_fp16x8*>(&bv);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
-            moe_lds_barrier();
         }
+        {
+            __half2 f00, f01, f10, f11;
+            decode_trellis_raw<BITS>(raw_cur1, lane, f00, f01, f10, f11);
+            store_b(1, f00, f01, f10, f11);
+        }
+        raw_cur0 = raw_nxt0;
+        raw_cur1 = raw_nxt1;
+        moe_lds_barrier();
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const uint4 bv = *reinterpret_cast<const uint4*>(&s_B[s][n_col][lane_hi * 4]);
+            const moe_fp16x8 b_frag = *reinterpret_cast<const moe_fp16x8*>(&bv);
+            #pragma unroll
+            for (int r = 0; r < ROWS / 16; ++r) {
+                const uint4 av = *reinterpret_cast<const uint4*>(&s_A[s][r * 16 + lane_lo][lane_hi * 4]);
+                const moe_fp16x8 a_frag = *reinterpret_cast<const moe_fp16x8*>(&av);
+                acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc[r]);
+            }
+        }
+        moe_lds_barrier();
     }
-
     const int out_n = bn + warp * 16 + lane_lo;
-    const int out_m_base = lane_hi * 8;
     #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int r = out_m_base + e;
-        if (r < cnt) {
-            y_rot[static_cast<size_t>(start_row + r) * N + out_n] = __float2half_rn(acc[e]);
+    for (int i = 0; i < ROWS / 16; ++i) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int r = i * 16 + lane_hi * 8 + e;
+            if (r < cnt) {
+                y_rot[static_cast<size_t>(start_row + r) * N + out_n] = __float2half_rn(acc[i][e]);
+            }
         }
     }
 }
@@ -2819,6 +2787,7 @@ void moe_prefill_wmma_exl3(
     }
 
     const int total_assign = M * 8;
+    const int tile_rows = M >= 256 ? 32 : 16;
 
     // 1. Batched Router GEMM + Shared Gate + Top-8 Softmax + LDS Expert Grouping
     if (M >= 16 && (layer.K & 15) == 0 && (layer.num_experts & 15) == 0) {
@@ -2838,7 +2807,7 @@ void moe_prefill_wmma_exl3(
 
     moe_prefill_build_tiles_kernel<<<dim3(1), dim3(256), 0, stream>>>(
         scratch.expert_counts, scratch.topk_ids, scratch.tiles, scratch.num_tiles,
-        scratch.sorted_tok_slot, scratch.inv_pos, total_assign);
+        scratch.sorted_tok_slot, scratch.inv_pos, total_assign, tile_rows);
 
     // 2. Shared Expert (6 bpw) via Native gfx1201 WMMA
     Exl3LinearGpu sh_gate{layer.shared_gate_trellis, layer.shared_gate_suh, layer.shared_gate_svh, layer.K, layer.I, 6};
@@ -2860,43 +2829,38 @@ void moe_prefill_wmma_exl3(
         d_x, scratch.sorted_tok_slot, scratch.topk_ids,
         layer.gate_suh, layer.up_suh, sorted_gate_in, sorted_up_in);
 
-    const dim3 gu_grid(layer.I >> 6, MoePrefillScratch::kMaxTiles, 2);
-    if (layer.gate_bpw == 2) {
-        moe_grouped_wmma_16x64_kernel<2, true><<<gu_grid, dim3(128), 0, stream>>>(
-            scratch.tiles, scratch.num_tiles, layer.gate_trellis, layer.up_trellis,
-            sorted_gate_in, sorted_up_in, scratch.sorted_gate_out, scratch.sorted_up_out, layer.K, layer.I);
-    } else if (layer.gate_bpw == 3) {
-        moe_grouped_wmma_16x64_kernel<3, true><<<gu_grid, dim3(128), 0, stream>>>(
-            scratch.tiles, scratch.num_tiles, layer.gate_trellis, layer.up_trellis,
-            sorted_gate_in, sorted_up_in, scratch.sorted_gate_out, scratch.sorted_up_out, layer.K, layer.I);
-    } else {
-        moe_grouped_wmma_16x64_kernel<4, true><<<gu_grid, dim3(128), 0, stream>>>(
-            scratch.tiles, scratch.num_tiles, layer.gate_trellis, layer.up_trellis,
-            sorted_gate_in, sorted_up_in, scratch.sorted_gate_out, scratch.sorted_up_out, layer.K, layer.I);
-    }
-
-    // Alias dead sorted_buf_b for sorted_inter_rot [M*8, 512], and sorted_buf_a for sorted_down_rot [M*8, 2048]
+    // Each active expert costs one assignment for its first tile and
+    // tile_rows more for each subsequent tile, regardless of routing skew.
+    const int active_experts = std::min(total_assign, layer.num_experts);
+    const int max_tiles = active_experts + (total_assign - active_experts) / tile_rows;
+    // Reuse the gate/up input buffers once their projections are complete.
+    __half* sorted_down_rot = scratch.sorted_buf_a;
     __half* sorted_inter_rot = scratch.sorted_buf_b;
-    __half* sorted_down_rot  = scratch.sorted_buf_a;
+    auto launch = [&]<int Rows, bool GateUp>(int bpw) {
+        const int k = GateUp ? layer.K : layer.I;
+        const int n = GateUp ? layer.I : layer.K;
+        const dim3 grid(n / 64, max_tiles, GateUp ? 2 : 1);
+        auto project = [&]<int Bits>() {
+            moe_grouped_wmma_kernel<Bits, GateUp, Rows><<<grid, 128, 0, stream>>>(
+                scratch.tiles, scratch.num_tiles,
+                GateUp ? layer.gate_trellis : layer.down_trellis, GateUp ? layer.up_trellis : nullptr,
+                GateUp ? sorted_gate_in : sorted_inter_rot, GateUp ? sorted_up_in : nullptr,
+                GateUp ? scratch.sorted_gate_out : sorted_down_rot, GateUp ? scratch.sorted_up_out : nullptr,
+                k, n);
+        };
+        if (bpw == 2) project.template operator()<2>();
+        else if (bpw == 3) project.template operator()<3>();
+        else project.template operator()<4>();
+    };
+    if (tile_rows == 32) launch.template operator()<32, true>(layer.gate_bpw);
+    else launch.template operator()<16, true>(layer.gate_bpw);
 
     moe_prefill_silu_wht_inter_kernel<<<dim3(total_assign), dim3(128), 0, stream>>>(
         scratch.sorted_gate_out, scratch.sorted_up_out, scratch.sorted_tok_slot, scratch.topk_ids,
         layer.gate_svh, layer.up_svh, layer.down_suh, sorted_inter_rot);
 
-    const dim3 dn_grid(layer.K >> 6, MoePrefillScratch::kMaxTiles, 1);
-    if (layer.down_bpw == 4) {
-        moe_grouped_wmma_16x64_kernel<4, false><<<dn_grid, dim3(128), 0, stream>>>(
-            scratch.tiles, scratch.num_tiles, layer.down_trellis, nullptr,
-            sorted_inter_rot, nullptr, sorted_down_rot, nullptr, layer.I, layer.K);
-    } else if (layer.down_bpw == 3) {
-        moe_grouped_wmma_16x64_kernel<3, false><<<dn_grid, dim3(128), 0, stream>>>(
-            scratch.tiles, scratch.num_tiles, layer.down_trellis, nullptr,
-            sorted_inter_rot, nullptr, sorted_down_rot, nullptr, layer.I, layer.K);
-    } else {
-        moe_grouped_wmma_16x64_kernel<2, false><<<dn_grid, dim3(128), 0, stream>>>(
-            scratch.tiles, scratch.num_tiles, layer.down_trellis, nullptr,
-            sorted_inter_rot, nullptr, sorted_down_rot, nullptr, layer.I, layer.K);
-    }
+    if (tile_rows == 32) launch.template operator()<32, false>(layer.down_bpw);
+    else launch.template operator()<16, false>(layer.down_bpw);
 
     moe_prefill_final_reduce_wht_kernel<<<dim3(16, M), dim3(32), 0, stream>>>(
         sorted_down_rot, scratch.inv_pos, scratch.topk_ids, scratch.topk_weights,

@@ -260,6 +260,11 @@ int main(int argc, char** argv) {
         all_ok &= test_gemv_parity(1, 512, 512, bpw, false);
         all_ok &= test_gemv_parity(4, 512, 512, bpw, true);
     }
+    // Split-K reductions for the DeltaNet output and HC down projections.
+    for (int m : {3, 4}) {
+        all_ok &= test_gemv_parity(m, 4096, 2048, 6, true);
+        all_ok &= test_gemv_parity(m, 8192, 256, 8, true);
+    }
     // Exact Qwen4 MoE shapes
     all_ok &= test_gemv_parity(1, 2048, 512, 2, true);
     all_ok &= test_gemv_parity(1, 512, 2048, 4, true);

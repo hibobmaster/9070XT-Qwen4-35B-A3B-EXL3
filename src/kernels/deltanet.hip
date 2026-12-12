@@ -1,7 +1,9 @@
 #include "kernels/deltanet.hpp"
+#include "kernels/speculative_state.hpp"
 #include "core/hip_utils.hpp"
 
 #include <cmath>
+#include <stdexcept>
 
 namespace qwen4 {
 
@@ -483,7 +485,8 @@ void deltanet_recurrent_decode_batch_kernel(
     int num_k_heads,
     int num_v_heads,
     float rms_eps,
-    bool output_gate_sigmoid)
+    bool output_gate_sigmoid,
+    DeltaNetUpdate* __restrict__ updates)
 {
     const int hv = blockIdx.x;
     if (hv >= num_v_heads) return;
@@ -561,6 +564,17 @@ void deltanet_recurrent_decode_batch_kernel(
         const float vB = __half2float(qkv_m[4096 + hv * 128 + hw + 64]);
         const float dA = beta * (vA - alpha * predA);
         const float dB = beta * (vB - alpha * predB);
+
+        // Save the factors, not a 2 MiB state copy for every speculative row.
+        if (updates && m + 1 < M) {
+            auto& step = updates[m * num_v_heads + hv];
+            if (tid < 128) step.key[tid] = s_k[tid];
+            if (tid == 0) step.decay = alpha;
+            if (c == 0) {
+                step.delta[hw] = dA;
+                step.delta[hw + 64] = dB;
+            }
+        }
 
         rA0.x = fmaf(alpha, rA0.x, dA * k0.x); rA0.y = fmaf(alpha, rA0.y, dA * k0.y);
         rA0.z = fmaf(alpha, rA0.z, dA * k0.z); rA0.w = fmaf(alpha, rA0.w, dA * k0.w);
@@ -857,9 +871,13 @@ void deltanet_recurrent_decode_batch(
     hipStream_t stream,
     float* d_qk_norm_scratch,
     float* d_o_scratch,
-    float* d_ab_scratch)
+    float* d_ab_scratch,
+    DeltaNetUpdate* d_updates)
 {
     if (M <= 0) return;
+    if (d_updates && (M > 4 || cfg.num_v_heads != 32)) {
+        throw std::invalid_argument("DeltaNet verification log requires M <= 4 and 32 value heads");
+    }
     if (M > 4 && cfg.head_dim == 128 &&
         d_qk_norm_scratch != nullptr && d_o_scratch != nullptr && d_ab_scratch != nullptr) {
         float* d_q_norm = d_qk_norm_scratch;
@@ -883,7 +901,7 @@ void deltanet_recurrent_decode_batch(
 
     deltanet_recurrent_decode_batch_kernel<<<dim3(cfg.num_v_heads), dim3(1024), 0, stream>>>(
         d_qkv_conv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
-        d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid);
+        d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid, d_updates);
     HIP_CHECK(hipGetLastError());
 }
 

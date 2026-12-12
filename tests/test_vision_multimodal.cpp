@@ -988,11 +988,14 @@ bool test_mrope_and_synthetic_multimodal_engine() {
     auto res_abort = engine.generate_with_stats(prompt_ids, opts_abort, [&](int32_t) { ++tok_seen; });
     bool abort_ok = (res_abort.tokens.size() == 2 && tok_seen == 2);
 
-    // 3. Test WMMA batched prefill (>= 56 tokens) + TieredEngramStore with real 248056 token IDs
+    // 3. Use a real token ID with a synthetic table larger than the cache.
+    // The full prompt must be gathered safely across several eviction epochs.
+    constexpr int rows_per_head = 512;
+    constexpr int rows = 16 * rows_per_head;
     const std::string engram_tmp = "/tmp/test_vision_engram_tmp.bin";
     {
         std::ofstream ofs(engram_tmp, std::ios::binary | std::ios::trunc);
-        std::vector<uint16_t> zeros(512ULL * 128, 0x3C00u);
+        std::vector<uint16_t> zeros(rows * 128, 0x3C00u);
         ofs.write(reinterpret_cast<const char*>(zeros.data()),
                   static_cast<std::streamsize>(zeros.size() * sizeof(uint16_t)));
     }
@@ -1000,8 +1003,12 @@ bool test_mrope_and_synthetic_multimodal_engine() {
     ecfg.lru_cache_bytes = 256ULL * 128 * sizeof(uint16_t);
     ecfg.use_o_direct = false;
     ecfg.qwen4_concat_mode = true;
+    for (int h = 0; h < 16; ++h) {
+        ecfg.head_vocab_sizes[h] = rows_per_head;
+        ecfg.head_offsets[h] = h * rows_per_head;
+    }
     TieredEngramStore engram_store;
-    engram_store.init(engram_tmp, 512, ecfg);
+    engram_store.init(engram_tmp, rows, ecfg);
 
     Qwen4DecodeEngine wmma_eng;
     wmma_eng.init_synthetic_40layer(cfg, &engram_store);
@@ -1020,7 +1027,7 @@ bool test_mrope_and_synthetic_multimodal_engine() {
 
     // Verify Engram saw exact real prompt_ids (248056), identical to text-only run without visual_spans
     TieredEngramStore engram_plain;
-    engram_plain.init(engram_tmp, 512, ecfg);
+    engram_plain.init(engram_tmp, rows, ecfg);
     Qwen4DecodeEngine plain_eng;
     plain_eng.init_synthetic_40layer(cfg, &engram_plain);
 

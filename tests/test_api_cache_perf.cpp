@@ -81,25 +81,22 @@ bool test_engram_s3fifo_scan_resistance() {
     TieredEngramStore store;
     store.init(tmp_file, num_rows, cfg);
 
-    // 1. Verify M=4 batched gather parity vs M=1 sequential gather
-    const int32_t t2[4] = {10, 20, 30, 40};
-    const int32_t t1[4] = {20, 30, 40, 50};
-    const int32_t t0[4] = {30, 40, 50, 60};
-    std::vector<__half> batch_out(4 * D);
-    store.gather_batch_to_host(t2, t1, t0, 4, batch_out.data());
-
+    // Also exceed 1024 cache slots in one gather. Include a partial last
+    // chunk and ensure prewarming cannot pin the entire cache either.
     bool batch_ok = true;
     std::vector<__half> single_out(D);
-    for (int m = 0; m < 4; ++m) {
-        uint64_t rows[32];
-        int cnt = 0;
-        store.hash_ngrams(t2[m], t1[m], t0[m], rows, cnt);
-        store.gather_rows_to_host(rows, cnt, single_out.data());
-        for (int d = 0; d < D; ++d) {
-            uint16_t a, b;
-            std::memcpy(&a, &batch_out[m * D + d], 2);
-            std::memcpy(&b, &single_out[d], 2);
-            if (a != b) { batch_ok = false; break; }
+    for (int n : {4, 129}) {
+        std::vector<int32_t> ids(n + 2);
+        for (int j = 0; j < n + 2; ++j) ids[j] = 10 * (j + 1);
+        store.prewarm_sequence(ids.data(), ids.size());
+        std::vector<__half> batch_out(n * D);
+        store.gather_batch_to_host(ids.data(), ids.data() + 1, ids.data() + 2, n, batch_out.data());
+        for (int m = 0; m < n; ++m) {
+            uint64_t rows[32];
+            int cnt = 0;
+            store.hash_ngrams(ids[m], ids[m + 1], ids[m + 2], rows, cnt);
+            store.gather_rows_to_host(rows, cnt, single_out.data());
+            batch_ok &= std::memcmp(batch_out.data() + m * D, single_out.data(), D * sizeof(__half)) == 0;
         }
     }
 
@@ -132,7 +129,7 @@ bool test_engram_s3fifo_scan_resistance() {
     const double s3_hr = st.hit_rate();
     const bool hr_ok = (s3_hr > clock_hr + 5.0) && (s3_hr > 70.0);
 
-    std::printf("[ENGRAM_S3FIFO] batch_m4_parity=%s | Clock=%.1f%% -> S3-FIFO=%.1f%% (+%.1f pts, ghost_hits=%llu, promos=%llu) %s\n",
+    std::printf("[ENGRAM_S3FIFO] batch_m4_m129_parity=%s | Clock=%.1f%% -> S3-FIFO=%.1f%% (+%.1f pts, ghost_hits=%llu, promos=%llu) %s\n",
                 batch_ok ? "EXACT" : "FAIL",
                 clock_hr, s3_hr, s3_hr - clock_hr,
                 static_cast<unsigned long long>(st.ghost_hits),

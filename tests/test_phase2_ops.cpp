@@ -4,11 +4,13 @@
 #include "kernels/hyper_conn.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/qsa_attention.hpp"
+#include "kernels/speculative_state.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -419,6 +421,65 @@ bool test_qsa_int4_attention() {
     return ok;
 }
 
+// Repeating a small set of inputs forces long runs per expert, so both
+// halves of 32-row tiles and the last partial tile contribute to the result.
+bool test_moe_prefill_tiles(const MoeLayerExl3Gpu& layer) {
+    // 65 and 256 both use split-K in the shared expert, isolating the
+    // tile-height change in the routed projections.
+    constexpr int M = 256, K = 2048, I = 512, A = M * 8;
+    std::vector<void*> buffers;
+    auto alloc = [&]<typename T>(T*& ptr, size_t n) {
+        HIP_CHECK(hipMalloc(&ptr, n * sizeof(T)));
+        buffers.push_back(ptr);
+    };
+    MoePrefillScratch sc;
+    alloc(sc.router_logits, M * 256);
+    alloc(sc.topk_ids, A);
+    alloc(sc.topk_weights, A);
+    alloc(sc.shared_gate, M);
+    alloc(sc.expert_counts, 256);
+    alloc(sc.num_tiles, 1);
+    alloc(sc.tiles, MoePrefillScratch::kMaxTiles);
+    alloc(sc.sorted_tok_slot, A);
+    alloc(sc.inv_pos, A);
+    alloc(sc.sorted_buf_a, A * K);
+    alloc(sc.sorted_buf_b, A * K);
+    alloc(sc.sorted_gate_out, A * I);
+    alloc(sc.sorted_up_out, A * I);
+    alloc(sc.shared_x_rot, M * K);
+    alloc(sc.shared_y_rot, M * K);
+    alloc(sc.shared_gate_out, M * I);
+    alloc(sc.shared_up_out, M * I);
+    alloc(sc.shared_down_out, M * K);
+    __half *x, *y;
+    alloc(x, M * K);
+    alloc(y, M * K);
+
+    constexpr int period = 5;
+    std::mt19937 rng(405);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    std::vector<uint16_t> input(M * K), small(65 * K), large(M * K);
+    for (int i = 0; i < M * K; ++i) {
+        input[i] = i < period * K ? f32_to_fp16_bits(dist(rng)) : input[i - period * K];
+    }
+    HIP_CHECK(hipMemcpy(x, input.data(), input.size() * 2, hipMemcpyHostToDevice));
+    moe_prefill_wmma_exl3(layer, x, y, sc, 65);
+    HIP_CHECK(hipMemcpy(small.data(), y, small.size() * 2, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemset(y, 0xff, large.size() * 2));
+    moe_prefill_wmma_exl3(layer, x, y, sc, M);
+    HIP_CHECK(hipMemcpy(large.data(), y, large.size() * 2, hipMemcpyDeviceToHost));
+    for (auto ptr : buffers) HIP_CHECK(hipFree(ptr));
+    bool ok = true;
+    for (size_t i = 0; i < large.size(); ++i) {
+        if (large[i] != small[i % small.size()] || !std::isfinite(fp16_bits_to_f32(large[i]))) {
+            ok = false;
+            break;
+        }
+    }
+    std::printf("[MOE_PREFILL]   16 vs 32 row tiles, FP16 bit parity %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool test_fused_moe() {
     // Test exact Qwen4-35B-A3B MoE geometry: 256 experts, top-8, K=2048, I=512, 2/2/4 bpw + shared 6 bpw
     std::mt19937 rng(404);
@@ -541,6 +602,8 @@ bool test_fused_moe() {
     bool finite = true;
     for (uint16_t v : h_y) if (!std::isfinite(fp16_bits_to_f32(v))) finite = false;
 
+    const bool tiles_ok = test_moe_prefill_tiles(layer);
+
     // Active weights per layer: router (1.05 MB) + 8*(0.25+0.25+0.50 MB) + shared (0.75*3 = 2.25 MB) = 11.30 MB
     double active_mb = 11.30;
     double bw = (active_mb * 1e6 / 1e9) / (us / 1e6);
@@ -560,7 +623,7 @@ bool test_fused_moe() {
     bool ok = finite && std::abs(wsum - 1.0f) < 1e-4f;
     std::printf("[FUSED_MOE_256] top-8(2,2,4)+shared(6): %.1f us/layer (%.1f GB/s, wsum=%.4f) %s\n",
                 us, bw, wsum, ok ? "PASS" : "FAIL");
-    return ok;
+    return ok && tiles_ok;
 }
 
 double rel_l2_f32(const std::vector<float>& ref, const std::vector<float>& gpu) {
@@ -745,6 +808,72 @@ bool test_deltanet_proj_ab_and_batch() {
     double err_out = rel_l2_err(ref_out, gpu_out);
     double err_st  = rel_l2_f32(cpu_state, gpu_state);
 
+    // For every rejection point, compare the reconstructed FP32 state against
+    // running just the accepted prefix. Exercise each alignment of the QSA tail.
+    constexpr size_t ple_bytes = 8192 * 9 * sizeof(uint16_t);
+    constexpr size_t state_bytes = 32 * 128 * 128 * sizeof(float);
+    constexpr size_t conv_off = ple_bytes + state_bytes;
+    constexpr size_t idx_off = conv_off + 8192 * 3 * sizeof(uint16_t);
+    constexpr size_t bytes = idx_off + sizeof(QsaIndexerTailState);
+    std::vector<VerifyLayer> logs(2);
+    logs[0].state_offset = ple_bytes;
+    logs[0].conv_offset = conv_off;
+    logs[1].index_offset = idx_off;
+    VerifyLayer* d_logs;
+    uint8_t *live, *backup;
+    HIP_CHECK(hipMalloc(&d_logs, logs.size() * sizeof(VerifyLayer)));
+    HIP_CHECK(hipMalloc(&live, bytes));
+    HIP_CHECK(hipMalloc(&backup, bytes));
+    for (int c = 0; c < 8192; ++c) logs[0].first_qkv[c] = __float2half(3);
+    HIP_CHECK(hipMemcpy(d_logs, logs.data(), logs.size() * sizeof(VerifyLayer), hipMemcpyHostToDevice));
+
+    auto histories = [](int count, int pos) {
+        std::vector<uint16_t> data(bytes / 2);
+        for (int c = 0; c < 8192; ++c) {
+            for (int t = 0; t < 9; ++t) data[c * 9 + t] = f32_to_fp16_bits(t + count);
+            for (int t = 0; t < 3; ++t) data[conv_off / 2 + c * 3 + t] = f32_to_fp16_bits(t + count);
+        }
+        QsaIndexerTailState tail{};
+        for (int t = 0; t < count; ++t) {
+            const int slot = (pos + t) & 3;
+            for (int j = 0; j < 128; ++j) tail.raw_k[slot * 128 + j] = __float2half(t + 1);
+            if (slot == 0) std::fill_n(tail.group_start_pos, 3, pos + t + 1);
+        }
+        std::memcpy(data.data() + idx_off / 2, &tail, sizeof(tail));
+        return data;
+    };
+    const auto initial = histories(0, 0);
+    HIP_CHECK(hipMemcpy(backup, initial.data(), bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(backup + ple_bytes, h_state.data(), state_bytes, hipMemcpyHostToDevice));
+    bool commit_ok = true;
+    for (int keep = 1; keep < M; ++keep) {
+        HIP_CHECK(hipMemcpy(d_st, h_state.data(), state_bytes, hipMemcpyHostToDevice));
+        deltanet_recurrent_decode_batch(d_qkv, d_z, d_a, d_b, d_Al, d_dt, d_nw, d_st, d_out, keep, cfg);
+        HIP_CHECK(hipMemcpy(gpu_state.data(), d_st, state_bytes, hipMemcpyDeviceToHost));
+        for (int n = keep + 1; n <= M; ++n) {
+            for (int pos = 0; pos < 4; ++pos) {
+                auto batch = histories(n, pos);
+                auto expected = histories(keep, pos);
+                std::memcpy(expected.data() + ple_bytes / 2, gpu_state.data(), state_bytes);
+                HIP_CHECK(hipMemcpy(live, batch.data(), bytes, hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(live + ple_bytes, h_state.data(), state_bytes, hipMemcpyHostToDevice));
+                deltanet_recurrent_decode_batch(d_qkv, d_z, d_a, d_b, d_Al, d_dt, d_nw,
+                    reinterpret_cast<float*>(live + ple_bytes), d_out, n, cfg,
+                    nullptr, nullptr, nullptr, nullptr, d_logs[0].updates);
+                commit_verified_prefix(live, backup, d_logs, 2, 8192, pos, n, keep, nullptr);
+                HIP_CHECK(hipMemcpy(batch.data(), live, bytes, hipMemcpyDeviceToHost));
+                if (batch != expected) {
+                    const auto bad = std::mismatch(batch.begin(), batch.end(), expected.begin()).first;
+                    std::printf("commit mismatch M=%d keep=%d pos=%d byte=%zu\n", n, keep, pos,
+                                static_cast<size_t>(bad - batch.begin()) * 2);
+                    commit_ok = false;
+                }
+            }
+        }
+    }
+    HIP_CHECK(hipFree(live)); HIP_CHECK(hipFree(backup)); HIP_CHECK(hipFree(d_logs));
+    std::printf("[SPEC_COMMIT]   FP32 recurrence, conv, PLE and QSA tail bit parity %s\n", commit_ok ? "PASS" : "FAIL");
+
     HIP_CHECK(hipFree(d_qkv)); HIP_CHECK(hipFree(d_z)); HIP_CHECK(hipFree(d_a));
     HIP_CHECK(hipFree(d_b)); HIP_CHECK(hipFree(d_nw)); HIP_CHECK(hipFree(d_out));
     HIP_CHECK(hipFree(d_Al)); HIP_CHECK(hipFree(d_dt)); HIP_CHECK(hipFree(d_st));
@@ -752,7 +881,7 @@ bool test_deltanet_proj_ab_and_batch() {
     bool ok_batch = (err_out < 1e-3) && (err_st < 1e-5);
     std::printf("[DN_BATCH_M4]   out_err=%.3e state_err=%.3e (per-tok a/b) %s\n",
                 err_out, err_st, ok_batch ? "PASS" : "FAIL");
-    return ok_ab && ok_batch;
+    return ok_ab && ok_batch && commit_ok;
 }
 
 bool test_hyper_conn_dynamic_mix() {

@@ -168,6 +168,7 @@ void Qwen4DecodeEngine::free_all() {
     d_sublayer_arena_ = nullptr;
     d_recurrent_slab_ = nullptr;
     d_recurrent_backup_ = nullptr;
+    d_verify_layers_ = nullptr;
     recurrent_slab_bytes_ = 0;
     recurrent_main_bytes_ = 0;
     max_kv_pages_ = 0;
@@ -248,7 +249,7 @@ int Qwen4DecodeEngine::draft_tokens_cpu(
     int max_k,
     int32_t eos_id,
     int32_t im_end_id,
-    bool allow_bigram,
+    int min_match,
     int32_t* out_drafts) const
 {
     if (max_k <= 0) return 0;
@@ -258,37 +259,33 @@ int Qwen4DecodeEngine::draft_tokens_cpu(
     const int32_t c0 = cur_tok;
     const int32_t c1 = (L >= 1) ? live_seq[L - 1] : -1;
     const int32_t c2 = (L >= 2) ? live_seq[L - 2] : -1;
-    const int32_t c3 = (L >= 3) ? live_seq[L - 3] : -1;
+    const int match_limit = std::max(4, min_match);
 
-    // 1. In-context suffix lookup across recent conversation / prompt / thought history (0.000 ms!)
-    if (L >= 3 && c1 >= 0) {
+    // Prefer the most recent match on ties. cur_tok is the virtual last row at L.
+    if (L >= static_cast<size_t>(std::max(3, min_match)) && c1 >= 0) {
         const size_t scan_start = (L > 4096) ? (L - 4096) : 1;
-        ssize_t best_pos = -1;
+        size_t best_pos = 0;
         int best_len = 0;
-
         for (size_t idx = L - 1; idx >= scan_start; --idx) {
             if (live_seq[idx] == c0 && live_seq[idx - 1] == c1) {
                 int mlen = 2;
-                if (idx >= 2 && c2 >= 0 && live_seq[idx - 2] == c2) {
-                    mlen = 3;
-                    if (idx >= 3 && c3 >= 0 && live_seq[idx - 3] == c3) {
-                        mlen = 4;
-                    }
+                while (mlen < match_limit && idx >= static_cast<size_t>(mlen) &&
+                       live_seq[idx - mlen] == live_seq[L - mlen]) {
+                    ++mlen;
                 }
                 if (mlen > best_len) {
                     best_len = mlen;
-                    best_pos = static_cast<ssize_t>(idx);
-                    if (best_len == 4) break;  // 4-gram newest match is high confidence!
+                    best_pos = idx;
+                    if (best_len == match_limit) break;
                 }
             }
-            if (idx == scan_start) break;
         }
 
-        if (best_pos >= 0 && (best_len >= 3 || (best_len == 2 && allow_bigram))) {
+        if (best_len >= min_match) {
             const int cap_k = (best_len >= 3) ? max_k : std::min(max_k, 2);
             int k = 0;
             for (int step = 1; step <= cap_k; ++step) {
-                const size_t src = static_cast<size_t>(best_pos + step);
+                const size_t src = best_pos + step;
                 int32_t cand = -1;
                 if (src < L) {
                     cand = live_seq[src];
@@ -304,11 +301,12 @@ int Qwen4DecodeEngine::draft_tokens_cpu(
         }
     }
 
-    // 2. Cross-turn learned trigram continuation cache (~200 ns L1 probe!)
+    // Learned trigrams are only useful when no neural draft is available.
+    if (min_match > 3) return 0;
     if (c2 >= 0 && c1 >= 0 && !ngram_table_.empty()) {
         const auto& e = ngram_table_[trigram_slot(c2, c1, c0)];
         if (e.k2 == c2 && e.k1 == c1 && e.k0 == c0 && e.len > 0 &&
-            (e.conf >= 2 || allow_bigram)) {
+            (e.conf >= 2 || min_match == 2)) {
             const int cap_k = std::min(max_k, static_cast<int>(e.len));
             int k = 0;
             for (int i = 0; i < cap_k; ++i) {
@@ -570,6 +568,16 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
             idx_tail_offs[l] = slab_off;
             slab_off = align_up(slab_off + idx_tail_bytes, 256);
         }
+    }
+    if (mtp_case1_recovery_ && cfg_.deltanet.num_v_heads == 32 && ple_dim == 8192) {
+        std::vector<VerifyLayer> log(cfg_.num_layers);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            log[l].state_offset = dn_offs[l];
+            log[l].conv_offset = conv_offs[l];
+            log[l].index_offset = idx_tail_offs[l];
+        }
+        d_verify_layers_ = gpu_alloc<VerifyLayer>(log.size());
+        HIP_CHECK(hipMemcpy(d_verify_layers_, log.data(), log.size() * sizeof(VerifyLayer), hipMemcpyHostToDevice));
     }
     const size_t mtp_idx_tail_off = slab_off;
     recurrent_main_bytes_ = mtp_idx_tail_off;
@@ -1619,6 +1627,8 @@ void Qwen4DecodeEngine::run_layer_batch(
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
+        VerifyLayer* log = (d_verify_layers_ && use_devpos && l >= 0 && M > 1 && M <= kMaxDecodeM)
+            ? d_verify_layers_ + l : nullptr;
         if (M <= kMaxDecodeM && la.in_proj_qkv.bpw == 6 && la.in_proj_z.bpw == 6 &&
             la.in_proj_qkv.K == 2048 && la.in_proj_qkv.N == 8192 &&
             la.in_proj_z.K == 2048 && la.in_proj_z.N == 4096 &&
@@ -1626,17 +1636,21 @@ void Qwen4DecodeEngine::run_layer_batch(
             exl3_deltanet_in_proj_fused_fp16(
                 la.in_proj_qkv, la.in_proj_z, la.in_proj_a_w, la.in_proj_b_w,
                 la.conv1d_w, conv_state, d_x_norm_,
-                d_qkv_conv_, d_z_, d_a_, d_b_, M, stream);
+                d_qkv_conv_, d_z_, d_a_, d_b_, M, stream, log ? log->first_qkv : nullptr);
         } else {
             exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, M, stream);
             exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, M, stream);
+            if (log && M == 4) {
+                HIP_CHECK(hipMemcpyAsync(log->first_qkv, d_qkv_, 8192 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+            }
             deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, conv_state, d_qkv_conv_, M, 8192, stream);
             deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
                                   d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
         }
         deltanet_recurrent_decode_batch(
             d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
-            dn_state, d_dn_out_, M, cfg_.deltanet, stream);
+            dn_state, d_dn_out_, M, cfg_.deltanet, stream,
+            nullptr, nullptr, nullptr, log ? log->updates : nullptr);
         exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     } else {
         const auto& fa = lw.full_attn;
@@ -2621,26 +2635,16 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
 
                 int prefill_slot = 0;
-                while (seg_end - i >= 56) {
+                // On gfx1201 WMMA overtakes repeated M=4 decode near 20 rows.
+                // Take the entire remainder when it fits to avoid a slow decode tail.
+                while (seg_end - i >= 21) {
                     if (opts.should_abort && opts.should_abort()) {
                         HIP_CHECK(hipStreamSynchronize(compute_stream_));
                         prefix_cache_.invalidate_live_state();
                         return res;
                     }
                     const size_t rem = seg_end - i;
-                    const int cap_rem = static_cast<int>(std::min<size_t>(kMaxPrefillM, rem));
-                    const bool can_wmma_graph = opts.use_hip_graph;
-
-                    int chunk_m = cap_rem;
-                    if (rem >= 512) {
-                        chunk_m = 512;
-                    } else if (rem >= 256) {
-                        chunk_m = 256;
-                    } else if (rem >= 128) {
-                        chunk_m = (can_wmma_graph && rem < 164) ? 128 : static_cast<int>(rem);
-                    } else if (rem >= 64) {
-                        chunk_m = (can_wmma_graph && rem < 100) ? 64 : static_cast<int>(rem);
-                    }
+                    const int chunk_m = static_cast<int>(std::min<size_t>(kMaxPrefillM, rem));
 
                     for (int m = 0; m < chunk_m; ++m) {
                         const size_t idx = i + static_cast<size_t>(m);
@@ -2793,10 +2797,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             live_next = predicted;
         }
     } else if (opts.max_new_tokens > 0) {
-        // Lossless Hybrid Speculative Decoding:
-        //   - Zero-cost context/history suffix + cross-turn learned trigram drafting (< 1 us CPU)
-        //   - Parallel M=2..4 Unified 40-Layer HIP-Graph Verification
-        //   - Instant ~105 us D2D recurrent state rollback + zero-waste pending_valid commit!
+        // pending_valid holds emitted tokens that the main model has yet to
+        // consume. After a partial commit only the correction is pending.
         std::vector<int32_t> pending_valid;
         pending_valid.reserve(8);
 
@@ -2817,9 +2819,6 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         int spec_cooldown = 0;
         float mtp_accept_ema = 0.72f;
         int mtp_zero_streak = 0;
-        bool has_recovery_draft = false;
-        int32_t recovery_draft = -1;
-        bool was_recovery_spec = false;
 
         auto build_window = [&](const int32_t* batch_toks, int M,
                                 int32_t* w2, int32_t* w1, int32_t* w0) {
@@ -2850,127 +2849,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             const int rem = opts.max_new_tokens - static_cast<int>(res.tokens.size());
             const int V = static_cast<int>(pending_valid.size());
 
-            // Case 1: Commit >= 2 already-verified tokens in one parallel M=2..4 pass (with optional 1-token speculative recovery!)
+            // Replay verified rows only when partial commits are unavailable.
             if (V >= 2) {
-                const bool do_recovery = has_recovery_draft && (V < kMaxDecodeM) && (rem >= 2);
-                const int32_t rec_tok = recovery_draft;
-                has_recovery_draft = false;
-
-                if (do_recovery) {
-                    const int M = V + 1;
-                    int32_t rec_batch[4] = {0, 0, 0, 0};
-                    for (int i = 0; i < V; ++i) rec_batch[i] = pending_valid[i];
-                    rec_batch[V] = rec_tok;
-
-                    res.speculative_drafted += 1;
-                    spec_drafted_total_ += 1;
-
-                    int32_t w2[4], w1[4], w0[4];
-                    build_window(rec_batch, M, w2, w1, w0);
-                    load_embed_rows_to_pinned(w0, M);
-
-                    int rec_acc = 0;
-                    int32_t rec_next = 0;
-                    if (is_deterministic) {
-                        exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kArgmax, /*use_hip_graph=*/true);
-                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
-                        rec_acc = (h_pinned_out_tok_[V - 1] == rec_tok) ? 1 : 0;
-                        rec_next = h_pinned_out_tok_[V - 1 + rec_acc];
-                    } else {
-                        const int32_t cands_rec[2] = {pending_valid[V - 1], rec_tok};
-                        stage_sampling_meta(samp_ptr, rng_step, -1, 2, cands_rec, compute_stream_);
-                        exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kLogitsOnly, /*use_hip_graph=*/true);
-                        spec_verify_batch_fp16(
-                            d_logits_ + static_cast<size_t>(V - 1) * cfg_.vocab_size, 1,
-                            d_seen_mask_, cfg_.vocab_size, d_samp_meta_, d_draft_dists_ + 1,
-                            d_verify_res_, compute_stream_, d_samp_stage_vals_, d_samp_stage_ids_);
-                        HIP_CHECK(hipMemcpyAsync(h_pinned_verify_res_, d_verify_res_,
-                                                 sizeof(SpecVerifyResult), hipMemcpyDeviceToHost, compute_stream_));
-                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
-                        rec_acc = h_pinned_verify_res_->accepted;
-                        rec_next = h_pinned_verify_res_->next_token;
-                        rng_step += static_cast<uint64_t>(rec_acc + 1);
-                    }
-
-                    res.speculative_accepted += static_cast<size_t>(rec_acc);
-                    spec_accepted_total_ += static_cast<uint64_t>(rec_acc);
-                    mtp_accept_ema = 0.82f * mtp_accept_ema + 0.18f * static_cast<float>(rec_acc);
-                    if (rec_acc == 0) ++mtp_zero_streak;
-                    else mtp_zero_streak = 0;
-
-                    if (rec_acc == 1) {
-                        if (use_pen && d_seen_mask_ != nullptr) {
-                            sampling_mark_seen_token(d_seen_mask_, rec_tok, cfg_.vocab_size, compute_stream_);
-                        }
-                        mtp_sync_after_main(pos, M, compute_stream_, 0);
-                        pos += M;
-                        live_seq.insert(live_seq.end(), rec_batch, rec_batch + M);
-                        pending_valid.clear();
-                        was_recovery_spec = false;
-
-                        res.tokens.push_back(rec_tok);
-                        if (on_token) on_token(rec_tok);
-
-                        if (rec_next == opts.eos_id || rec_next == opts.im_end_id) {
-                            hit_stop_token = true;
-                            live_has_next = true;
-                            live_next = rec_next;
-                            break;
-                        }
-                        if (opts.should_abort && opts.should_abort()) {
-                            aborted = true;
-                            live_has_next = true;
-                            live_next = rec_next;
-                            break;
-                        }
-                        if (static_cast<int>(res.tokens.size()) < opts.max_new_tokens) {
-                            res.tokens.push_back(rec_next);
-                            if (on_token) on_token(rec_next);
-                            pending_valid.push_back(rec_next);
-                        } else {
-                            live_has_next = true;
-                            live_next = rec_next;
-                            break;
-                        }
-                        continue;
-                    }
-
-                    // Rejected recovery draft: restore clean pre-pos state and emit verified correction token!
-                    HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
-                                             recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
-                    was_recovery_spec = true;
-                    if (rec_next == opts.eos_id || rec_next == opts.im_end_id) {
-                        const int M_flush = static_cast<int>(pending_valid.size());
-                        int32_t fw2[4], fw1[4], fw0[4];
-                        build_window(pending_valid.data(), M_flush, fw2, fw1, fw0);
-                        load_embed_rows_to_pinned(fw0, M_flush);
-                        exec_decode_batch_devpos(fw2, fw1, fw0, pos, M_flush, OutputHeadMode::kNone, /*use_hip_graph=*/true);
-                        mtp_sync_after_main(pos, M_flush, compute_stream_, 0);
-                        HIP_CHECK(hipStreamSynchronize(compute_stream_));
-                        pos += M_flush;
-                        live_seq.insert(live_seq.end(), pending_valid.begin(), pending_valid.end());
-                        pending_valid.clear();
-
-                        hit_stop_token = true;
-                        live_has_next = true;
-                        live_next = rec_next;
-                        break;
-                    }
-                    if (opts.should_abort && opts.should_abort()) {
-                        aborted = true;
-                        break;
-                    }
-                    if (static_cast<int>(res.tokens.size()) < opts.max_new_tokens) {
-                        res.tokens.push_back(rec_next);
-                        if (on_token) on_token(rec_next);
-                        pending_valid.push_back(rec_next);
-                    } else {
-                        break;
-                    }
-                    continue;
-                }
-
-                was_recovery_spec = false;
                 const int M = std::min(V, kMaxDecodeM);
                 int32_t w2[4], w1[4], w0[4];
                 build_window(pending_valid.data(), M, w2, w1, w0);
@@ -3027,24 +2907,27 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 continue;
             }
 
-            // Case 2: V == 1 (normal step with 1 unconsumed verified token t0 = pending_valid[0])
+            // Verify the pending token and up to three draft tokens together.
             const int32_t t0 = pending_valid[0];
             int32_t drafts[3];
             const int max_k = std::min(3, rem - 1);
-            int K = (max_k >= 1)
-                ? draft_tokens_cpu(live_seq, t0, max_k, opts.eos_id, opts.im_end_id,
-                                   /*allow_bigram=*/(spec_cooldown == 0), drafts)
-                : 0;
+            const bool can_mtp = has_mtp_layer_ && has_mtp_fc_ && pos >= 1 && max_k >= 1;
+            // Short suffixes often displace better MTP guesses. Only skip the
+            // neural draft for a full three-token continuation of a long match.
+            int K = 0;
+            if (!can_mtp || (max_k == 3 && spec_cooldown == 0)) {
+                const int min_match = can_mtp ? 8 : (spec_cooldown ? 3 : 2);
+                K = draft_tokens_cpu(live_seq, t0, max_k, opts.eos_id, opts.im_end_id, min_match, drafts);
+            }
             if (spec_cooldown > 0) --spec_cooldown;
 
-            const bool can_mtp = has_mtp_layer_ && has_mtp_fc_ && (pos >= 1) && (max_k >= 1);
             bool used_mtp = false;
             bool mtp_already_synced_t0 = false;
             bool backup_done = false;
             bool backup_dma_pending = false;
             int mtp_d1_ran = 0;
 
-            if (K < 2 && can_mtp) {
+            if (K < 3 && can_mtp) {
                 used_mtp = true;
                 K = 0;
                 prefix_cache_.wait_pending_snapshot_dma();
@@ -3272,18 +3155,25 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 mtp_zero_streak = 0;
             }
 
-            if (accepted == K) {
-                // 100% draft acceptance -> ZERO rollback, all M tokens committed at once!
+            if (accepted == K || d_verify_layers_) {
+                // The first row (t0) was already verified in the previous iteration.
+                // Rejected KV entries lie beyond pos and are overwritten before use.
+                const int committed = accepted + 1;
+                if (committed < M) {
+                    commit_verified_prefix(d_recurrent_slab_, d_recurrent_backup_, d_verify_layers_,
+                                           cfg_.num_layers, ple_.loaded ? cfg_.hc_count * cfg_.hidden_size : 0,
+                                           pos, M, committed, compute_stream_);
+                }
                 if (use_pen && d_seen_mask_ != nullptr) {
                     sampling_mark_seen_batch(
                         d_seen_mask_,
-                        cand_batch[0], (M > 1) ? cand_batch[1] : -1,
-                        (M > 2) ? cand_batch[2] : -1, (M > 3) ? cand_batch[3] : -1,
-                        M, cfg_.vocab_size, compute_stream_);
+                        cand_batch[0], (committed > 1) ? cand_batch[1] : -1,
+                        (committed > 2) ? cand_batch[2] : -1, (committed > 3) ? cand_batch[3] : -1,
+                        committed, cfg_.vocab_size, compute_stream_);
                 }
                 const int pos_before = pos;
-                pos += M;
-                if (used_mtp && has_mtp_layer_ && has_mtp_fc_) {
+                pos += committed;
+                if (used_mtp) {
                     if (mtp_d1_ran) {
                         HIP_CHECK(hipMemcpyAsync(d_mtp_idx_k_tail_, d_mtp_tail_after_d0_,
                                                  sizeof(QsaIndexerTailState),
@@ -3292,17 +3182,17 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
                     HIP_CHECK(hipMemcpyAsync(
                         d_last_hidden_streams_,
-                        reinterpret_cast<const uint8_t*>(d_streams_) + static_cast<size_t>(K) * hid_bytes,
+                        reinterpret_cast<const uint8_t*>(d_streams_) + static_cast<size_t>(accepted) * hid_bytes,
                         hid_bytes, hipMemcpyDeviceToDevice, compute_stream_));
                     mtp_kv_only_forward(d_streams_, d_x_ + cfg_.hidden_size,
-                                        pos_before, K, 0, compute_stream_);
+                                        pos_before, accepted, 0, compute_stream_);
                 } else {
-                    mtp_sync_after_main(pos_before, M, compute_stream_, 0);
+                    mtp_sync_after_main(pos_before, committed, compute_stream_, 0);
                 }
-                for (int m = 0; m < M; ++m) live_seq.push_back(cand_batch[m]);
+                for (int m = 0; m < committed; ++m) live_seq.push_back(cand_batch[m]);
                 pending_valid.clear();
 
-                for (int j = 0; j < K; ++j) {
+                for (int j = 0; j < accepted; ++j) {
                     if (opts.should_abort && opts.should_abort()) {
                         aborted = true;
                         break;
@@ -3339,7 +3229,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     break;
                 }
             } else {
-                // Partial / zero accept: queue verified tokens and optionally prepare 1-token recovery draft before rollback!
+                // Fall back to a full rollback and replay of the accepted prefix.
                 for (int j = 0; j < accepted; ++j) {
                     if (opts.should_abort && opts.should_abort()) {
                         aborted = true;
@@ -3393,55 +3283,6 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     break;
                 }
 
-                const int V_after = static_cast<int>(pending_valid.size());
-                const int rem_after = opts.max_new_tokens - static_cast<int>(res.tokens.size());
-                const bool want_recovery = mtp_case1_recovery_ && used_mtp && has_mtp_layer_ && has_mtp_fc_ &&
-                                           !was_recovery_spec && (accepted <= 1) &&
-                                           (V_after >= 2 && V_after < kMaxDecodeM) && (rem_after >= 2) &&
-                                           (mtp_accept_ema >= 0.65f);
-                if (want_recovery) {
-                    const size_t hid_bytes = static_cast<size_t>(cfg_.hc_count) * cfg_.hidden_size * sizeof(__half);
-                    HIP_CHECK(hipMemcpyAsync(
-                        d_mtp_chain_hid_,
-                        reinterpret_cast<const uint8_t*>(d_streams_) + static_cast<size_t>(accepted) * hid_bytes,
-                        hid_bytes, hipMemcpyDeviceToDevice, compute_stream_));
-                    if (use_pen && d_seen_mask_ != nullptr) {
-                        sampling_mark_seen_batch(
-                            d_seen_mask_,
-                            pending_valid[0], (V_after > 1) ? pending_valid[1] : -1,
-                            (V_after > 2) ? pending_valid[2] : -1, -1,
-                            V_after, cfg_.vocab_size, compute_stream_);
-                    }
-                    if (mtp_d1_ran) {
-                        HIP_CHECK(hipMemcpyAsync(d_mtp_idx_k_tail_, d_mtp_tail_after_d0_,
-                                                 sizeof(QsaIndexerTailState),
-                                                 hipMemcpyDeviceToDevice, compute_stream_));
-                    }
-                    if (accepted == 1) {
-                        mtp_kv_only_forward(d_streams_, d_x_ + cfg_.hidden_size, pos, 1, 0, compute_stream_);
-                    }
-                    load_embed_row_to_pinned(corr);
-                    wait_pinned_slot(0);
-                    HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_[0],
-                                             static_cast<size_t>(cfg_.hidden_size) * sizeof(__half),
-                                             hipMemcpyHostToDevice, compute_stream_));
-                    stage_step_meta_and_pos(pos + accepted, 1, compute_stream_, 0, mtp_rope_shift_);
-                    stage_sampling_meta(samp_ptr, rng_step, -1, 0, nullptr, compute_stream_);
-                    if (embed_copy_done_ev_[0]) {
-                        HIP_CHECK(hipEventRecord(embed_copy_done_ev_[0], compute_stream_));
-                        embed_copy_pending_[0] = true;
-                    }
-                    ensure_persistent_graphs_captured();
-                    graph_mtp_draft_devpos_[1].launch(compute_stream_);
-                    HIP_CHECK(hipStreamSynchronize(compute_stream_));
-
-                    const int32_t d_extra = h_pinned_out_tok_[0];
-                    if (d_extra != opts.eos_id && d_extra != opts.im_end_id) {
-                        has_recovery_draft = true;
-                        recovery_draft = d_extra;
-                    }
-                }
-
                 // Restore clean pre-pos recurrent state (~105 us D2D)
                 HIP_CHECK(hipMemcpyAsync(d_recurrent_slab_, d_recurrent_backup_,
                                          recurrent_slab_bytes_, hipMemcpyDeviceToDevice, compute_stream_));
@@ -3471,7 +3312,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     res.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_first_tok).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
-    if (!res.tokens.empty()) {
+    if (!res.tokens.empty() && !(has_mtp_layer_ && has_mtp_fc_)) {
         std::vector<int32_t> full_for_ngram = exec_ids;
         full_for_ngram.insert(full_for_ngram.end(), res.tokens.begin(), res.tokens.end());
         update_ngram_draft_table(full_for_ngram, exec_ids.size());

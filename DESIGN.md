@@ -149,9 +149,10 @@ In Qwen4-35B-A3B, each MoE layer routes every token to **8 of 256 experts** (`hi
      - Fuses `gate_proj` (2 bpw) and `up_proj` (2 bpw) into one pass over the rotated input, applies `SiLU(gate) * up` + `down_proj` input `suh`/WHT in registers, and writes the $9 \times 512$ intermediate buffer to L2/Infinity Cache (~18 KiB total — **100% L2 hit**!).
   2. **Kernel 2 (`moe_down_reduce_exl3`):**
      - Reads the L2-resident intermediate buffer, runs `down_proj` (`4 bpw` routed + `6 bpw` shared), multiplies by router weights, applies `svh`/inverse-WHT, and reduces all 9 expert outputs directly into the Hyper-Connection residual stream.
-- **Prefill MoE (`M ≥ 16`, Expert-Major Token Grouping):**
-  - Radix-sort `(token_id, slot)` by `expert_id` on GPU (`hipcub::DeviceRadixSort`).
-  - Dispatch a single **grouped EXL3-WMMA GEMM** where each workgroup pulls an active `(expert_id, token_tile)` from a work queue. Because tokens sharing an expert are contiguous, each expert's trellis weights are loaded **once** from GDDR6 and reused across all tokens routed to it (turning memory-bound MoE into compute-bound WMMA!).
+
+**Grouped MoE prefill.** On gfx1201 the engine sends prompt segments of at least 21 tokens through WMMA in chunks of up to 512 rows. A final segment shorter than 21 tokens uses the decode kernels. Chunks stop at prefix snapshot boundaries.
+
+The router counts assignments per expert. A GPU prefix sum gives each expert a contiguous range for its assigned rows. For batches of 256 tokens or more, each wave decodes a weight fragment once and multiplies it by two 16-row activation fragments. Smaller batches use one 16-row fragment to reduce padding. The host bounds the grid by the number of assignments and experts, so it can launch the grouped projections without reading the tile count back from the GPU.
 
 ### 4.3 Gated DeltaNet (Linear Attention, 30 Layers)
 
@@ -216,6 +217,14 @@ Qwen4-35B-A3B includes a quantized **MTP head (`mtp.layers.0`)** trained specifi
   - Verifying $K = 3$ or $4$ speculative tokens simultaneously (base token + 2–3 MTP drafts) reads the **same** dense weights (`~480 MB`) and `lm_head` (`381 MB`) **once**, and only slightly increases active MoE experts (e.g., 14–20 unique experts out of 256 instead of 8, due to expert overlap across adjacent tokens!).
   - **Net result:** Verifying 3 tokens costs only ~1.25× the latency of 1 token, yielding **1.8×–2.4× higher effective tokens/sec** (assuming ~70–80% MTP acceptance rate on code/chat/tools) with **exact lossless sampling equivalence** (standard rejection sampling).
 - **Engram + MTP Synergy:** For speculative verification of $K$ draft tokens, the CPU prefetches the $K$ candidate n-gram lookups in one `io_uring` batch during Layers 0–1.
+
+### Draft selection and partial commits
+
+The default policy uses the neural head for one to three drafts. An exact match of at least eight recent tokens can supply a full three-token continuation from history. Models without an MTP head retain the shorter suffix and learned trigram paths. All candidates still pass through the main model's verifier.
+
+The verification batch contains the previously emitted token followed by up to three drafts. If the verifier rejects a draft, the engine keeps the first row plus the accepted drafts. Each DeltaNet layer saves the FP32 key, delta and decay for all rows except the last, which can only be kept when the whole batch is accepted. A GPU kernel applies those updates to the pre-verification state in the original order, in parallel across layers and heads. A second kernel repairs the convolution and QSA histories. Only the first raw convolution input can fall out of a three-sample history in a four-row batch, so that input is saved separately.
+
+The KV cache is append-only at this point. The next step overwrites rejected positions before reading them. The engine also restricts the sampling penalty mask, last hidden row and MTP synchronization to committed rows. The correction becomes the pending token for the next iteration. Setting `QWEN4_MTP_CASE1_RECOVERY=0` disables the update log and replays the verified prefix after a full rollback.
 
 ---
 

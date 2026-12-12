@@ -37,6 +37,7 @@ add_library(qwen4_engine STATIC
     src/kernels/deltanet.hip
     src/kernels/qsa_attention.hip
     src/kernels/sampling.hip
+    src/kernels/speculative_state.hip
 )
 
 target_include_directories(qwen4_engine PUBLIC

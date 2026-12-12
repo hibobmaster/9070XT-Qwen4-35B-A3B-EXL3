@@ -224,7 +224,6 @@ private:
                                    int M, __half* dst_fp16);
     void populate_batch_slots(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                               int M, bool count_in_stats, bool record_ptrs);
-    void prewarm_batch_to_cache(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur, int M);
     void push_ghost(uint64_t key);
     void evict_small();
     void evict_main();

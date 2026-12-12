@@ -680,10 +680,103 @@ void exl3_argmax_stage2_kernel(
 }
 
 // ============================================================================
-// 4. Single-Launch Split-K EXL3 GEMV Kernel (fused input WHT + inline L2 reduce + output WHT)
-//    Eliminates 150 separate splitk_reduce_wht_kernel launches per decode token!
+// 4. Split-K EXL3 GEMV with fused input and output WHT.
+//    The final workgroup normally reduces the partials. On larger verifier
+//    batches, a second dispatch avoids the completion counter and fence.
 // ============================================================================
-template <int BITS, int M_BATCH, int K_WARPS, bool STAGE_X_LDS, bool FUSE_IN_WHT, bool FUSE_OUT_WHT>
+// Use the same accumulation order in the final workgroup and in a separate reduction dispatch.
+template <int M_BATCH, int K_WARPS, bool FUSE_OUT_WHT, bool INLINE_REDUCE>
+__device__ __forceinline__ void splitk_reduce(
+    const float* partial_out, __half* y_out, const __half* svh, int N, int k_splits)
+{
+    extern __shared__ uint32_t smem[];
+    const int lane_id = threadIdx.x & 31;
+    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    auto load_pair = [](const float* p) {
+        if constexpr (INLINE_REDUCE) return gemv_load_l2_f2(p);
+        return *reinterpret_cast<const float2*>(p);
+    };
+    if constexpr (K_WARPS >= 4) {
+        // Parallel 4-warp-per-token L2 reduction (4 * M_BATCH <= 16 warps <= 32 warps):
+        // Cuts 16-split L2 latency by 4x using only 4 * M_BATCH * 128 floats in smem!
+        float* s_l2 = reinterpret_cast<float*>(smem);
+        if (warp_id < 4 * M_BATCH) {
+            const int m = warp_id >> 2;
+            const int g = warp_id & 3;
+            const int c4 = lane_id << 2;
+            const int col = (blockIdx.x << 7) + c4;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
+            for (int s = g; s < k_splits; s += 4) {
+                const float* sp = base + static_cast<size_t>(s) * N;
+                const float2 p01 = load_pair(sp);
+                const float2 p23 = load_pair(sp + 2);
+                v0 += p01.x; v1 += p01.y; v2 += p23.x; v3 += p23.y;
+            }
+            *reinterpret_cast<float4*>(s_l2 + (g * M_BATCH + m) * 128 + c4) =
+                make_float4(v0, v1, v2, v3);
+        }
+        lds_barrier();
+        if (warp_id < M_BATCH) {
+            const int m = warp_id;
+            const int c4 = lane_id << 2;
+            const int col = (blockIdx.x << 7) + c4;
+            const float4 q0 = *reinterpret_cast<const float4*>(s_l2 + (0 * M_BATCH + m) * 128 + c4);
+            const float4 q1 = *reinterpret_cast<const float4*>(s_l2 + (1 * M_BATCH + m) * 128 + c4);
+            const float4 q2 = *reinterpret_cast<const float4*>(s_l2 + (2 * M_BATCH + m) * 128 + c4);
+            const float4 q3 = *reinterpret_cast<const float4*>(s_l2 + (3 * M_BATCH + m) * 128 + c4);
+            float v0 = (q0.x + q1.x) + (q2.x + q3.x);
+            float v1 = (q0.y + q1.y) + (q2.y + q3.y);
+            float v2 = (q0.z + q1.z) + (q2.z + q3.z);
+            float v3 = (q0.w + q1.w) + (q2.w + q3.w);
+
+            __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
+            if constexpr (FUSE_OUT_WHT) {
+                wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+                const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
+                dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
+                dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
+            } else {
+                dst2[0] = __floats2half2_rn(v0, v1);
+                dst2[1] = __floats2half2_rn(v2, v3);
+            }
+        }
+    } else if (warp_id < M_BATCH) {
+        const int m = warp_id;
+        const int col = (blockIdx.x << 7) + (lane_id << 2);
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
+        for (int s = 0; s < k_splits; ++s) {
+            const float* sp = base + static_cast<size_t>(s) * N;
+            const float2 p01 = load_pair(sp);
+            const float2 p23 = load_pair(sp + 2);
+            v0 += p01.x;
+            v1 += p01.y;
+            v2 += p23.x;
+            v3 += p23.y;
+        }
+
+        __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
+        if constexpr (FUSE_OUT_WHT) {
+            wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
+            const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
+            dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
+            dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
+        } else {
+            dst2[0] = __floats2half2_rn(v0, v1);
+            dst2[1] = __floats2half2_rn(v2, v3);
+        }
+    }
+}
+
+template <int M_BATCH, int K_WARPS>
+__global__ void splitk_reduce_kernel(
+    const float* partial_out, __half* y_out, const __half* svh, int N, int k_splits)
+{
+    splitk_reduce<M_BATCH, K_WARPS, true, false>(partial_out, y_out, svh, N, k_splits);
+}
+
+template <int BITS, int M_BATCH, int K_WARPS, bool STAGE_X_LDS, bool FUSE_IN_WHT, bool FUSE_OUT_WHT, bool INLINE_REDUCE = true>
 __global__ __launch_bounds__(256 * K_WARPS)
 void exl3_gemv_splitk_kernel(
     const uint16_t* __restrict__ trellis,
@@ -825,6 +918,8 @@ void exl3_gemv_splitk_kernel(
         }
     }
 
+    if constexpr (!INLINE_REDUCE) return;
+
     // Inline self-resetting L2 completion counter: last WG for this 128-col chunk reduces & runs WHT!
     __syncthreads();
     __shared__ int s_is_last;
@@ -844,77 +939,7 @@ void exl3_gemv_splitk_kernel(
     lds_barrier();
 
     if (s_is_last) {
-        if constexpr (K_WARPS >= 4) {
-            // Parallel 4-warp-per-token L2 reduction (4 * M_BATCH <= 16 warps <= 32 warps):
-            // Cuts 16-split L2 latency by 4x using only 4 * M_BATCH * 128 floats in smem!
-            float* s_l2 = reinterpret_cast<float*>(smem);
-            if (warp_id < 4 * M_BATCH) {
-                const int m = warp_id >> 2;
-                const int g = warp_id & 3;
-                const int c4 = lane_id << 2;
-                const int col = (blockIdx.x << 7) + c4;
-                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-                const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
-                for (int s = g; s < k_splits; s += 4) {
-                    const float* sp = base + static_cast<size_t>(s) * N;
-                    const float2 p01 = gemv_load_l2_f2(sp);
-                    const float2 p23 = gemv_load_l2_f2(sp + 2);
-                    v0 += p01.x; v1 += p01.y; v2 += p23.x; v3 += p23.y;
-                }
-                *reinterpret_cast<float4*>(s_l2 + (g * M_BATCH + m) * 128 + c4) =
-                    make_float4(v0, v1, v2, v3);
-            }
-            lds_barrier();
-            if (warp_id < M_BATCH) {
-                const int m = warp_id;
-                const int c4 = lane_id << 2;
-                const int col = (blockIdx.x << 7) + c4;
-                const float4 q0 = *reinterpret_cast<const float4*>(s_l2 + (0 * M_BATCH + m) * 128 + c4);
-                const float4 q1 = *reinterpret_cast<const float4*>(s_l2 + (1 * M_BATCH + m) * 128 + c4);
-                const float4 q2 = *reinterpret_cast<const float4*>(s_l2 + (2 * M_BATCH + m) * 128 + c4);
-                const float4 q3 = *reinterpret_cast<const float4*>(s_l2 + (3 * M_BATCH + m) * 128 + c4);
-                float v0 = (q0.x + q1.x) + (q2.x + q3.x);
-                float v1 = (q0.y + q1.y) + (q2.y + q3.y);
-                float v2 = (q0.z + q1.z) + (q2.z + q3.z);
-                float v3 = (q0.w + q1.w) + (q2.w + q3.w);
-
-                __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
-                if constexpr (FUSE_OUT_WHT) {
-                    wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
-                    const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
-                    dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
-                    dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
-                } else {
-                    dst2[0] = __floats2half2_rn(v0, v1);
-                    dst2[1] = __floats2half2_rn(v2, v3);
-                }
-            }
-        } else if (warp_id < M_BATCH) {
-            const int m = warp_id;
-            const int col = (blockIdx.x << 7) + (lane_id << 2);
-            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-            const float* base = partial_out + static_cast<size_t>(m) * k_splits * N + col;
-            for (int s = 0; s < k_splits; ++s) {
-                const float* sp = base + static_cast<size_t>(s) * N;
-                const float2 p01 = gemv_load_l2_f2(sp);
-                const float2 p23 = gemv_load_l2_f2(sp + 2);
-                v0 += p01.x;
-                v1 += p01.y;
-                v2 += p23.x;
-                v3 += p23.y;
-            }
-
-            __half2* dst2 = reinterpret_cast<__half2*>(y_out + static_cast<size_t>(m) * N + col);
-            if constexpr (FUSE_OUT_WHT) {
-                wht_128_wave32_f4(v0, v1, v2, v3, lane_id);
-                const __half2* svh2 = reinterpret_cast<const __half2*>(svh + col);
-                dst2[0] = __hmul2(__floats2half2_rn(v0, v1), svh2[0]);
-                dst2[1] = __hmul2(__floats2half2_rn(v2, v3), svh2[1]);
-            } else {
-                dst2[0] = __floats2half2_rn(v0, v1);
-                dst2[1] = __floats2half2_rn(v2, v3);
-            }
-        }
+        splitk_reduce<M_BATCH, K_WARPS, FUSE_OUT_WHT, true>(partial_out, y_out, svh, N, k_splits);
     }
 }
 
@@ -1273,17 +1298,27 @@ void launch_gemv_typed(
 
         if constexpr (FUSE_IN_WHT) {
             if (use_kw4) {
-                exl3_gemv_splitk_kernel<BITS, M_BATCH, 4, true, true, true>
+                constexpr bool separate = BITS == 8 && M_BATCH >= 3;
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 4, true, true, true, !separate>
                     <<<dim3(n_blocks, k_splits), dim3(1024), smem_sk, stream>>>(
                         d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
+                if constexpr (separate) {
+                    splitk_reduce_kernel<M_BATCH, 4><<<dim3(n_blocks), dim3(128 * M_BATCH), kred_bytes, stream>>>(
+                        d_partial, d_y_out, d_svh, N, k_splits);
+                }
             } else if (use_kw2) {
                 exl3_gemv_splitk_kernel<BITS, M_BATCH, 2, true, true, true>
                     <<<dim3(n_blocks, k_splits), dim3(512), smem_sk, stream>>>(
                         d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
             } else {
-                exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, true, true, true>
+                constexpr bool separate = BITS == 6 && M_BATCH >= 3;
+                exl3_gemv_splitk_kernel<BITS, M_BATCH, 1, true, true, true, !separate>
                     <<<dim3(n_blocks, k_splits), dim3(256), smem_sk, stream>>>(
                         d_trellis, d_x_in, d_suh, d_partial, d_y_out, d_svh, K, N, k_splits);
+                if constexpr (separate) {
+                    splitk_reduce_kernel<M_BATCH, 1><<<dim3(n_blocks), dim3(32 * M_BATCH), 0, stream>>>(
+                        d_partial, d_y_out, d_svh, N, k_splits);
+                }
             }
         } else if (stage_x_lds) {
             if (fuse_out_wht) {
@@ -1617,7 +1652,8 @@ void deltanet_in_proj_fused_kernel(
     __half* __restrict__ qkv_conv_out,
     __half* __restrict__ z_out,
     __half* __restrict__ a_out,
-    __half* __restrict__ b_out)
+    __half* __restrict__ b_out,
+    __half* __restrict__ first_qkv)
 {
     constexpr int BITS = 6;
     constexpr int K = 2048;
@@ -1773,6 +1809,9 @@ void deltanet_in_proj_fused_kernel(
         lds_barrier();
         if (tid < 128) {
             const int c = (local_blk << 7) + tid;
+            if constexpr (M_BATCH == 4) {
+                if (first_qkv) first_qkv[c] = s_conv[0][tid];
+            }
             __half* st = conv_state + static_cast<size_t>(c) * 3;
             const __half* cw = conv_w + static_cast<size_t>(c) * 4;
             const float w0 = __half2float(cw[0]);
@@ -1945,7 +1984,8 @@ void exl3_deltanet_in_proj_fused_fp16(
     __half* d_a_out,
     __half* d_b_out,
     int M,
-    hipStream_t stream)
+    hipStream_t stream,
+    __half* d_first_qkv)
 {
     const size_t x_lds_bytes = static_cast<size_t>(M) * 2048 * sizeof(__half);
     const size_t red_bytes   = static_cast<size_t>(2) * M * 128 * sizeof(float);
@@ -1956,19 +1996,19 @@ void exl3_deltanet_in_proj_fused_fp16(
         case 1: deltanet_in_proj_fused_kernel<1><<<grid, block, smem_bytes, stream>>>(
             w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
             d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
         case 2: deltanet_in_proj_fused_kernel<2><<<grid, block, smem_bytes, stream>>>(
             w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
             d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
         case 3: deltanet_in_proj_fused_kernel<3><<<grid, block, smem_bytes, stream>>>(
             w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
             d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
         case 4: deltanet_in_proj_fused_kernel<4><<<grid, block, smem_bytes, stream>>>(
             w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
             d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out); break;
+            d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
         default:
             throw std::invalid_argument("exl3_deltanet_in_proj_fused_fp16: M must be in [1..4]");
     }

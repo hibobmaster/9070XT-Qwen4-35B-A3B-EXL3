@@ -115,9 +115,8 @@ struct MoePrefillScratch {
     __half* shared_down_out = nullptr;    // [kMaxPrefillM, 2048]
 };
 
-// Expert-Grouped RDNA 4 (gfx1201) Native WMMA Prefill MoE for M in [1..256]:
-//   Groups routed token-expert assignments into 16x64 WMMA tiles per active expert so each
-//   expert's EXL3 trellis weights are read once across all tokens routed to it!
+// Grouped WMMA prefill for M in [1..512]. Each expert reuses decoded
+// weights across 16 or 32 routed rows per tile depending on batch size.
 void moe_prefill_wmma_exl3(
     const MoeLayerExl3Gpu& layer,
     const __half* d_x,                 // [M, K] FP16

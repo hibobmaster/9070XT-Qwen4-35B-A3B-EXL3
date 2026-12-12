@@ -92,7 +92,8 @@ void exl3_deltanet_in_proj_fused_fp16(
     __half* d_a_out,                 // [M, 32] FP16
     __half* d_b_out,                 // [M, 32] FP16
     int M,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    __half* d_first_qkv = nullptr);  // optional [8192] for M=4 speculative state recovery
 
 // Fused Full-Attention (QSA) Input Projections: q_proj + k_proj + v_proj + optional index_qk_proj (M in [1..4]):
 // Replaces 4 sequential kernels + split-K L2 atomic reductions with ONE single zero-atomic launch!
