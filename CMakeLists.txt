@@ -6,6 +6,29 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
+# ---------------------------------------------------------------------------
+# Windows (HIP SDK / MSVC-target clang) portability layer.
+# Native Linux build is unaffected: everything is guarded by WIN32.
+# ---------------------------------------------------------------------------
+if(WIN32)
+    set(WINCOMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/wincompat")
+    # Shadow headers for POSIX headers (sys/mman.h, io_uring, sockets, ...).
+    # Must come BEFORE the -isystem ROCm include path so they take precedence.
+    include_directories(BEFORE "${WINCOMPAT_DIR}")
+    # Global type/macros (ssize_t, sigaction, qw_aligned_free).
+    # Plain flag (no genex) because this whole block is WIN32-only.
+    add_compile_options("-include" "${WINCOMPAT_DIR}/win_compat.hpp")
+    # Winsock2 / Win32 libraries.
+    link_libraries(ws2_32)
+    # zlib + libwebpdevoder are only used by vision/image_decoder.cpp.
+    # Prebuilt MSVC libs are provided in wincompat/lib when available.
+    if(EXISTS "${WINCOMPAT_DIR}/lib/zlib.lib")
+        link_directories("${WINCOMPAT_DIR}/lib")
+        link_libraries(zlib webpdecoder)
+        include_directories(BEFORE "${WINCOMPAT_DIR}/include")
+    endif()
+endif()
+
 # Target AMD Radeon RX 9070 XT (RDNA 4 / gfx1201)
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
     set(CMAKE_HIP_ARCHITECTURES "gfx1201")
@@ -57,12 +80,21 @@ target_link_directories(qwen4_engine PUBLIC
     /opt/rocm/lib
 )
 
-target_link_libraries(qwen4_engine PUBLIC
-    hip::host
-    roc::rocblas
-    z
-    webpdecoder
-)
+if(WIN32)
+    target_link_libraries(qwen4_engine PUBLIC
+        hip::host
+        roc::rocblas
+        zlib
+        webpdecoder
+    )
+else()
+    target_link_libraries(qwen4_engine PUBLIC
+        hip::host
+        roc::rocblas
+        z
+        webpdecoder
+    )
+endif()
 target_link_libraries(qwen4_engine PRIVATE roc::rocprim)
 
 # Phase 1 Parity Test

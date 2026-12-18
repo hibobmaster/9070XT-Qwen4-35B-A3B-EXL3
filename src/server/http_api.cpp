@@ -1906,12 +1906,12 @@ int HttpApiServer::start_listening() {
 
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         std::perror("bind");
-        ::close(srv);
+        qw_close_socket(srv);
         return -1;
     }
     if (::listen(srv, 64) < 0) {
         std::perror("listen");
-        ::close(srv);
+        qw_close_socket(srv);
         return -1;
     }
 
@@ -1932,7 +1932,7 @@ void HttpApiServer::stop() {
     int fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
     if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+        qw_close_socket(fd);
     }
 }
 
@@ -1943,7 +1943,7 @@ void HttpApiServer::serve_forever(int control_fd) {
         int lfd = listen_fd_.load(std::memory_order_acquire);
         if (lfd < 0) break;
         if (control_fd >= 0) {
-            pollfd fds[] = {{control_fd, POLLIN, 0}, {lfd, POLLIN, 0}};
+            pollfd fds[] = {{static_cast<SOCKET>(control_fd), POLLIN, 0}, {static_cast<SOCKET>(lfd), POLLIN, 0}};
             int n = ::poll(fds, 2, -1);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0 || fds[0].revents || !(fds[1].revents & POLLIN)) break;
@@ -1969,14 +1969,14 @@ void HttpApiServer::serve_forever(int control_fd) {
             (void)send_openai_error(cli, 503, "Service Unavailable",
                                     "Server busy: too many concurrent connections",
                                     "server_error", "server_busy", false);
-            ::close(cli);
+            qw_close_socket(cli);
             continue;
         }
 
         active_conns_.fetch_add(1, std::memory_order_relaxed);
         std::thread([this, cli]() {
             handle_connection(cli);
-            ::close(cli);
+            qw_close_socket(cli);
             // The destructor can release the last reference as soon as it
             // observes zero. Finish touching this server under its wait lock.
             std::lock_guard<std::mutex> clk(conn_mu_);
