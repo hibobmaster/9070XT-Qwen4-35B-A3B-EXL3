@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QWEN4 · 实时监控</title>
+<style>
+  :root{
+    --bg:#080c14; --text:#e8eef9; --dim:#93a4bf; --dimmer:#64748b;
+    --line:rgba(148,163,184,.14);
+    --ok:#34d399; --off:#fb7185;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+    color:var(--text); min-height:100vh;
+    background:
+      radial-gradient(1100px 520px at 12% -8%, rgba(56,189,248,.13), transparent 60%),
+      radial-gradient(900px 500px at 95% 0%, rgba(167,139,250,.12), transparent 55%),
+      radial-gradient(800px 500px at 50% 110%, rgba(52,211,153,.08), transparent 60%),
+      var(--bg);
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1500px;margin:0 auto;padding:22px 26px 26px}
+
+  header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+  .brand{display:flex;align-items:center;gap:13px;min-width:300px}
+  .logo{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;
+    background:linear-gradient(140deg,#0ea5e9,#8b5cf6 60%,#ec4899);
+    box-shadow:0 8px 24px rgba(56,189,248,.28), inset 0 1px 0 rgba(255,255,255,.25);flex:none}
+  .logo svg{width:24px;height:24px}
+  h1{font-size:19px;margin:0;font-weight:650;letter-spacing:.01em}
+  .subtitle{font-size:12.5px;color:var(--dim);margin-top:3px;font-variant-numeric:tabular-nums;line-height:1.5}
+  .spacer{flex:1}
+  .status{display:flex;align-items:center;gap:8px;font-size:12.5px;padding:6px 12px 6px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(148,163,184,.06);color:var(--dim);white-space:nowrap}
+  .status i{width:8px;height:8px;border-radius:50%;background:#94a3b8;display:block}
+  .status.ok{color:#a7f3d0;border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.09)}
+  .status.ok i{background:var(--ok);box-shadow:0 0 0 3px rgba(52,211,153,.2);animation:breathe 2s infinite}
+  .status.off{color:#fecdd3;border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.1)}
+  .status.off i{background:var(--off);box-shadow:0 0 0 3px rgba(251,113,133,.2)}
+  @keyframes breathe{0%,100%{opacity:1}50%{opacity:.45}}
+
+  .keybox{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:-6px 0 16px;padding:10px 14px;
+    border:1px solid rgba(251,191,36,.35);background:rgba(251,191,36,.08);border-radius:12px;font-size:13px;color:#fde68a}
+  .keybox[hidden]{display:none}
+  .keybox input{flex:1;min-width:220px;background:rgba(8,12,20,.7);border:1px solid var(--line);border-radius:8px;
+    color:var(--text);padding:6px 10px;font:inherit;outline:none}
+  .keybox input:focus{border-color:rgba(251,191,36,.6)}
+  .keybox button{appearance:none;border:0;border-radius:8px;padding:6px 14px;font:inherit;cursor:pointer;
+    background:#fbbf24;color:#1c1917;font-weight:600}
+
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+  @media (max-width:1180px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media (max-width:760px){.grid{grid-template-columns:1fr}}
+
+  .card{
+    position:relative;padding:16px 18px 12px;border-radius:16px;
+    background:linear-gradient(155deg,rgba(23,32,52,.94),rgba(11,17,30,.96));
+    border:1px solid var(--line);
+    box-shadow:0 14px 34px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.04);
+    overflow:hidden;transition:opacity .25s, border-color .25s;
+    display:flex;flex-direction:column;min-height:252px;
+  }
+  .card::before{content:"";position:absolute;inset:0 0 auto 0;height:2px;
+    background:linear-gradient(90deg, transparent, var(--acc), transparent);opacity:.85}
+  .card::after{content:"";position:absolute;width:230px;height:230px;right:-100px;top:-120px;border-radius:50%;
+    background:radial-gradient(circle, var(--glow), transparent 68%);pointer-events:none}
+  body.offline .card[data-src="server"]{opacity:.5}
+
+  .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;position:relative;z-index:1}
+  .card-title{display:flex;align-items:center;gap:8px;font-size:12.5px;letter-spacing:.1em;color:#a9b9d3;font-weight:600}
+  .card-title svg{width:16px;height:16px;color:var(--acc);flex:none}
+
+  .chip{font-size:11px;line-height:1;padding:5px 9px;border-radius:999px;border:1px solid rgba(148,163,184,.22);
+    color:var(--dim);background:rgba(148,163,184,.06);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .chip.live{border-color:var(--acc);color:#fff;background:linear-gradient(90deg,var(--glow),rgba(255,255,255,.03));animation:chipPulse 1.4s ease-in-out infinite}
+  @keyframes chipPulse{0%,100%{opacity:1}50%{opacity:.62}}
+
+  .big{display:flex;align-items:baseline;gap:8px;line-height:1;position:relative;z-index:1}
+  .value{font-size:42px;font-weight:680;letter-spacing:-.025em;font-variant-numeric:tabular-nums;text-shadow:0 0 26px var(--glow)}
+  .unit{font-size:13.5px;color:var(--dim);font-weight:500;letter-spacing:.02em}
+
+  .sub{margin-top:9px;font-size:12.5px;line-height:1.6;color:var(--dim);min-height:40px;font-variant-numeric:tabular-nums;position:relative;z-index:1}
+  .sub b{color:#d7e3f7;font-weight:600}
+
+  .power-split{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px;position:relative;z-index:1}
+  .ps-item{border:1px solid rgba(148,163,184,.14);background:rgba(148,163,184,.05);border-radius:10px;padding:7px 10px;min-width:0}
+  .ps-label{display:block;font-size:11px;color:var(--dim);letter-spacing:.05em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ps-val{display:flex;align-items:baseline;gap:4px;margin-top:2px;font-variant-numeric:tabular-nums}
+  .ps-val b{font-size:19px;font-weight:650;color:#e8eef9;letter-spacing:-.01em;line-height:1.1}
+  .ps-val i{font-style:normal;font-size:11px;color:var(--dimmer)}
+  .ps-sub{display:block;font-size:10.5px;color:var(--dimmer);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:14px}
+  .ps-item.cpu{--dot:#f59e0b}
+  .ps-item.igpu{--dot:#38bdf8}
+  .ps-item .ps-label::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--dot);margin-right:5px;vertical-align:1px}
+
+  .bar{height:6px;border-radius:999px;background:rgba(148,163,184,.12);overflow:hidden;margin-top:10px;position:relative;z-index:1}
+  .bar i{display:block;height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--acc2),var(--acc));
+    box-shadow:0 0 12px var(--glow);transition:width .45s cubic-bezier(.3,.8,.3,1)}
+  .bar-label{display:flex;justify-content:space-between;gap:10px;font-size:10.5px;color:var(--dimmer);margin-top:4px;letter-spacing:.03em;position:relative;z-index:1}
+  .legend{display:flex;align-items:center;gap:4px;white-space:nowrap}
+  .legend i{display:inline-block;width:8px;height:3px;border-radius:2px;margin-left:5px}
+  .legend i:first-child{margin-left:0}
+
+  .spark{margin-top:auto;padding-top:10px;position:relative;z-index:1}
+  .spark canvas{display:block;width:100%;height:58px}
+
+  .foot{margin-top:18px;padding-top:12px;border-top:1px solid var(--line);font-size:11.5px;color:var(--dimmer);
+    display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12h3l2-5 4 10 2.5-7 1.5 2h5"/>
+        </svg>
+      </div>
+      <div>
+        <h1>QWEN4 · RX 9070 XT 实时监控</h1>
+        <div class="subtitle" id="subtitle">连接中…</div>
+      </div>
+    </div>
+    <div class="spacer"></div>
+    <div class="status" id="status"><i></i><span id="statusText">连接中…</span></div>
+  </header>
+
+  <div class="keybox" id="keybox" hidden>
+    <span>需要 API Key 才能读取 /stats/data：</span>
+    <input id="keyinput" type="password" placeholder="QWEN4_SESSION_KEY" autocomplete="off">
+    <button id="keybtn" type="button">连接</button>
+  </div>
+
+  <main class="grid" id="grid">
+
+    <!-- 1. Prefill speed -->
+    <section class="card" data-src="server" style="--acc:#38bdf8;--acc2:#0ea5e9;--glow:rgba(56,189,248,.20)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H11L10 22l9-12h-6.5z"/></svg>
+          <span>PREFILL 速度</span>
+        </div>
+        <span class="chip" id="chip-prefill">空闲</span>
+      </div>
+      <div class="big"><span class="value" id="v-prefill">—</span><span class="unit">tok/s</span></div>
+      <div class="sub" id="s-prefill">等待请求…</div>
+      <div class="spark"><canvas id="c-prefill"></canvas></div>
+    </section>
+
+    <!-- 2. Decode speed -->
+    <section class="card" data-src="server" style="--acc:#a78bfa;--acc2:#8b5cf6;--glow:rgba(167,139,250,.20)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 4.2v15.6a.8.8 0 0 0 1.22.68l12.4-7.8a.8.8 0 0 0 0-1.36L7.22 3.52A.8.8 0 0 0 6 4.2z"/></svg>
+          <span>DECODE 速度</span>
+        </div>
+        <span class="chip" id="chip-decode">空闲</span>
+      </div>
+      <div class="big"><span class="value" id="v-decode">—</span><span class="unit">tok/s</span></div>
+      <div class="sub" id="s-decode">等待请求…</div>
+      <div class="spark"><canvas id="c-decode"></canvas></div>
+    </section>
+
+    <!-- 3. Power: dGPU / CPU package / iGPU -->
+    <section class="card" data-src="local" style="--acc:#fb7185;--acc2:#f43f5e;--glow:rgba(251,113,133,.20)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v5M15 2v5"/><path d="M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v5"/></svg>
+          <span>独显功耗</span>
+        </div>
+        <span class="chip" id="chip-power">—</span>
+      </div>
+      <div class="big"><span class="value" id="v-power">—</span><span class="unit">W · RX 9070 XT</span></div>
+      <div class="sub" id="s-power">ADL PMLog 读取中…</div>
+      <div class="power-split">
+        <div class="ps-item cpu">
+          <span class="ps-label">CPU 封装</span>
+          <span class="ps-val"><b id="v-cpu-power">—</b><i>W</i></span>
+          <span class="ps-sub" id="s-cpu-extra">—</span>
+        </div>
+        <div class="ps-item igpu">
+          <span class="ps-label">核显 GFX</span>
+          <span class="ps-val"><b id="v-igpu-power">—</b><i>W</i></span>
+          <span class="ps-sub" id="s-igpu-extra">Radeon Graphics</span>
+        </div>
+      </div>
+      <div class="bar"><i id="bar-power"></i></div>
+      <div class="bar-label">
+        <span>独显整卡功耗</span>
+        <span class="legend"><i style="background:#fb7185"></i>独显<i style="background:#f59e0b"></i>CPU<i style="background:#38bdf8"></i>核显</span>
+      </div>
+      <div class="spark"><canvas id="c-power"></canvas></div>
+    </section>
+
+    <!-- 4. System RAM -->
+    <section class="card" data-src="local" style="--acc:#34d399;--acc2:#10b981;--glow:rgba(52,211,153,.20)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M4 9h3M4 12h3M4 15h3M17 9h3M17 12h3M17 15h3M9 4v3M12 4v3M15 4v3M9 17v3M12 17v3M15 17v3"/></svg>
+          <span>内存占用</span>
+        </div>
+        <span class="chip" id="chip-ram">系统 RAM</span>
+      </div>
+      <div class="big"><span class="value" id="v-ram">—</span><span class="unit">GiB</span></div>
+      <div class="sub" id="s-ram">读取中…</div>
+      <div class="bar"><i id="bar-ram"></i></div>
+      <div class="bar-label"><span>物理内存</span><span id="lbl-ram">—</span></div>
+      <div class="spark"><canvas id="c-ram"></canvas></div>
+    </section>
+
+    <!-- 5. VRAM -->
+    <section class="card" data-src="server" style="--acc:#fbbf24;--acc2:#f59e0b;--glow:rgba(251,191,36,.18)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="11" rx="2"/><path d="M7 17v3M17 17v3M7 10h4M14 10h3"/></svg>
+          <span>显存占用</span>
+        </div>
+        <span class="chip" id="chip-vram">HIP</span>
+      </div>
+      <div class="big"><span class="value" id="v-vram">—</span><span class="unit">GiB</span></div>
+      <div class="sub" id="s-vram">等待服务器…</div>
+      <div class="bar"><i id="bar-vram"></i></div>
+      <div class="bar-label"><span>显存总量</span><span id="lbl-vram">—</span></div>
+      <div class="spark"><canvas id="c-vram"></canvas></div>
+    </section>
+
+    <!-- 6. Context usage -->
+    <section class="card" data-src="server" style="--acc:#f472b6;--acc2:#ec4899;--glow:rgba(244,114,182,.18)">
+      <div class="card-head">
+        <div class="card-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9h16M8 13h8M8 16.5h5"/></svg>
+          <span>上下文占用</span>
+        </div>
+        <span class="chip" id="chip-ctx">空闲</span>
+      </div>
+      <div class="big"><span class="value" id="v-ctx">—</span><span class="unit">tokens</span></div>
+      <div class="sub" id="s-ctx">等待服务器…</div>
+      <div class="bar"><i id="bar-ctx"></i></div>
+      <div class="bar-label"><span>上下文窗口</span><span id="lbl-ctx">—</span></div>
+      <div class="spark"><canvas id="c-ctx"></canvas></div>
+    </section>
+
+  </main>
+
+  <footer class="foot">
+    <span>数据源：qwen4_server 内置遥测（速度、上下文、显存）· AMD ADL PMLog（独显/CPU/核显功耗、温度、风扇）· GlobalMemoryStatusEx（内存）</span>
+    <span>自动刷新 · 每 <b id="foot-interval">1.0</b> 秒</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var MAX_POINTS = 120;
+  var HIST = {
+    prefill: [], decode: [],
+    dgpu: [], cpu: [], igpu: [],
+    ram: [], vram: [], ctx: []
+  };
+  var COLORS = {
+    prefill: '#38bdf8', decode: '#a78bfa',
+    dgpu: '#fb7185', cpu: '#f59e0b', igpu: '#38bdf8',
+    ram: '#34d399', vram: '#fbbf24', ctx: '#f472b6'
+  };
+  var DEMO = location.protocol === 'file:' || new URLSearchParams(location.search).has('demo');
+  var KEY = (function () {
+    try {
+      var q = new URLSearchParams(location.search);
+      var k = q.get('key') || sessionStorage.getItem('q4statskey') || '';
+      if (q.get('key')) sessionStorage.setItem('q4statskey', q.get('key'));
+      return k;
+    } catch (e) { return ''; }
+  })();
+  var refreshMs = 1000;
+  var pollTimer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function isNum(v) { return v !== null && v !== undefined && isFinite(v); }
+  function num(v, d) {
+    if (!isNum(v)) return '—';
+    return Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+  function int(v) {
+    if (!isNum(v)) return '—';
+    return Math.round(Number(v)).toLocaleString('en-US');
+  }
+  function gib(bytes, d) { return isNum(bytes) ? num(bytes / 1073741824, d) : '—'; }
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+  function setText(id, t) { var el = $(id); if (el && el.textContent !== t) el.textContent = t; }
+  function setHTML(id, t) { var el = $(id); if (el && el.innerHTML !== t) el.innerHTML = t; }
+  function setBar(id, pct) { var el = $(id); if (el) el.style.width = clamp(pct, 0, 100).toFixed(1) + '%'; }
+  function setChip(id, text, cls) {
+    var el = $(id); if (!el) return;
+    if (el.textContent !== text) el.textContent = text;
+    el.className = 'chip' + (cls ? ' ' + cls : '');
+  }
+  function push(key, v) {
+    if (!isNum(v)) return;
+    var a = HIST[key]; if (!a) return;
+    a.push(Number(v));
+    if (a.length > MAX_POINTS) a.shift();
+  }
+  function hexA(hex, a) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(hex); if (!m) return hex;
+    var n = parseInt(m[1], 16);
+    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
+  }
+  function fmtAxis(v) {
+    if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+    if (v >= 10000) return (v / 1000).toFixed(0) + 'k';
+    if (v >= 100) return String(Math.round(v));
+    return String(Math.round(v * 10) / 10);
+  }
+
+  function setupCanvas(canvasId) {
+    var cv = $(canvasId); if (!cv) return null;
+    var dpr = window.devicePixelRatio || 1;
+    var w = cv.clientWidth || 320, h = cv.clientHeight || 58;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    }
+    var c = cv.getContext('2d');
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, w, h);
+    c.strokeStyle = 'rgba(148,163,184,.13)'; c.lineWidth = 1;
+    for (var gi = 1; gi <= 2; gi++) {
+      var gy = Math.round(4 + (h - 8) * gi / 3) + .5;
+      c.beginPath(); c.moveTo(0, gy); c.lineTo(w, gy); c.stroke();
+    }
+    return { c: c, w: w, h: h };
+  }
+
+  function drawSpark(canvasId, series) {
+    // series: [{data:[...], color:'#hex', fill:true|false}]
+    var g = setupCanvas(canvasId); if (!g) return;
+    var c = g.c, w = g.w, h = g.h;
+    var all = [];
+    series.forEach(function (s) { if (s.data && s.data.length) all = all.concat(s.data); });
+    if (all.length < 2) return;
+    var pad = 5, top = 6, bottom = h - 2, plotH = bottom - top;
+    var mn = Math.min.apply(null, all), mx = Math.max.apply(null, all);
+    mn = Math.min(0, mn);
+    if (mx - mn < 1e-9) mx = mn + 1;
+    var span = mx - mn;
+    var Y = function (v) { return top + plotH * (1 - (v - mn) / span); };
+
+    series.forEach(function (s) {
+      var data = s.data || [];
+      if (data.length < 2) return;
+      var n = data.length;
+      var X = function (i) { return pad + (w - pad * 2) * i / (n - 1); };
+      if (s.fill) {
+        var lg = c.createLinearGradient(0, top, 0, bottom);
+        lg.addColorStop(0, hexA(s.color, 0.28)); lg.addColorStop(1, hexA(s.color, 0.0));
+        c.beginPath();
+        c.moveTo(X(0), bottom);
+        for (var i = 0; i < n; i++) c.lineTo(X(i), Y(data[i]));
+        c.lineTo(X(n - 1), bottom);
+        c.closePath();
+        c.fillStyle = lg; c.fill();
+      }
+      c.beginPath();
+      for (var j = 0; j < n; j++) {
+        var x = X(j), y = Y(data[j]);
+        if (j === 0) c.moveTo(x, y); else c.lineTo(x, y);
+      }
+      c.strokeStyle = s.color; c.lineWidth = 2; c.lineJoin = 'round'; c.lineCap = 'round';
+      c.shadowColor = hexA(s.color, 0.5); c.shadowBlur = 6;
+      c.stroke();
+      c.shadowBlur = 0;
+      c.beginPath(); c.arc(X(n - 1), Y(data[n - 1]), 2.4, 0, Math.PI * 2);
+      c.fillStyle = s.color; c.fill();
+    });
+
+    c.fillStyle = 'rgba(148,163,184,.55)';
+    c.font = '10px ui-monospace, Consolas, monospace';
+    c.textAlign = 'right'; c.textBaseline = 'top';
+    c.fillText(fmtAxis(mx), w - 1, 0);
+  }
+
+  function redraw() {
+    drawSpark('c-prefill', [{ data: HIST.prefill, color: COLORS.prefill, fill: true }]);
+    drawSpark('c-decode', [{ data: HIST.decode, color: COLORS.decode, fill: true }]);
+    drawSpark('c-power', [
+      { data: HIST.dgpu, color: COLORS.dgpu, fill: true },
+      { data: HIST.cpu, color: COLORS.cpu, fill: false },
+      { data: HIST.igpu, color: COLORS.igpu, fill: false }
+    ]);
+    drawSpark('c-ram', [{ data: HIST.ram, color: COLORS.ram, fill: true }]);
+    drawSpark('c-vram', [{ data: HIST.vram, color: COLORS.vram, fill: true }]);
+    drawSpark('c-ctx', [{ data: HIST.ctx, color: COLORS.ctx, fill: true }]);
+  }
+
+  function applyHardware(d) {
+    /* ---- Discrete GPU ---- */
+    if (d.has_dgpu) {
+      push('dgpu', d.dgpu_power_w);
+      setText('v-power', int(d.dgpu_power_w));
+      setChip('chip-power', 'ADL PMLog', '');
+      var bits = [];
+      if (d.dgpu_temp_edge_c) bits.push('核心 ' + d.dgpu_temp_edge_c + '°C');
+      if (d.dgpu_temp_hotspot_c) bits.push('热点 ' + d.dgpu_temp_hotspot_c + '°C');
+      if (d.dgpu_temp_mem_c) bits.push('显存 ' + d.dgpu_temp_mem_c + '°C');
+      var fan = '';
+      if (d.dgpu_fan_rpm) fan += int(d.dgpu_fan_rpm) + ' RPM';
+      if (d.dgpu_fan_pct) fan += (fan ? ' ' : '') + '(' + d.dgpu_fan_pct + '%)';
+      if (fan) bits.push('风扇 ' + fan);
+      setHTML('s-power', bits.length ? bits.join(' · ') : '传感器已连接');
+      setBar('bar-power', d.dgpu_power_w / 400 * 100);
+    } else {
+      setText('v-power', '—');
+      setChip('chip-power', '不可用', '');
+      setHTML('s-power', '未检测到 ADL 独显传感器');
+      setBar('bar-power', 0);
+    }
+    /* ---- CPU package + iGPU (APU adapter) ---- */
+    if (d.has_igpu) {
+      push('cpu', d.cpu_power_w);
+      push('igpu', d.igpu_power_w);
+      setText('v-cpu-power', int(d.cpu_power_w));
+      setText('v-igpu-power', int(d.igpu_power_w));
+      var cs = [];
+      if (d.cpu_temp_c) cs.push(d.cpu_temp_c + '°C');
+      if (d.cpu_soc_power_w) cs.push('SoC ' + d.cpu_soc_power_w + ' W');
+      setHTML('s-cpu-extra', cs.length ? cs.join(' · ') : '—');
+    } else {
+      setText('v-cpu-power', '—');
+      setText('v-igpu-power', '—');
+      setHTML('s-cpu-extra', '—');
+    }
+    /* ---- System RAM ---- */
+    if (d.has_ram) {
+      var rg = d.ram_used_bytes / 1073741824;
+      push('ram', rg);
+      setText('v-ram', num(rg, 2));
+      setHTML('s-ram', '已用 <b>' + num(rg, 2) + '</b> / ' + gib(d.ram_total_bytes, 2) +
+        ' GiB · 占 <b>' + num(d.ram_pct, 1) + '%</b>');
+      setBar('bar-ram', d.ram_pct);
+      setText('lbl-ram', num(d.ram_pct, 1) + '% 已用 · ' + gib(d.ram_used_bytes, 1) + ' / ' + gib(d.ram_total_bytes, 1) + ' GiB');
+    }
+  }
+
+  function applyEngine(d) {
+    var active = (Number(d.active_requests) || 0) > 0;
+    var phase = d.phase || 'idle';
+
+    /* ---- VRAM ---- */
+    push('vram', d.vram_used_gib);
+    setText('v-vram', num(d.vram_used_gib, 2));
+    setHTML('s-vram', '已用 <b>' + num(d.vram_used_gib, 2) + '</b> / ' + num(d.vram_total_gib, 2) +
+      ' GiB · 占 <b>' + num(d.vram_used_pct, 1) + '%</b><br>HIP 空闲 ' + num(d.vram_free_gib, 2) + ' GiB');
+    setBar('bar-vram', d.vram_used_pct);
+    setText('lbl-vram', num(d.vram_used_pct, 1) + '% · 总量 ' + num(d.vram_total_gib, 2) + ' GiB');
+
+    /* ---- Prefill speed (live progress from engine atomics) ---- */
+    var pf = Number(d.prefill_tok_s) || 0;
+    var total = Number(d.prefill_total) || 0;
+    var done = Number(d.prefill_done) || 0;
+    var prompt = Number(d.prompt_tokens) || 0;
+    var cached = Number(d.cached_tokens) || 0;
+    var pms = Number(d.prefill_ms) || 0;
+
+    if (active && phase === 'prefill') {
+      if (total > 0) {
+        var pct = clamp(done / total * 100, 0, 100);
+        setText('v-prefill', pf > 0 ? num(pf, 0) : '—');
+        if (pf > 0) push('prefill', pf);
+        setChip('chip-prefill', 'PREFILL 中 · ' + pct.toFixed(0) + '%', 'live');
+        setHTML('s-prefill',
+          '已预填 <b>' + int(done) + '</b> / ' + int(total) + ' tok · 用时 <b>' + num(pms, 0) + '</b> ms<br>' +
+          '提示总长 <b>' + int(prompt) + '</b> tok' +
+          (cached > 0 ? ' · 前缀缓存命中 <b>' + int(cached) + '</b> tok' : ''));
+      } else {
+        setText('v-prefill', '—');
+        setChip('chip-prefill', 'PREFILL 中', 'live');
+        setHTML('s-prefill', '正在准备预填充 <b>' + int(prompt) + '</b> tok…');
+      }
+    } else if (prompt > 0 && total === 0) {
+      setText('v-prefill', '—');
+      setChip('chip-prefill', '前缀缓存命中', '');
+      setHTML('s-prefill',
+        '提示 <b>' + int(prompt) + '</b> tok 全部命中前缀缓存，无需预填<br>' +
+        'TTFT <b>' + num(d.ttft_ms, 1) + '</b> ms' +
+        (phase === 'decode' && active ? ' · 正在 decode' : ''));
+    } else if (total > 0) {
+      setText('v-prefill', pf > 0 ? num(pf, 0) : '—');
+      if (pf > 0) push('prefill', pf);
+      setChip('chip-prefill', active ? '本请求已预填' : '最近一次', '');
+      setHTML('s-prefill',
+        '预填 <b>' + int(done) + '</b> tok · 用时 <b>' + num(pms, 0) + '</b> ms' +
+        (pf > 0 ? ' · <b>' + num(pf, 0) + '</b> tok/s' : '') + '<br>' +
+        '提示 <b>' + int(prompt) + '</b> tok' +
+        (cached > 0 ? ' · 缓存命中 <b>' + int(cached) + '</b> tok' : '') +
+        ' · TTFT ' + num(d.ttft_ms, 1) + ' ms');
+    } else {
+      setText('v-prefill', '—');
+      setChip('chip-prefill', active ? '等待开始' : '空闲', '');
+      setHTML('s-prefill', '等待请求…');
+    }
+
+    /* ---- Decode speed ---- */
+    var df = Number(d.decode_tok_s) || 0;
+    var gen = Number(d.generated_tokens) || 0;
+    if (df > 0 || phase === 'decode') push('decode', df);
+    setText('v-decode', df > 0 ? num(df, 1) : '—');
+    if (active && phase === 'decode') setChip('chip-decode', 'DECODE 中', 'live');
+    else if (active) setChip('chip-decode', phase === 'prefill' ? '等待首 token' : '处理中', '');
+    else setChip('chip-decode', (Number(d.requests_total) || 0) > 0 ? '最近一次' : '空闲', '');
+    if ((Number(d.requests_total) || 0) > 0 || active) {
+      setHTML('s-decode',
+        '已生成 <b>' + int(gen) + '</b> tok · decode <b>' + num(d.decode_ms, 0) + '</b> ms<br>' +
+        '投机接受 <b>' + ((Number(d.spec_drafted) || 0) > 0 ? num(d.spec_accept_pct, 1) + '%' : '—') +
+        '</b> · 全局均速 <b>' + num(d.avg_decode_tok_s, 1) + '</b> tok/s');
+    } else {
+      setHTML('s-decode', '等待请求…');
+    }
+
+    /* ---- Context usage ---- */
+    var cap = Number(d.ctx_capacity) || 0;
+    var ctx = Number(d.ctx_tokens) || 0;
+    push('ctx', ctx);
+    setText('v-ctx', int(ctx));
+    if (cap > 0) {
+      setChip('chip-ctx', active ? (phase === 'decode' ? 'DECODE 中' : 'PREFILL 中') : '空闲', active ? 'live' : '');
+      setHTML('s-ctx',
+        '上下文 <b>' + int(ctx) + '</b> / ' + int(cap) + ' tok · 占 <b>' + num(d.ctx_pct, 1) + '%</b><br>' +
+        '提示 ' + int(prompt) + ' + 生成 ' + int(gen) +
+        ' · KV 页 ' + int(d.kv_pages_used) + '/' + int(d.kv_pages_total));
+      setBar('bar-ctx', d.ctx_pct);
+      setText('lbl-ctx', num(d.ctx_pct, 1) + '% · 上限 ' + int(cap) + ' tok');
+    }
+  }
+
+  function apply(d) {
+    var ok = !!d.online;
+    document.body.classList.toggle('offline', !ok);
+    var stamp = new Date((d.ts || Date.now() / 1000) * 1000).toTimeString().slice(0, 8);
+    var pill = $('status');
+    if (ok) {
+      pill.className = 'status ok';
+      setText('statusText', '在线');
+      refreshMs = clamp(Number(d.refresh_ms) || 1000, 250, 5000);
+      setText('foot-interval', (refreshMs / 1000).toFixed(1));
+      var parts = [d.model || 'qwen4', d.gpu || '', '请求 ' + int(d.requests_total) + ' 次',
+                   '平均 decode ' + num(d.avg_decode_tok_s, 1) + ' tok/s'];
+      if ((Number(d.spec_drafted) || 0) > 0) parts.push('投机接受 ' + num(d.spec_accept_pct, 1) + '%');
+      parts.push('最近刷新 ' + stamp);
+      setText('subtitle', parts.filter(Boolean).join(' · '));
+      applyHardware(d);
+      applyEngine(d);
+    } else {
+      pill.className = 'status off';
+      setText('statusText', '服务器离线');
+      setText('subtitle', '无法连接 qwen4_server' + (d.error ? '（' + d.error + '）' : '') +
+        ' · 重试中 · ' + stamp);
+      setChip('chip-prefill', '离线', '');
+      setChip('chip-decode', '离线', '');
+      setChip('chip-ctx', '离线', '');
+    }
+    redraw();
+  }
+
+  /* ---------------- Demo data (file:// preview or ?demo=1) ---------------- */
+  var demoN = 0;
+  function demoData() {
+    demoN++;
+    var t = demoN;
+    var active = (t % 24) !== 0;
+    var asic = Math.round(235 + 65 * Math.sin(t / 5) + (active ? 30 : -40) + (Math.random() - .5) * 6);
+    var cpu = Math.round(58 + 14 * Math.sin(t / 7) + (Math.random() - .5) * 4);
+    var igpu = Math.round(12 + 4 * Math.sin(t / 6) + Math.random() * 2);
+    var gen = active ? 128 + (t % 40) : 214;
+    var prompt = 18422;
+    var ctx = prompt + gen;
+    return {
+      ts: Date.now() / 1000, refresh_ms: 1000, online: true,
+      model: 'Qwen4-35B-A3B-EXL3-16GB', gpu: 'gfx1201',
+      vram_total_gib: 15.92, vram_free_gib: 1.2, vram_used_gib: 14.72, vram_used_pct: 92.5,
+      has_ram: true, ram_total_bytes: 65940123648,
+      ram_used_bytes: (44.2 + Math.sin(t / 9) * 0.4) * 1073741824, ram_pct: 67.1,
+      has_dgpu: true, dgpu_power_w: asic, dgpu_temp_edge_c: 57, dgpu_temp_mem_c: 68,
+      dgpu_temp_hotspot_c: 74, dgpu_fan_rpm: 1180, dgpu_fan_pct: 28, dgpu_activity_pct: 96,
+      dgpu_gfxclk_mhz: 2850, dgpu_memclk_mhz: 2505,
+      has_igpu: true, cpu_power_w: cpu, igpu_power_w: igpu, cpu_soc_power_w: 16,
+      cpu_temp_c: 52, cpu_soc_temp_c: 49,
+      phase: active ? 'decode' : 'idle', active_requests: active ? 1 : 0,
+      prompt_tokens: prompt, prefilled_tokens: prompt, prefill_total: prompt, prefill_done: prompt,
+      prefill_ms: 5860.0, prefill_tok_s: prompt / 5.86, cached_tokens: 0,
+      generated_tokens: gen, ctx_tokens: ctx, ctx_capacity: 1048576, ctx_pct: ctx / 1048576 * 100,
+      ttft_ms: 5920.4, decode_ms: active ? (t % 17 + 8) * 120.0 : 684.0, total_ms: 6600.0,
+      decode_tok_s: active ? 250 + 55 * Math.sin(t / 6) + (Math.random() - .5) * 18 : 318.5,
+      requests_total: 7, completion_tokens_total: 1340, avg_ttft_ms: 5920.4, avg_decode_tok_s: 301.7,
+      spec_drafted: 529, spec_accepted: 417, spec_accept_pct: 78.8,
+      kv_pages_used: 214, kv_pages_total: 20480, last_finished_unix_ms: Date.now()
+    };
+  }
+  function seedDemo() {
+    for (var i = 0; i < 70; i++) {
+      HIST.prefill.push(2800 + Math.sin(i / 8) * 260 + Math.random() * 180);
+      HIST.decode.push(295 + 45 * Math.sin(i / 5) + Math.random() * 14);
+      HIST.dgpu.push(240 + 55 * Math.sin(i / 6) + Math.random() * 10);
+      HIST.cpu.push(58 + 11 * Math.sin(i / 7) + Math.random() * 4);
+      HIST.igpu.push(12 + 3 * Math.sin(i / 6) + Math.random() * 2);
+      HIST.ram.push(44.2 + Math.sin(i / 9) * 0.5);
+      HIST.vram.push(14.72 + Math.sin(i / 11) * 0.03);
+      HIST.ctx.push(18422 + i * 6);
+    }
+    HIST.prefill = HIST.prefill.slice(-MAX_POINTS);
+  }
+
+  async function poll() {
+    var d;
+    if (DEMO) {
+      d = demoData();
+    } else {
+      try {
+        var headers = {};
+        if (KEY) headers['Authorization'] = 'Bearer ' + KEY;
+        var ctrl = new AbortController();
+        var to = setTimeout(function () { ctrl.abort(); }, 1500);
+        var res = await fetch('/stats/data?t=' + Date.now(), { cache: 'no-store', headers: headers, signal: ctrl.signal });
+        clearTimeout(to);
+        if (res.status === 401) {
+          $('keybox').hidden = false;
+          throw new Error('401 需要 API Key');
+        }
+        d = await res.json();
+      } catch (e) {
+        d = { online: false, ts: Date.now() / 1000, error: String((e && e.message) || e) };
+      }
+    }
+    apply(d);
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, refreshMs);
+  }
+
+  $('keybtn').addEventListener('click', function () {
+    var v = $('keyinput').value.trim();
+    if (!v) return;
+    try { sessionStorage.setItem('q4statskey', v); } catch (e) {}
+    KEY = v;
+    $('keybox').hidden = true;
+    refreshMs = 1000;
+    poll();
+  });
+  $('keyinput').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') $('keybtn').click();
+  });
+  window.addEventListener('resize', redraw);
+
+  if (DEMO) seedDemo();
+  poll();
+})();
+</script>
+</body>
+</html>

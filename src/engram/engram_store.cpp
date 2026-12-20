@@ -307,15 +307,15 @@ void TieredEngramStore::reset_state() {
         d_head_bias_ = nullptr;
     }
     if (cache_slab_) {
-        std::free(cache_slab_);
+        qw_aligned_free(cache_slab_);
         cache_slab_ = nullptr;
     }
     if (trellis_ram_alloc_) {
-        std::free(trellis_ram_alloc_);
+        qw_aligned_free(trellis_ram_alloc_);
         trellis_ram_alloc_ = nullptr;
     }
     if (cold_page_buf_) {
-        std::free(cold_page_buf_);
+        qw_aligned_free(cold_page_buf_);
         cold_page_buf_ = nullptr;
     }
     reader_.close();
@@ -649,7 +649,7 @@ void TieredEngramStore::gather_trellis_full_ram_cold_to_pinned(
             if (posix_memalign(&buffer, 4096, pages.size() * 4096u) != 0) {
                 throw std::runtime_error("TieredEngramStore: cold page allocation failed");
             }
-            std::free(cold_page_buf_);
+            qw_aligned_free(cold_page_buf_);
             cold_page_buf_ = static_cast<uint8_t*>(buffer);
             cold_page_cap_ = pages.size();
         }
@@ -1274,7 +1274,7 @@ bool TieredEngramStore::try_stage_cached_batch(
                 // The worker has finished its pending gather and will no longer
                 // need the temporary NVMe staging buffer.
                 if (cold_page_buf_) {
-                    std::free(cold_page_buf_);
+                    qw_aligned_free(cold_page_buf_);
                     cold_page_buf_ = nullptr;
                     cold_page_cap_ = 0;
                 }

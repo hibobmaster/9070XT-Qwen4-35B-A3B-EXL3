@@ -1,5 +1,6 @@
 #include "model/qwen4_model.hpp"
 #include "kernels/exl3_codebook.cuh"
+#include "core/qprof.hpp"
 
 #include <immintrin.h>
 
@@ -154,6 +155,16 @@ void Qwen4DecodeEngine::free_all() {
     d_hc_mix_logits_ = nullptr;
     d_hc_inject_w_ = nullptr;
     d_y_rot_ = nullptr;
+    d_i8_plane_ = nullptr;
+    d_i8_q_ = nullptr;
+    d_i8_s_ = nullptr;
+    d_qsa_rope_table_ = nullptr;
+    d_hc_q_ = nullptr;
+    d_hc_sx_ = nullptr;
+    d_hc_mid_q_ = nullptr;
+    d_hc_mid_sx_ = nullptr;
+    i8_plane_bytes_ = 0;
+    i8_q_bytes_ = 0;
     d_q_raw_ = nullptr;
     d_attn_gate_ = nullptr;
     d_idx_qk_ = nullptr;
@@ -183,6 +194,14 @@ void Qwen4DecodeEngine::free_all() {
     max_kv_pages_ = 0;
     max_compressed_blocks_ = 0;
     kv_page_bytes_per_layer_ = 0;
+    d_kv_stage_k_ = nullptr;
+    d_kv_stage_v_ = nullptr;
+    d_stage_bt_ = nullptr;
+    d_stage_list_ = nullptr;
+    d_stage_count_ = nullptr;
+    kv_stage_cap_blocks_ = 0;
+    kv_stage_max_blocks_ = 0;
+    qsa_union_ = QsaSparseUnionScratch{};
 
     if (engram_ready_ev_) { (void)hipEventDestroy(engram_ready_ev_); engram_ready_ev_ = nullptr; }
     if (engram_consumed_ev_) { (void)hipEventDestroy(engram_consumed_ev_); engram_consumed_ev_ = nullptr; }
@@ -210,6 +229,10 @@ void Qwen4DecodeEngine::free_all() {
         if (p) (void)hipFree(p);
     }
     owned_gpu_ptrs_.clear();
+    for (void* p : owned_host_ptrs_) {
+        if (p) (void)hipHostFree(p);
+    }
+    owned_host_ptrs_.clear();
     layers_.clear();
     d_dn_states_.clear();
     d_conv_states_.clear();
@@ -444,6 +467,16 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_x_norm_        = gpu_alloc<__half>(PM * D);
     d_x_rot_         = gpu_alloc<__half>(PM * 8192);
     d_y_rot_         = gpu_alloc<__half>(PM * 8192);
+    i8_plane_bytes_  = 32ull << 20;
+    i8_q_bytes_      = static_cast<size_t>(PM) * 4096;
+    d_i8_plane_      = gpu_alloc<int8_t>(i8_plane_bytes_);
+    d_i8_q_          = gpu_alloc<int8_t>(i8_q_bytes_);
+    d_i8_s_          = gpu_alloc<float>(PM);
+    d_qsa_rope_table_ = gpu_alloc<float>(static_cast<size_t>(PM) * 64);
+    d_hc_q_          = gpu_alloc<int8_t>(static_cast<size_t>(PM) * 8192);
+    d_hc_sx_         = gpu_alloc<float>(static_cast<size_t>(PM) * 4);
+    d_hc_mid_q_      = gpu_alloc<int8_t>(static_cast<size_t>(PM) * 256);
+    d_hc_mid_sx_     = gpu_alloc<float>(PM);
     d_sub_out_       = gpu_alloc<__half>(PM * D);
     // Mutually exclusive sublayer activations & MoE sorted scratch aliased into d_sublayer_arena_:
     d_qkv_           = reinterpret_cast<__half*>(d_sublayer_arena_ + 0);
@@ -529,6 +562,17 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     moe_prefill_scratch_.shared_gate_out = gpu_alloc<__half>(PM * 512);
     moe_prefill_scratch_.shared_up_out   = gpu_alloc<__half>(PM * 512);
     moe_prefill_scratch_.shared_down_out = gpu_alloc<__half>(PM * D);
+    moe_prefill_scratch_.sorted_q_a      = reinterpret_cast<int8_t*>(moe_prefill_scratch_.sorted_buf_a);
+    moe_prefill_scratch_.sorted_q_b      = reinterpret_cast<int8_t*>(moe_prefill_scratch_.sorted_buf_b);
+    moe_prefill_scratch_.sorted_q_inter  = reinterpret_cast<int8_t*>(moe_prefill_scratch_.sorted_buf_b);
+    moe_prefill_scratch_.sx_a            = gpu_alloc<float>(MoePrefillScratch::kMaxAssign);
+    moe_prefill_scratch_.sx_b            = gpu_alloc<float>(MoePrefillScratch::kMaxAssign);
+    moe_prefill_scratch_.sx_inter        = gpu_alloc<float>(MoePrefillScratch::kMaxAssign);
+    moe_prefill_scratch_.i8_plane        = d_i8_plane_;
+    moe_prefill_scratch_.i8_q            = d_i8_q_;
+    moe_prefill_scratch_.i8_s            = d_i8_s_;
+    moe_prefill_scratch_.i8_plane_bytes  = i8_plane_bytes_;
+    moe_prefill_scratch_.i8_q_bytes      = i8_q_bytes_;
 
     // Paged INT4 KV Cache page table + QSA Compressed Indexer + Split-K scratch
     d_page_table_ = gpu_alloc<int32_t>(max_kv_pages_);
@@ -609,30 +653,58 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
 
     const size_t groups_per_page = static_cast<size_t>(cfg_.qsa.page_tokens) *
                                    cfg_.qsa.num_kv_heads * (cfg_.qsa.head_dim / 32);
-    kv_page_bytes_per_layer_ = groups_per_page * sizeof(Int4Group32);
+    const bool kv_i8 = cfg_.kv_int8;
+    const size_t kv_group_bytes = kv_i8 ? sizeof(Int8Group32) : sizeof(Int4Group32);
+    kv_page_bytes_per_layer_ = groups_per_page * kv_group_bytes;
     const size_t kv_groups = static_cast<size_t>(max_kv_pages_) * groups_per_page;
 
-    d_mtp_k_pages_ = gpu_alloc<Int4Group32>(kv_groups);
-    d_mtp_v_pages_ = gpu_alloc<Int4Group32>(kv_groups);
+    // KVMem-style host tier: optionally back the KV page arrays with pinned host
+    // memory (device-accessible zero-copy) instead of VRAM.
+    const bool kvmem_host_kv = cfg_.kvmem_host_kv;
+    if (kvmem_host_kv) {
+        const size_t kv_host_bytes = kv_groups * kv_group_bytes * 2 *
+                                     static_cast<size_t>(cfg_.num_layers / cfg_.full_attention_interval + 1);
+        std::printf("[KVMEM] host-KV mode: %zu full-attn layers + MTP -> %.1f MiB pinned host KV (VRAM freed)\n",
+                    static_cast<size_t>(cfg_.num_layers / cfg_.full_attention_interval),
+                    kv_host_bytes / (1024.0 * 1024.0));
+    }
+    if (kv_i8) {
+        std::printf("[KVMEM] KV dtype: INT8 group-32 (36 B/group, %.1f MiB per full-attn layer page pool)\n",
+                    static_cast<double>(kv_groups * kv_group_bytes) / (1024.0 * 1024.0));
+    }
+    auto alloc_kv_groups = [&](size_t groups) -> void* {
+        const size_t bytes = groups * kv_group_bytes;
+        if (kvmem_host_kv) {
+            void* p = nullptr;
+            HIP_CHECK(hipHostMalloc(&p, bytes, hipHostMallocDefault));
+            owned_host_ptrs_.push_back(p);
+            std::memset(p, 0x77, bytes);
+            return p;
+        }
+        void* p = nullptr;
+        HIP_CHECK(hipMalloc(&p, bytes));
+        owned_gpu_ptrs_.push_back(p);
+        HIP_CHECK(hipMemset(p, 0x77, bytes));
+        return p;
+    };
+
+    d_mtp_k_pages_ = alloc_kv_groups(kv_groups);
+    d_mtp_v_pages_ = alloc_kv_groups(kv_groups);
     d_mtp_idx_k_cache_ = gpu_alloc<Int8Vec128>(max_compressed_blocks_);
     d_mtp_idx_k_tail_  = reinterpret_cast<QsaIndexerTailState*>(d_recurrent_slab_ + mtp_idx_tail_off);
     d_last_hidden_streams_ = reinterpret_cast<__half*>(d_recurrent_slab_ + last_hid_off);
-    HIP_CHECK(hipMemset(d_mtp_k_pages_, 0x77, kv_groups * sizeof(Int4Group32)));
-    HIP_CHECK(hipMemset(d_mtp_v_pages_, 0x77, kv_groups * sizeof(Int4Group32)));
     HIP_CHECK(hipMemset(d_mtp_idx_k_cache_, 0, static_cast<size_t>(max_compressed_blocks_) * sizeof(Int8Vec128)));
 
-    std::vector<Int4Group32*> full_k_list;
-    std::vector<Int4Group32*> full_v_list;
+    std::vector<void*> full_k_list;
+    std::vector<void*> full_v_list;
     std::vector<Int8Vec128*> full_idx_list;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         bool is_full = ((l + 1) % cfg_.full_attention_interval == 0);
         if (is_full) {
-            d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
-            d_v_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+            d_k_pages_[l] = alloc_kv_groups(kv_groups);
+            d_v_pages_[l] = alloc_kv_groups(kv_groups);
             d_idx_k_caches_[l] = gpu_alloc<Int8Vec128>(max_compressed_blocks_);
             d_idx_k_tails_[l]  = reinterpret_cast<QsaIndexerTailState*>(d_recurrent_slab_ + idx_tail_offs[l]);
-            HIP_CHECK(hipMemset(d_k_pages_[l], 0x77, kv_groups * sizeof(Int4Group32)));
-            HIP_CHECK(hipMemset(d_v_pages_[l], 0x77, kv_groups * sizeof(Int4Group32)));
             HIP_CHECK(hipMemset(d_idx_k_caches_[l], 0,
                                 static_cast<size_t>(max_compressed_blocks_) * sizeof(Int8Vec128)));
             full_k_list.push_back(d_k_pages_[l]);
@@ -651,6 +723,55 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     prefix_cache_.init(cfg_.prefix_cache, max_kv_pages_, cfg_.qsa.page_tokens,
                        recurrent_slab_bytes_, kv_page_bytes_per_layer_,
                        std::move(full_k_list), std::move(full_v_list), std::move(full_idx_list));
+
+    // Prefill KV staging: a VRAM pool holding the 4-token KV blocks the QSA indexer
+    // selects for the current chunk, so the sparse/dense prefill attention kernels read
+    // VRAM instead of the pinned host KV mirror over PCIe.
+    if (kvmem_host_kv && cfg_.kv_stage_mb > 0) {
+        const size_t block_groups = static_cast<size_t>(cfg_.qsa.indexer_compress_ratio) *
+                                    static_cast<size_t>(cfg_.qsa.num_kv_heads) *
+                                    static_cast<size_t>(cfg_.qsa.head_dim / 32);
+        const size_t block_bytes = block_groups * kv_group_bytes;
+        const size_t budget = static_cast<size_t>(cfg_.kv_stage_mb) * 1024u * 1024u;
+        size_t cap = budget / (2u * block_bytes);
+        if (cap > 262144u) cap = 262144u;
+        if (cap > static_cast<size_t>(max_compressed_blocks_)) cap = static_cast<size_t>(max_compressed_blocks_);
+        if (cap >= 64u) {
+            kv_stage_cap_blocks_ = static_cast<int>(cap);
+            kv_stage_max_blocks_ = max_compressed_blocks_;
+            const size_t stage_bytes = cap * block_bytes;
+            d_kv_stage_k_ = gpu_alloc<uint8_t>(stage_bytes);
+            d_kv_stage_v_ = gpu_alloc<uint8_t>(stage_bytes);
+            d_stage_bt_ = gpu_alloc<int32_t>(static_cast<size_t>(max_compressed_blocks_) + 8u);
+            d_stage_list_ = gpu_alloc<int32_t>(cap + 8u);
+            d_stage_count_ = gpu_alloc<int32_t>(4u);
+            HIP_CHECK(hipMemset(d_stage_bt_, 0xFF, (static_cast<size_t>(max_compressed_blocks_) + 8u) * sizeof(int32_t)));
+            HIP_CHECK(hipMemset(d_stage_count_, 0, 4u * sizeof(int32_t)));
+            std::printf("[KVSTAGE] prefill KV staging pool: %d blocks (%.1f MiB VRAM), %.0f B/block (K+V)\n",
+                        kv_stage_cap_blocks_, 2.0 * stage_bytes / (1024.0 * 1024.0),
+                        static_cast<double>(2u * block_bytes));
+        }
+    }
+
+    // Sparse-union prefill attention scratch: per 16-query tile union bitmap + prefix
+    // over complete 4-token blocks, union block list with 16-bit membership masks.
+    {
+        const int num_tiles = (kMaxPrefillM + 15) / 16;
+        const int max_blocks = (cfg_.max_seq_len + 3) / 4 + 2;
+        const int bitmap_words = (max_blocks + 31) / 32 + 1;
+        const int u_cap = 1536;
+        qsa_union_.bitmap_words = bitmap_words;
+        qsa_union_.u_cap = u_cap;
+        qsa_union_.bitmap = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles) * bitmap_words);
+        qsa_union_.prefix = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles) * bitmap_words);
+        qsa_union_.blocks = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles) * u_cap);
+        qsa_union_.masks = gpu_alloc<uint32_t>(static_cast<size_t>(num_tiles) * u_cap);
+        qsa_union_.counts = gpu_alloc<int32_t>(static_cast<size_t>(num_tiles));
+        HIP_CHECK(hipMemset(qsa_union_.counts, 0xFF, static_cast<size_t>(num_tiles) * sizeof(int32_t)));
+        std::printf("[QSA-UNION] sparse prefill union scratch: %d tiles, %d bitmap words, u_cap=%d (%.1f MiB VRAM)\n",
+                    num_tiles, bitmap_words, u_cap,
+                    (2.0 * num_tiles * bitmap_words * 4 + (num_tiles * u_cap * 8) + num_tiles * 4) / (1024.0 * 1024.0));
+    }
 }
 
 void Qwen4DecodeEngine::restore_identity_page_table() {
@@ -1712,12 +1833,26 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject) {
     const int D = cfg_.hidden_size;
     const int hc_dim = cfg_.hc_count * D;
+    static const bool hc_i8_env = (std::getenv("QWEN4_HC_I8") == nullptr) ||
+                                  (std::atoi(std::getenv("QWEN4_HC_I8")) != 0);
+    const bool hc_i8 = hc_i8_env && hc.input_mix_down_u8 != nullptr && D == 2048 && cfg_.hc_count == 4 &&
+                       M > kMaxDecodeM && d_hc_q_ != nullptr && d_hc_sx_ != nullptr &&
+                       d_hc_mid_q_ != nullptr && d_hc_mid_sx_ != nullptr;
     if (fuse_prev_inject) {
         hc_inject_add_norm_proj_fp16(d_streams_, d_sub_out_, hc.hc_norm, hc.block_inject_w,
-                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream,
+                                     hc_i8 ? d_hc_q_ : nullptr, hc_i8 ? d_hc_sx_ : nullptr);
     } else {
         hc_norm_and_inject_proj_fp16(d_streams_, hc.hc_norm, hc.block_inject_w,
-                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream,
+                                     hc_i8 ? d_hc_q_ : nullptr, hc_i8 ? d_hc_sx_ : nullptr);
+    }
+    if (hc_i8) {
+        hc_i8_down_up_mix_fp16(hc.input_mix_down_u8, hc.input_mix_down_scales,
+                               hc.input_mix_up_u8, hc.input_mix_up_scales,
+                               d_hc_q_, d_hc_sx_, d_hc_normed_, d_hc_mid_,
+                               d_hc_mid_q_, d_hc_mid_sx_, d_x_norm_, M, stream);
+        return;
     }
     if (hc.input_mix_down_u8 != nullptr) {
         dense_gemv_u8(d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
@@ -1848,7 +1983,7 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
         qsa_prep_qkv_append_fused_fp16(
             d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
             d_step_meta_, 0, 1, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
-            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, cfg_.kv_int8);
         if (has_idx) {
             qsa_indexer_step_devpos(
                 d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_, d_page_table_,
@@ -1860,7 +1995,7 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
             d_q_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
             d_selected_blocks_, d_step_meta_, 1,
             d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-            cfg_.qsa, 32, stream, d_attn_gate_);
+            cfg_.qsa, 32, stream, d_attn_gate_, 0, cfg_.kv_int8);
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     }
 
@@ -1874,7 +2009,7 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
 void Qwen4DecodeEngine::run_layer_batch(
     const LayerWeightsGpu& lw, int l, int pos, int M,
     float* dn_state, __half* conv_state,
-    Int4Group32* k_pages, Int4Group32* v_pages,
+    void* k_pages, void* v_pages,
     Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
     hipStream_t stream, bool use_devpos, bool per_tok_qsa, bool independent)
 {
@@ -1983,7 +2118,7 @@ void Qwen4DecodeEngine::run_layer_batch(
             qsa_prep_qkv_append_fused_fp16(
                 d_q_raw_ + i * 8192, d_k_ + i * 512, d_v_ + i * 512, fa.q_norm, fa.k_norm,
                 d_pos_ids_ + i * 3, pages, meta, pos, rows, q, gate, k_pages, v_pages,
-                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, cfg_.kv_int8);
             if (has_idx) {
                 qsa_indexer_step_devpos(
                     d_idx_qk_ + i * 640, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_ + i * 3, pages,
@@ -1996,7 +2131,7 @@ void Qwen4DecodeEngine::run_layer_batch(
                 qsa_sparse_flash_decode_int4_batch_devpos(
                     q, pages, k_pages, v_pages, d_selected_blocks_, meta, rows,
                     d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_ + i * 4096,
-                    cfg_.qsa, 32, stream, gate, attn_sel_stride);
+                    cfg_.qsa, 32, stream, gate, attn_sel_stride, cfg_.kv_int8);
             } else {
                 int seq_len = pos + 1;
                 int max_seq = pos + M;
@@ -2007,7 +2142,7 @@ void Qwen4DecodeEngine::run_layer_batch(
                     d_q_, d_page_table_, k_pages, v_pages,
                     d_selected_blocks_, num_sel, seq_len, M,
                     d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-                    cfg_.qsa, 32, stream, d_attn_gate_, attn_sel_stride);
+                    cfg_.qsa, 32, stream, d_attn_gate_, attn_sel_stride, cfg_.kv_int8);
             }
         }
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
@@ -2017,6 +2152,18 @@ void Qwen4DecodeEngine::run_layer_batch(
     moe_decode_exl3_batch(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, M, stream);
     if (emit_exit_inject) {
         hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
+    }
+}
+
+void Qwen4DecodeEngine::linear_prefill(const Exl3LinearGpu& w, const __half* x, __half* y, int M, hipStream_t stream) {
+    static const bool i8_enabled = (std::getenv("QWEN4_I8_GEMM") == nullptr) ||
+                                   (std::atoi(std::getenv("QWEN4_I8_GEMM")) != 0);
+    if (i8_enabled && d_i8_plane_ != nullptr && exl3_i8_supported(w, M) &&
+        exl3_i8_plane_bytes(w) <= i8_plane_bytes_ &&
+        static_cast<size_t>(M) * static_cast<size_t>(w.K) <= i8_q_bytes_) {
+        exl3_i8_forward(w, x, y, d_x_rot_, d_y_rot_, M, d_i8_plane_, d_i8_q_, d_i8_s_, stream);
+    } else {
+        exl3_wmma_forward(w, x, y, d_x_rot_, d_y_rot_, M, stream);
     }
 }
 
@@ -2030,8 +2177,8 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
             dense_gemv_fp16(d_engram_vec_, ple_.key_proj_fp16,   d_ple_key_, M, D, cfg_.hc_count * D, stream);
             dense_gemv_fp16(d_engram_vec_, ple_.value_proj_fp16, d_ple_val_, M, D, D, stream);
         } else {
-            exl3_wmma_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_y_rot_, M, stream);
-            exl3_wmma_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_y_rot_, M, stream);
+            linear_prefill(ple_.key_proj,   d_engram_vec_, d_ple_key_, M, stream);
+            linear_prefill(ple_.value_proj, d_engram_vec_, d_ple_val_, M, stream);
         }
         ple_qwen4_fuse_fp16(
             d_streams_, d_ple_key_, d_ple_val_,
@@ -2042,46 +2189,82 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
 
     const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
     const bool emit_exit_inject  = (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
-    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
+    {
+        QProfScope p_hc("hc_attn", stream);
+        run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
+    }
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
-        exl3_wmma_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_y_rot_, M, stream);
-        deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, M, 8192, stream);
-        deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
-                              d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
-        deltanet_recurrent_decode_batch(
-            d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
-            d_dn_states_[l], d_dn_out_, M, cfg_.deltanet, stream,
-            reinterpret_cast<float*>(d_y_rot_),
-            reinterpret_cast<float*>(d_x_rot_),
-            d_partial_);
-        exl3_wmma_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        {
+            QProfScope p("gdn_in_proj", stream);
+            linear_prefill(la.in_proj_qkv, d_x_norm_, d_qkv_, M, stream);
+            linear_prefill(la.in_proj_z,   d_x_norm_, d_z_, M, stream);
+        }
+        {
+            QProfScope p("gdn_conv_ab", stream);
+            deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, d_conv_states_[l], d_qkv_conv_, M, 8192, stream);
+            deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
+                                  d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
+        }
+        {
+            QProfScope p("gdn_scan", stream);
+            deltanet_recurrent_decode_batch(
+                d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
+                d_dn_states_[l], d_dn_out_, M, cfg_.deltanet, stream,
+                reinterpret_cast<float*>(d_y_rot_),
+                reinterpret_cast<float*>(d_x_rot_),
+                d_partial_);
+        }
+        {
+            QProfScope p("gdn_out_proj", stream);
+            linear_prefill(la.out_proj, d_dn_out_, d_sub_out_, M, stream);
+        }
     } else {
         const auto& fa = lw.full_attn;
-        exl3_wmma_forward(fa.q_proj, d_x_norm_, d_q_raw_, d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(fa.k_proj, d_x_norm_, d_k_,     d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(fa.v_proj, d_x_norm_, d_v_,     d_x_rot_, d_y_rot_, M, stream);
-        qsa_prep_qkv_append_fused_fp16(
-            d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
-            meta_ptr, start_pos, M, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
-            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
-        if (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr) {
-            exl3_wmma_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_y_rot_, M, stream);
+        {
+            QProfScope p("attn_qkv_proj", stream);
+            linear_prefill(fa.q_proj, d_x_norm_, d_q_raw_, M, stream);
+            linear_prefill(fa.k_proj, d_x_norm_, d_k_, M, stream);
+            linear_prefill(fa.v_proj, d_x_norm_, d_v_, M, stream);
         }
-        qsa_prefill_causal_int4_batch(
-            d_q_, d_attn_gate_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
-            (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr),
-            d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_,
-            d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
-            d_idx_scores_, d_selected_blocks_, start_pos, M, d_attn_out_,
-            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, meta_ptr,
-            max_compressed_blocks_);
-        exl3_wmma_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        {
+            QProfScope p("attn_prep_append", stream);
+            qsa_prep_qkv_append_fused_fp16(
+                d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
+                meta_ptr, start_pos, M, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
+                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, cfg_.kv_int8, d_qsa_rope_table_);
+        }
+        if (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr) {
+            QProfScope p("attn_idx_proj", stream);
+            linear_prefill(fa.index_qk_proj, d_x_norm_, d_idx_qk_, M, stream);
+        }
+        {
+            QProfScope p("attn_core", stream);
+            qsa_prefill_causal_int4_batch(
+                d_q_, d_attn_gate_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+                (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr),
+                d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_,
+                d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
+                d_idx_scores_, d_selected_blocks_, start_pos, M, d_attn_out_,
+                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, meta_ptr,
+                max_compressed_blocks_, cfg_.kv_int8,
+                d_kv_stage_k_, d_kv_stage_v_, d_stage_bt_, d_stage_list_, d_stage_count_,
+                kv_stage_cap_blocks_, kv_stage_max_blocks_, &qsa_union_);
+        }
+        {
+            QProfScope p("attn_o_proj", stream);
+            linear_prefill(fa.o_proj, d_attn_out_, d_sub_out_, M, stream);
+        }
     }
-    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
-    moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
+    {
+        QProfScope p("hc_mlp", stream);
+        run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
+    }
+    {
+        QProfScope p("moe", stream);
+        moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
+    }
     if (emit_exit_inject) {
         hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
     }
@@ -2206,7 +2389,7 @@ void Qwen4DecodeEngine::mtp_kv_only_kernels(
     qsa_prep_qkv_append_fused_fp16(
         d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_mtp_pos_ids_, d_page_table_,
         d_mtp_step_meta_, 0, mtp_M, d_q_, d_attn_gate_, d_mtp_k_pages_, d_mtp_v_pages_,
-        cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+        cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream, cfg_.kv_int8);
     if (fa.has_indexer && d_mtp_idx_k_cache_ && d_mtp_idx_k_tail_) {
         qsa_indexer_update_k_only(
             d_idx_qk_, fa.idx_k_norm, d_mtp_pos_ids_, d_page_table_,
@@ -2536,6 +2719,8 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
     int start_pos, int M, bool use_hip_graph, int slot)
 {
     if (M <= 0) return;
+    const auto chunk_t0 = std::chrono::steady_clock::now();
+    static const bool chunk_time = std::getenv("QWEN4_CHUNK_TIME") != nullptr;
 
     int bucket = -1;
     if (use_hip_graph) {
@@ -2621,6 +2806,56 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
         HIP_CHECK(hipEventRecord(engram_consumed_ev_, compute_stream_));
         engram_consumed_pending_ = true;
     }
+    if (chunk_time) {
+        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - chunk_t0).count();
+        std::printf("[CHUNK] M=%d start=%d graph=%d: %.1f ms\n", M, start_pos, (int)(bucket >= 0), ms);
+        std::fflush(stdout);
+    }
+    if (std::getenv("QWEN4_UNION_STATS") != nullptr && qsa_union_.counts != nullptr) {
+        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+        const int nt = (M + 15) / 16;
+        std::vector<int32_t> hc(nt);
+        HIP_CHECK(hipMemcpy(hc.data(), qsa_union_.counts, nt * sizeof(int32_t), hipMemcpyDeviceToHost));
+        int u_min = 1 << 30, u_max = 0, u_sum = 0, n_union = 0, n_fallback = 0;
+        for (int i = 0; i < nt; ++i) {
+            if (hc[i] > 0) { u_min = std::min(u_min, hc[i]); u_max = std::max(u_max, hc[i]); u_sum += hc[i]; ++n_union; }
+            else if (hc[i] == -1) ++n_fallback;
+        }
+        std::printf("[QSA-UNION] M=%d start=%d tiles=%d union=%d fallback=%d U avg=%.0f min=%d max=%d\n",
+                    M, start_pos, nt, n_union, n_fallback,
+                    n_union ? (double)u_sum / n_union : 0.0, n_union ? u_min : 0, u_max);
+        std::fflush(stdout);
+    }
+    qprof_dump_and_clear("prefill_chunk");
+}
+
+namespace {
+inline uint64_t prefill_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// Clears the engine-wide "prefill in progress" flag on every exit path.
+struct PrefillLiveGuard {
+    std::atomic<int>& flag;
+    explicit PrefillLiveGuard(std::atomic<int>& f) : flag(f) {
+        flag.store(1, std::memory_order_release);
+    }
+    ~PrefillLiveGuard() { flag.store(0, std::memory_order_release); }
+};
+}  // namespace
+
+Qwen4DecodeEngine::PrefillLiveInfo Qwen4DecodeEngine::prefill_live_info() const {
+    PrefillLiveInfo info;
+    info.active = prefill_live_active_.load(std::memory_order_acquire) != 0;
+    info.total_tokens = prefill_live_total_.load(std::memory_order_relaxed);
+    info.done_tokens = prefill_live_done_.load(std::memory_order_relaxed);
+    const uint64_t start_ns = prefill_live_start_ns_.load(std::memory_order_relaxed);
+    if (info.active && start_ns != 0) {
+        const uint64_t now_ns = prefill_now_ns();
+        if (now_ns > start_ns) info.elapsed_ms = static_cast<double>(now_ns - start_ns) / 1e6;
+    }
+    return info;
 }
 
 GenerateResult Qwen4DecodeEngine::generate_with_stats(
@@ -2641,6 +2876,10 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
     if (opts.should_abort && opts.should_abort()) return res;
+    qprof_set_enabled(std::getenv("QWEN4_QPROF") != nullptr);
+    // New request: clear the previous prefill result until this one finishes.
+    last_prefill_tokens_.store(0, std::memory_order_relaxed);
+    last_prefill_ms_.store(0.0, std::memory_order_relaxed);
 
     auto t_start = std::chrono::steady_clock::now();
 
@@ -2834,6 +3073,8 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
 
     int pos = static_cast<int>(start_pos);
     int32_t next_tok = 0;
+    std::chrono::steady_clock::time_point t_prefill_start{};
+    bool did_prefill = false;
 
     if (start_pos == exec_ids.size() && match.has_next_tok && is_deterministic && step0_suppress_tok < 0) {
         // 100% exact prompt cache hit — ZERO prefill tokens needed!
@@ -2841,6 +3082,19 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
         res.prefilled_tokens = 0;
         HIP_CHECK(hipStreamSynchronize(compute_stream_));
     } else {
+        t_prefill_start = std::chrono::steady_clock::now();
+        did_prefill = true;
+        prefill_live_total_.store(
+            exec_ids.size() > start_pos ? static_cast<uint64_t>(exec_ids.size() - start_pos) : 0,
+            std::memory_order_relaxed);
+        prefill_live_done_.store(0, std::memory_order_relaxed);
+        prefill_live_start_ns_.store(prefill_now_ns(), std::memory_order_release);
+        PrefillLiveGuard prefill_live_guard(prefill_live_active_);
+        auto publish_prefill_done = [&](size_t done_pos) {
+            prefill_live_done_.store(
+                done_pos > start_pos ? static_cast<uint64_t>(done_pos - start_pos) : 0,
+                std::memory_order_relaxed);
+        };
         // Build sorted checkpoint schedule strictly in (start_pos, exec_ids.size())
         struct CpItem {
             size_t pos;
@@ -3056,6 +3310,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
                     mtp_sync_after_main(pos - 1, 1, compute_stream_, 0);
                     ++i;
+                    publish_prefill_done(i);
                 }
                 if (hit_cp && i == cps[cp_idx].pos) {
                     prefix_cache_.save_snapshot(cache_exec_ids.data(), i, d_recurrent_slab_,
@@ -3118,6 +3373,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     pos += chunk_m;
                     i += static_cast<size_t>(chunk_m);
                     last_batch_m = chunk_m;
+                    publish_prefill_done(i);
                 }
 
                 while (seg_end - i >= 2) {
@@ -3148,6 +3404,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     pos += step_m;
                     i += static_cast<size_t>(step_m);
                     last_batch_m = step_m;
+                    publish_prefill_done(i);
                 }
 
                 while (i < seg_end) {
@@ -3170,6 +3427,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                         last_batch_m = 1;
                     }
                     ++i;
+                    publish_prefill_done(i);
                 }
 
                 if (hit_cp && i == cps[cp_idx].pos) {
@@ -3208,6 +3466,12 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     }
 
     auto t_first_tok = std::chrono::steady_clock::now();
+    if (did_prefill) {
+        res.prefill_ms = std::chrono::duration<double, std::milli>(t_first_tok - t_prefill_start).count();
+        prefill_live_active_.store(0, std::memory_order_release);
+        last_prefill_tokens_.store(res.prefilled_tokens, std::memory_order_relaxed);
+        last_prefill_ms_.store(res.prefill_ms, std::memory_order_relaxed);
+    }
     res.ttft_ms = std::chrono::duration<double, std::milli>(t_first_tok - t_start).count();
 
     res.tokens.reserve(static_cast<size_t>(std::max(0, opts.max_new_tokens)));

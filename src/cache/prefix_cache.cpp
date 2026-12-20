@@ -160,8 +160,8 @@ void HybridPrefixCache::init(
     int page_tokens,
     size_t recurrent_slab_bytes,
     size_t kv_page_bytes_per_layer,
-    std::vector<Int4Group32*> full_attn_k_pages,
-    std::vector<Int4Group32*> full_attn_v_pages,
+    std::vector<void*> full_attn_k_pages,
+    std::vector<void*> full_attn_v_pages,
     std::vector<Int8Vec128*> full_attn_idx_k_caches)
 {
     reset();
@@ -176,12 +176,12 @@ void HybridPrefixCache::init(
 
     if (!full_k_pages_.empty() && full_k_pages_.size() == full_v_pages_.size()) {
         const size_t n_lay = full_k_pages_.size();
-        HIP_CHECK(hipMalloc(&d_k_layer_ptrs_, n_lay * sizeof(Int4Group32*)));
-        HIP_CHECK(hipMalloc(&d_v_layer_ptrs_, n_lay * sizeof(Int4Group32*)));
+        HIP_CHECK(hipMalloc(&d_k_layer_ptrs_, n_lay * sizeof(void*)));
+        HIP_CHECK(hipMalloc(&d_v_layer_ptrs_, n_lay * sizeof(void*)));
         HIP_CHECK(hipMemcpy(d_k_layer_ptrs_, full_k_pages_.data(),
-                            n_lay * sizeof(Int4Group32*), hipMemcpyHostToDevice));
+                            n_lay * sizeof(void*), hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_v_layer_ptrs_, full_v_pages_.data(),
-                            n_lay * sizeof(Int4Group32*), hipMemcpyHostToDevice));
+                            n_lay * sizeof(void*), hipMemcpyHostToDevice));
         if (full_idx_k_caches_.size() == n_lay) {
             HIP_CHECK(hipMalloc(&d_idx_layer_ptrs_, n_lay * sizeof(Int8Vec128*)));
             HIP_CHECK(hipMemcpy(d_idx_layer_ptrs_, full_idx_k_caches_.data(),

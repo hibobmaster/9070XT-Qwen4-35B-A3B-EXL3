@@ -180,7 +180,9 @@ void hc_norm_and_inject_proj_fp16(
     int M,
     int D,                          // 2048
     float eps = 1e-6f,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    int8_t* d_q_out = nullptr,      // optional [M, 4, 2048] int8 per-(row,group) quantized hc_normed
+    float* d_sx_out = nullptr);     // optional [M, 4] scales
 
 // Fused Qwen4MoeTextGatedResidual inject + next layer's Grouped Centered RMSNorm + Block Inject Projection:
 // Eliminates 78 kernel launches + 78 d_streams_ round-trips per 40-layer forward pass (decode AND prefill).
@@ -194,6 +196,26 @@ void hc_inject_add_norm_proj_fp16(
     int M,
     int D,                          // 2048
     float eps = 1e-6f,
+    hipStream_t stream = nullptr,
+    int8_t* d_q_out = nullptr,      // optional [M, 4, 2048] int8 quantized hc_normed
+    float* d_sx_out = nullptr);     // optional [M, 4] scales
+
+// INT8 WMMA HC mixing (prefill): down projection (8192->256) on per-group quantized
+// hc_normed, fused SiLU*0.25 + per-row quantization of the 256-dim mid, and fused
+// up projection (256->4*2048) + sigmoid gate + gated stream mix -> x_norm [M, 2048].
+void hc_i8_down_up_mix_fp16(
+    const uint8_t* d_down_u8,       // [256, 8192] offset-128 int8
+    const float* d_down_scales,     // [256]
+    const uint8_t* d_up_u8,         // [8192, 256] offset-128 int8 (rows c*2048 + d)
+    const float* d_up_scales,       // [8192]
+    const int8_t* d_hc_q,           // [M, 4, 2048] int8
+    const float* d_hc_sx,           // [M, 4]
+    const __half* d_hc_normed,      // [M, 4, 2048]
+    __half* d_hc_mid,               // [M, 256] scratch (down output)
+    int8_t* d_mid_q,                // [M, 256] scratch
+    float* d_mid_sx,                // [M] scratch
+    __half* d_x_norm_out,           // [M, 2048]
+    int M,
     hipStream_t stream = nullptr);
 
 // Qwen4MoeTextGatedResidual stream injection with per-token dynamic weights [M, 4]:

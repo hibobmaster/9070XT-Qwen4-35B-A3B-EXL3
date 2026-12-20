@@ -4,6 +4,7 @@
 #include "kernels/sampling.hpp"
 #include "core/hip_utils.hpp"
 #include "core/prefill.hpp"
+#include "kernels/exl3_i8_common.cuh"
 
 #include <cmath>
 #include <stdexcept>
@@ -11,6 +12,8 @@
 namespace qwen4 {
 
 namespace {
+
+using namespace i8w;
 
 using fp16x2_t = _Float16 __attribute__((ext_vector_type(2)));
 using hc_fp16x8_t = _Float16 __attribute__((ext_vector_type(8)));
@@ -57,6 +60,15 @@ __device__ __forceinline__ float hc_lane_xor16_f32(float v) {
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + exp2f(-x * kHcLog2E));
+}
+
+__device__ __forceinline__ float hc_warp_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -1085,7 +1097,9 @@ void hc_norm_and_inject_proj_2k_kernel(
     const __half* __restrict__ block_inject_w, // [4, 8192]
     __half* __restrict__ hc_normed,            // [M, 4, 2048]
     float* __restrict__ inject_w,              // [M, 4] (read prev if FUSE_INJECT, write next at done==4)
-    float eps)
+    float eps,
+    int8_t* __restrict__ hc_q_out,             // optional [M, 4, 2048] int8 (null = skip)
+    float* __restrict__ hc_sx_out)             // optional [M, 4] per-(row, group) scales
 {
     constexpr int D = 2048;
     constexpr int HC_DIM = 8192;
@@ -1161,6 +1175,42 @@ void hc_norm_and_inject_proj_2k_kernel(
         out2[i] = __floats2half2_rn(n0, n1);
     }
     *reinterpret_cast<uint4*>(hc_normed + group_off) = out_v;
+
+    if (hc_q_out != nullptr) {
+        // Per-(m, g) INT8 quantization of the normalized group for the int8 HC down GEMM.
+        __shared__ float s_qamax[8];
+        float qf[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 qp = __half22float2(out2[i]);
+            qf[2 * i] = qp.x;
+            qf[2 * i + 1] = qp.y;
+            amax = fmaxf(amax, fmaxf(fabsf(qp.x), fabsf(qp.y)));
+        }
+        amax = hc_warp_max(amax);
+        if (lane == 0) s_qamax[warp] = amax;
+        hc_lds_barrier();
+        if (tid == 0) {
+            float mx = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_qamax[w]);
+            const float sc = fmaxf(mx / 127.0f, 1e-12f);
+            s_qamax[0] = sc;
+            hc_sx_out[static_cast<size_t>(m) * 4 + g] = sc;
+        }
+        hc_lds_barrier();
+        const float qinv = 1.0f / s_qamax[0];
+        uint32_t lo = 0u, hi = 0u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q0 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(qf[i] * qinv)))) & 0xffu;
+            const uint32_t q1 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(qf[i + 4] * qinv)))) & 0xffu;
+            lo |= q0 << (8 * i);
+            hi |= q1 << (8 * i);
+        }
+        *reinterpret_cast<uint2*>(hc_q_out + (static_cast<size_t>(m) * 4 + g) * 2048 + col) = make_uint2(lo, hi);
+    }
 
     float inj_acc[4] = {0.f, 0.f, 0.f, 0.f};
     #pragma unroll
@@ -2479,6 +2529,312 @@ void ple_qwen4_fuse_kernel(
     }
 }
 
+
+// ============================================================================
+// INT8 WMMA HC mixing kernels (prefill): the u8 offset-128 HC weights are used
+// directly as signed int8 (byte XOR 0x80), activations are quantized per row
+// (or per 2048-dim group), so both projections run at the int8 WMMA rate.
+// ============================================================================
+
+// HC down projection: Y[M, 256] = X_q[M, 8192] @ W_u8[256, 8192]^T with
+// per-(row, K/2048 group) activation scales and per-row weight scales.
+// Block: 128 N cols x 64 M rows; 8 warps = 4 weight groups x 2 activation groups.
+template <bool BOUND_M>
+__global__ __launch_bounds__(256)
+void hc_down_i8_wmma_kernel(
+    const uint8_t* __restrict__ w_u8,    // [256, 8192] offset-128
+    const float* __restrict__ w_scales,  // [256]
+    const int8_t* __restrict__ x_q,      // [M, 8192]
+    const float* __restrict__ x_sx,      // [M, 4]
+    __half* __restrict__ y,              // [M, 256]
+    int M)
+{
+    constexpr int K = 8192;
+    constexpr int N = 256;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int ww = warp & 3;
+    const int wa = warp >> 2;
+    const int c = lane & 15;
+    const int h = lane >> 4;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 128;
+
+    float out_f[2][2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int t = 0; t < 8; ++t) out_f[i][j][t] = 0.0f;
+
+    int w_off[2], x_off[2], m_row[2];
+    float x_sx_l[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        w_off[i] = (n0 + (ww * 2 + i) * 16 + c) * K + h * 8;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int m = m0 + wa * 32 + j * 16 + c;
+        if (BOUND_M && m >= M) m = M - 1;
+        m_row[j] = m;
+        x_off[j] = m * K + h * 8;
+    }
+
+    i8v acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) acc[i][j] = i8v{0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int ku = 0; ku < 128; ++ku) {
+        const int koff = ku * 64;
+        i2v af[2][4], bf[2][4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint8_t* wp = w_u8 + (w_off[i] + koff);
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const uint2 v = *reinterpret_cast<const uint2*>(wp + ks * 16);
+                af[i][ks][0] = static_cast<int>(v.x ^ 0x80808080u);
+                af[i][ks][1] = static_cast<int>(v.y ^ 0x80808080u);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int8_t* xp = x_q + (x_off[j] + koff);
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const uint2 v = *reinterpret_cast<const uint2*>(xp + ks * 16);
+                bf[j][ks][0] = static_cast<int>(v.x);
+                bf[j][ks][1] = static_cast<int>(v.y);
+            }
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    acc[i][j] = i8w::mma_i8(af[i][ks], bf[j][ks], acc[i][j]);
+
+        if ((ku & 31) == 31) {
+            const int g = ku >> 5;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) x_sx_l[j] = x_sx[m_row[j] * 4 + g];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int n_base = n0 + (ww * 2 + i) * 16 + h * 8;
+                float sw[8];
+                *reinterpret_cast<float4*>(&sw[0]) = *reinterpret_cast<const float4*>(w_scales + n_base);
+                *reinterpret_cast<float4*>(&sw[4]) = *reinterpret_cast<const float4*>(w_scales + n_base + 4);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                    for (int t = 0; t < 8; ++t)
+                        out_f[i][j][t] = fmaf(static_cast<float>(acc[i][j][t]), sw[t] * x_sx_l[j], out_f[i][j][t]);
+                    acc[i][j] = i8v{0, 0, 0, 0, 0, 0, 0, 0};
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int n_base = n0 + (ww * 2 + i) * 16 + h * 8;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int m = m0 + wa * 32 + j * 16 + c;
+            if (!BOUND_M || m < M) {
+                float v[8];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) v[t] = out_f[i][j][t];
+                uint4 outv;
+                __half2* o2 = reinterpret_cast<__half2*>(&outv);
+                o2[0] = __floats2half2_rn(v[0], v[1]);
+                o2[1] = __floats2half2_rn(v[2], v[3]);
+                o2[2] = __floats2half2_rn(v[4], v[5]);
+                o2[3] = __floats2half2_rn(v[6], v[7]);
+                *reinterpret_cast<uint4*>(y + static_cast<size_t>(m) * N + n_base) = outv;
+            }
+        }
+    }
+}
+
+// Fused SiLU(x * 0.25) + per-row int8 quantization of the 256-dim HC mid vector.
+__global__ __launch_bounds__(32)
+void hc_mid_silu_quant_kernel(
+    const __half* __restrict__ mid,   // [M, 256]
+    int8_t* __restrict__ q_out,       // [M, 256]
+    float* __restrict__ sx_out,       // [M]
+    int M)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int lane = threadIdx.x;
+    const __half* row = mid + static_cast<size_t>(m) * 256 + lane * 8;
+    const uint4 v = *reinterpret_cast<const uint4*>(row);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+    float f[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 p = __half22float2(h2[i]);
+        const float a = __half2float(__float2half_rn(silu_f32(p.x * 0.25f)));
+        const float b = __half2float(__float2half_rn(silu_f32(p.y * 0.25f)));
+        f[2 * i] = a;
+        f[2 * i + 1] = b;
+        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+    }
+    amax = hc_warp_max(amax);
+    const float sc = fmaxf(amax / 127.0f, 1e-12f);
+    const float inv = 1.0f / sc;
+    uint32_t lo = 0u, hi = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q0 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(f[i] * inv)))) & 0xffu;
+        const uint32_t q1 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(f[i + 4] * inv)))) & 0xffu;
+        lo |= q0 << (8 * i);
+        hi |= q1 << (8 * i);
+    }
+    *reinterpret_cast<uint2*>(q_out + static_cast<size_t>(m) * 256 + lane * 8) = make_uint2(lo, hi);
+    if (lane == 0) sx_out[m] = sc;
+}
+
+// Fused up projection (4 streams x 2048 dims from K=256) + sigmoid gate + gated
+// stream mix: x_norm[m, d] = 0.25 * sum_c sigmoid(logit_c[m,d]) * hc_normed[m,c,d].
+// Block: 128 d cols x 128 M rows; 8 warps = 4 weight groups x 2 activation groups.
+template <bool BOUND_M>
+__global__ __launch_bounds__(256)
+void hc_up_mix_i8_wmma_kernel(
+    const uint8_t* __restrict__ up_u8,    // [8192, 256] offset-128 (rows c*2048 + d)
+    const float* __restrict__ up_scales,  // [8192]
+    const int8_t* __restrict__ mid_q,     // [M, 256]
+    const float* __restrict__ mid_sx,     // [M]
+    const __half* __restrict__ hc_normed, // [M, 4, 2048]
+    __half* __restrict__ x_norm_out,      // [M, 2048]
+    int M)
+{
+    constexpr int D = 2048;
+    constexpr int K = 256;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int ww = warp & 3;
+    const int wa = warp >> 2;
+    const int c = lane & 15;
+    const int h = lane >> 4;
+    const int d0 = blockIdx.x * 128;
+    const int m0 = blockIdx.y * 128;
+
+    float out_f[2][4][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int t = 0; t < 8; ++t) out_f[i][j][t] = 0.0f;
+
+    int x_off[4], m_row[4];
+    float m_sx[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int m = m0 + wa * 64 + j * 16 + c;
+        if (BOUND_M && m >= M) m = M - 1;
+        m_row[j] = m;
+        x_off[j] = m * K + h * 8;
+        m_sx[j] = mid_sx[m];
+    }
+
+    for (int cs = 0; cs < 4; ++cs) {
+        i8v acc[2][4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] = i8v{0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll
+        for (int ku = 0; ku < 4; ++ku) {
+            const int koff = ku * 64;
+            i2v af[2][4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint8_t* wp = up_u8 +
+                    (static_cast<size_t>(cs * D + d0 + (ww * 2 + i) * 16 + c) * K) + koff + h * 8;
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const uint2 v = *reinterpret_cast<const uint2*>(wp + ks * 16);
+                    af[i][ks][0] = static_cast<int>(v.x ^ 0x80808080u);
+                    af[i][ks][1] = static_cast<int>(v.y ^ 0x80808080u);
+                }
+            }
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                i2v bf[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint2 v = *reinterpret_cast<const uint2*>(mid_q + (x_off[j] + koff) + ks * 16);
+                    bf[j][0] = static_cast<int>(v.x);
+                    bf[j][1] = static_cast<int>(v.y);
+                }
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = i8w::mma_i8(af[i][ks], bf[j], acc[i][j]);
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int dbase = cs * D + d0 + (ww * 2 + i) * 16 + h * 8;
+            float sw[8];
+            *reinterpret_cast<float4*>(&sw[0]) = *reinterpret_cast<const float4*>(up_scales + dbase);
+            *reinterpret_cast<float4*>(&sw[4]) = *reinterpret_cast<const float4*>(up_scales + dbase + 4);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int m = m_row[j];
+                const uint4 hv = *reinterpret_cast<const uint4*>(
+                    hc_normed + (static_cast<size_t>(m) * 4 + cs) * D + d0 + (ww * 2 + i) * 16 + h * 8);
+                const __half2* h2 = reinterpret_cast<const __half2*>(&hv);
+                float hn[8];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 p = __half22float2(h2[k]);
+                    hn[2 * k] = p.x;
+                    hn[2 * k + 1] = p.y;
+                }
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const float logit = static_cast<float>(acc[i][j][t]) * (sw[t] * m_sx[j]);
+                    out_f[i][j][t] = fmaf(sigmoid_f32(logit), hn[t], out_f[i][j][t]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int d_off = d0 + (ww * 2 + i) * 16 + h * 8;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int m = m0 + wa * 64 + j * 16 + c;
+            if (!BOUND_M || m < M) {
+                float v[8];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) v[t] = out_f[i][j][t] * 0.25f;
+                uint4 outv;
+                __half2* o2 = reinterpret_cast<__half2*>(&outv);
+                o2[0] = __floats2half2_rn(v[0], v[1]);
+                o2[1] = __floats2half2_rn(v[2], v[3]);
+                o2[2] = __floats2half2_rn(v[4], v[5]);
+                o2[3] = __floats2half2_rn(v[6], v[7]);
+                *reinterpret_cast<uint4*>(x_norm_out + static_cast<size_t>(m) * D + d_off) = outv;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void rmsnorm_fp16(
@@ -2684,6 +3040,44 @@ void silu_scale_inplace_fp16(
     HIP_CHECK(hipGetLastError());
 }
 
+
+void hc_i8_down_up_mix_fp16(
+    const uint8_t* d_down_u8,
+    const float* d_down_scales,
+    const uint8_t* d_up_u8,
+    const float* d_up_scales,
+    const int8_t* d_hc_q,
+    const float* d_hc_sx,
+    const __half* d_hc_normed,
+    __half* d_hc_mid,
+    int8_t* d_mid_q,
+    float* d_mid_sx,
+    __half* d_x_norm_out,
+    int M,
+    hipStream_t stream)
+{
+    if (M <= 0) return;
+    const int m_tiles64 = (M + 63) / 64;
+    dim3 down_grid(2, m_tiles64);
+    if ((M & 63) == 0) {
+        hc_down_i8_wmma_kernel<false><<<down_grid, dim3(256), 0, stream>>>(
+            d_down_u8, d_down_scales, d_hc_q, d_hc_sx, d_hc_mid, M);
+    } else {
+        hc_down_i8_wmma_kernel<true><<<down_grid, dim3(256), 0, stream>>>(
+            d_down_u8, d_down_scales, d_hc_q, d_hc_sx, d_hc_mid, M);
+    }
+    hc_mid_silu_quant_kernel<<<dim3(M), dim3(32), 0, stream>>>(d_hc_mid, d_mid_q, d_mid_sx, M);
+    dim3 up_grid(16, (M + 127) / 128);
+    if ((M & 127) == 0) {
+        hc_up_mix_i8_wmma_kernel<false><<<up_grid, dim3(256), 0, stream>>>(
+            d_up_u8, d_up_scales, d_mid_q, d_mid_sx, d_hc_normed, d_x_norm_out, M);
+    } else {
+        hc_up_mix_i8_wmma_kernel<true><<<up_grid, dim3(256), 0, stream>>>(
+            d_up_u8, d_up_scales, d_mid_q, d_mid_sx, d_hc_normed, d_x_norm_out, M);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
 void hc_gated_mix_mean_fp16(
     const __half* d_hc_normed,
     const __half* d_mix_logits,
@@ -2723,6 +3117,8 @@ void hc_block_inject_proj_fp16(
     HIP_CHECK(hipGetLastError());
 }
 
+static bool cfg_hc_i8_ok(const int8_t* q, const float* sx) { return q != nullptr && sx != nullptr; }
+
 void hc_norm_and_inject_proj_fp16(
     const __half* d_streams,
     const __half* d_hc_norm_w,
@@ -2732,12 +3128,15 @@ void hc_norm_and_inject_proj_fp16(
     int M,
     int D,
     float eps,
-    hipStream_t stream)
+    hipStream_t stream,
+    int8_t* d_q_out,
+    float* d_sx_out)
 {
     if (M <= 0 || D <= 0) return;
-    if (D == 2048 && M <= kPrefillRows) {
+    if (D == 2048 && M <= kPrefillRows && (d_q_out == nullptr || cfg_hc_i8_ok(d_q_out, d_sx_out))) {
         hc_norm_and_inject_proj_2k_kernel<false><<<dim3(4, M), dim3(256), 0, stream>>>(
-            const_cast<__half*>(d_streams), nullptr, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+            const_cast<__half*>(d_streams), nullptr, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps,
+            d_q_out, d_sx_out);
         HIP_CHECK(hipGetLastError());
         return;
     }
@@ -2755,17 +3154,21 @@ void hc_inject_add_norm_proj_fp16(
     int M,
     int D,
     float eps,
-    hipStream_t stream)
+    hipStream_t stream,
+    int8_t* d_q_out,
+    float* d_sx_out)
 {
     if (M <= 0 || D <= 0) return;
-    if (D == 2048 && M <= kPrefillRows) {
+    if (D == 2048 && M <= kPrefillRows && (d_q_out == nullptr || cfg_hc_i8_ok(d_q_out, d_sx_out))) {
         hc_norm_and_inject_proj_2k_kernel<true><<<dim3(4, M), dim3(256), 0, stream>>>(
-            d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+            d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps,
+            d_q_out, d_sx_out);
         HIP_CHECK(hipGetLastError());
         return;
     }
     hc_inject_add_dynamic_fp16(d_streams, d_sub_out, d_inject_w, M, D, stream);
-    hc_norm_and_inject_proj_fp16(d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, M, D, eps, stream);
+    hc_norm_and_inject_proj_fp16(d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, M, D, eps, stream,
+                                 nullptr, nullptr);
 }
 
 void hc_inject_add_dynamic_fp16(

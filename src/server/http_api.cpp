@@ -1,5 +1,7 @@
 #include <poll.h>
 #include "server/http_api.hpp"
+#include "server/hw_telemetry.hpp"
+#include "dashboard_html.inc"
 
 #include "server/json_utils.hpp"
 #include "server/output_parser.hpp"
@@ -1742,15 +1744,112 @@ struct HttpApiServer::GenerationQueue {
 GenerateResult HttpApiServer::generate_request(bool queued, const std::vector<int32_t>& prompt,
                                                const GenerateOptions& options,
                                                const std::function<void(int32_t)>& on_token) {
-    if (!queued) return engine_.generate_with_stats(prompt, options, on_token);
-    auto job = std::make_shared<GenerationJob>(prompt, options, on_token);
-    auto result = job->result.get_future();
+    // Live activity telemetry for dashboards: records the current phase
+    // (prefill/decode/idle), token counters and rolling speeds. The newest
+    // request owns live_*; older ones only bump active_requests.
+    using LiveClock = std::chrono::steady_clock;
+    const LiveClock::time_point t_start = LiveClock::now();
+    const uint64_t prompt_tokens = prompt.size();
+    uint64_t rid = 0;
     {
-        std::lock_guard guard(generation_queue_->mu);
-        generation_queue_->pending.push_back(std::move(job));
+        std::lock_guard<std::mutex> slk(stats_mu_);
+        rid = ++live_request_seq_;
+        ++telemetry_.active_requests;
+        telemetry_.live_request_id = rid;
+        telemetry_.live_phase = 0;  // prefill
+        telemetry_.live_prompt_tokens = prompt_tokens;
+        telemetry_.live_prefilled_tokens = 0;
+        telemetry_.live_generated_tokens = 0;
+        telemetry_.live_ttft_ms = 0.0;
+        telemetry_.live_decode_ms = 0.0;
+        telemetry_.live_total_ms = 0.0;
+        telemetry_.live_prefill_ms = 0.0;
+        telemetry_.live_prefill_tok_s = 0.0;
+        telemetry_.live_decode_tok_s = 0.0;
     }
-    generation_queue_->ready.notify_one();
-    return result.get();
+    uint64_t generated = 0;
+    LiveClock::time_point t_first{};
+    const bool streaming_tokens = static_cast<bool>(on_token);
+    std::function<void(int32_t)> wrapped_on_token;
+    if (streaming_tokens) {
+        wrapped_on_token = [&](int32_t tok) {
+            const LiveClock::time_point now = LiveClock::now();
+            if (generated == 0) t_first = now;
+            ++generated;
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                if (telemetry_.live_request_id == rid) {
+                    telemetry_.live_phase = 1;  // decode
+                    telemetry_.live_generated_tokens = generated;
+                    if (generated == 1) {
+                        const double ttft = std::chrono::duration<double, std::milli>(now - t_start).count();
+                        telemetry_.live_ttft_ms = ttft;
+                        // Real prefill throughput: tokens actually prefilled / prefill-only time.
+                        // (Never prompt_tokens/ttft: prefix-cache hits would inflate it.)
+                        const uint64_t pft = engine_.last_prefill_tokens();
+                        const double pms = engine_.last_prefill_ms();
+                        telemetry_.live_prefill_tok_s = (pft >= 16 && pms > 0.0)
+                            ? (1000.0 * static_cast<double>(pft) / pms) : 0.0;
+                        telemetry_.live_prefill_ms = pms;
+                        telemetry_.live_decode_ms = 0.0;
+                    } else {
+                        const double dec = std::chrono::duration<double, std::milli>(now - t_first).count();
+                        telemetry_.live_decode_ms = dec;
+                        telemetry_.live_decode_tok_s = (dec > 0.0)
+                            ? (1000.0 * static_cast<double>(generated - 1) / dec) : 0.0;
+                    }
+                    telemetry_.live_total_ms =
+                        std::chrono::duration<double, std::milli>(now - t_start).count();
+                }
+            }
+            on_token(tok);
+        };
+    }
+    auto abort_live = [&]() {
+        std::lock_guard<std::mutex> slk(stats_mu_);
+        if (telemetry_.active_requests > 0) --telemetry_.active_requests;
+        if (telemetry_.live_request_id == rid) telemetry_.live_phase = 2;
+    };
+    auto publish_final = [&](const GenerateResult& gres) {
+        std::lock_guard<std::mutex> slk(stats_mu_);
+        if (telemetry_.active_requests > 0) --telemetry_.active_requests;
+        if (telemetry_.live_request_id != rid) return;
+        telemetry_.live_phase = 2;  // idle
+        telemetry_.live_prompt_tokens = gres.prompt_tokens ? gres.prompt_tokens : prompt_tokens;
+        telemetry_.live_prefilled_tokens = gres.prefilled_tokens;
+        telemetry_.live_generated_tokens = gres.tokens.size();
+        telemetry_.live_ttft_ms = gres.ttft_ms;
+        telemetry_.live_decode_ms = gres.decode_ms;
+        telemetry_.live_total_ms = gres.total_ms;
+        telemetry_.live_prefill_ms = gres.prefill_ms;
+        telemetry_.live_prefill_tok_s = (gres.prefilled_tokens >= 16 && gres.prefill_ms > 0.0)
+            ? (1000.0 * static_cast<double>(gres.prefilled_tokens) / gres.prefill_ms) : 0.0;
+        telemetry_.live_decode_tok_s = (gres.decode_ms > 0.0 && gres.tokens.size() > 1)
+            ? (1000.0 * static_cast<double>(gres.tokens.size() - 1) / gres.decode_ms) : 0.0;
+        telemetry_.last_finished_unix_ms = static_cast<uint64_t>(std::chrono::duration_cast<
+            std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    };
+    try {
+        const auto& engine_cb = streaming_tokens ? wrapped_on_token : on_token;
+        GenerateResult gres;
+        if (!queued) {
+            gres = engine_.generate_with_stats(prompt, options, engine_cb);
+        } else {
+            auto job = std::make_shared<GenerationJob>(prompt, options, engine_cb);
+            auto result = job->result.get_future();
+            {
+                std::lock_guard guard(generation_queue_->mu);
+                generation_queue_->pending.push_back(std::move(job));
+            }
+            generation_queue_->ready.notify_one();
+            gres = result.get();
+        }
+        publish_final(gres);
+        return gres;
+    } catch (...) {
+        abort_live();
+        throw;
+    }
 }
 
 HttpApiServer::HttpApiServer(
@@ -1906,12 +2005,12 @@ int HttpApiServer::start_listening() {
 
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         std::perror("bind");
-        ::close(srv);
+        qw_close_socket(srv);
         return -1;
     }
     if (::listen(srv, 64) < 0) {
         std::perror("listen");
-        ::close(srv);
+        qw_close_socket(srv);
         return -1;
     }
 
@@ -1932,7 +2031,7 @@ void HttpApiServer::stop() {
     int fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
     if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+        qw_close_socket(fd);
     }
 }
 
@@ -1943,7 +2042,7 @@ void HttpApiServer::serve_forever(int control_fd) {
         int lfd = listen_fd_.load(std::memory_order_acquire);
         if (lfd < 0) break;
         if (control_fd >= 0) {
-            pollfd fds[] = {{control_fd, POLLIN, 0}, {lfd, POLLIN, 0}};
+            pollfd fds[] = {{static_cast<SOCKET>(control_fd), POLLIN, 0}, {static_cast<SOCKET>(lfd), POLLIN, 0}};
             int n = ::poll(fds, 2, -1);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0 || fds[0].revents || !(fds[1].revents & POLLIN)) break;
@@ -1969,14 +2068,14 @@ void HttpApiServer::serve_forever(int control_fd) {
             (void)send_openai_error(cli, 503, "Service Unavailable",
                                     "Server busy: too many concurrent connections",
                                     "server_error", "server_busy", false);
-            ::close(cli);
+            qw_close_socket(cli);
             continue;
         }
 
         active_conns_.fetch_add(1, std::memory_order_relaxed);
         std::thread([this, cli]() {
             handle_connection(cli);
-            ::close(cli);
+            qw_close_socket(cli);
             // The destructor can release the last reference as soon as it
             // observes zero. Finish touching this server under its wait lock.
             std::lock_guard<std::mutex> clk(conn_mu_);
@@ -1990,6 +2089,146 @@ void HttpApiServer::serve_forever(int control_fd) {
 ApiTelemetry HttpApiServer::telemetry() const {
     std::lock_guard<std::mutex> lk(stats_mu_);
     return telemetry_;
+}
+
+HttpApiServer::LiveView HttpApiServer::live_view() {
+    LiveView v;
+    ApiTelemetry tel;
+    {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        tel = telemetry_;
+    }
+    v.active_requests = tel.active_requests;
+    v.phase = tel.live_phase;
+    v.prompt_tokens = tel.live_prompt_tokens;
+    v.generated_tokens = tel.live_generated_tokens;
+    v.prefilled_tokens = tel.live_prefilled_tokens;
+    v.decode_tok_s = tel.live_decode_tok_s;
+    v.ttft_ms = tel.live_ttft_ms;
+    v.decode_ms = tel.live_decode_ms;
+    v.total_ms = tel.live_total_ms;
+    v.last_finished_unix_ms = tel.last_finished_unix_ms;
+    const bool active = tel.active_requests > 0;
+    if (tel.live_phase == 0 && active) {
+        // Prefilling right now: read the engine's lock-free progress atomics.
+        const auto pl = engine_.prefill_live_info();
+        if (pl.active) {
+            v.prefill_total = pl.total_tokens;
+            v.prefill_done = pl.done_tokens;
+            v.prefill_ms = pl.elapsed_ms;
+            if (pl.done_tokens >= 16 && pl.elapsed_ms >= 50.0) {
+                v.prefill_tok_s = 1000.0 * static_cast<double>(pl.done_tokens) / pl.elapsed_ms;
+            }
+        }
+    } else if (tel.live_phase == 1 && active) {
+        // Prefill just finished for the request being decoded.
+        const uint64_t t = engine_.last_prefill_tokens();
+        const double ms = engine_.last_prefill_ms();
+        v.prefill_total = t;
+        v.prefill_done = t;
+        v.prefill_ms = ms;
+        v.prefill_tok_s = (t >= 16 && ms > 0.0)
+            ? (1000.0 * static_cast<double>(t) / ms) : 0.0;
+    } else {
+        v.prefill_total = tel.live_prefilled_tokens;
+        v.prefill_done = tel.live_prefilled_tokens;
+        v.prefill_ms = tel.live_prefill_ms;
+        v.prefill_tok_s = tel.live_prefill_tok_s;
+    }
+    return v;
+}
+
+std::string HttpApiServer::build_stats_json() {
+    const LiveView v = live_view();
+    const ApiTelemetry tel = telemetry();
+    const EngineMetrics snap = engine_metrics();
+    const HwTelemetry hw = read_hw_telemetry();
+    size_t free_b = 0, total_b = 0;
+    (void)hipMemGetInfo(&free_b, &total_b);
+    const double total_gib = static_cast<double>(total_b) / 1073741824.0;
+    const double free_gib = static_cast<double>(free_b) / 1073741824.0;
+    const double used_gib = std::max(0.0, total_gib - free_gib);
+    const double vram_pct = total_gib > 0.0 ? (100.0 * used_gib / total_gib) : 0.0;
+    const int cap = effective_max_context_tokens();
+    const uint64_t ctx_tokens = v.prompt_tokens + v.generated_tokens;
+    const double ctx_pct = cap > 0 ? (100.0 * static_cast<double>(ctx_tokens) / static_cast<double>(cap)) : 0.0;
+    const uint64_t cached_tokens =
+        v.prompt_tokens > v.prefill_total ? (v.prompt_tokens - v.prefill_total) : 0;
+    const char* phase = (v.phase == 1) ? "decode" : ((v.phase == 0) ? "prefill" : "idle");
+    const double avg_tok_s = (tel.total_decode_ms > 0.0)
+        ? (1000.0 * static_cast<double>(tel.completion_tokens_total) / tel.total_decode_ms) : 0.0;
+    const double avg_ttft_ms = tel.requests_total
+        ? (tel.total_ttft_ms / static_cast<double>(tel.requests_total)) : 0.0;
+    const uint64_t drafted = snap.drafted;
+    const uint64_t accepted = snap.accepted;
+    const double spec_pct = drafted
+        ? (100.0 * static_cast<double>(accepted) / static_cast<double>(drafted)) : 0.0;
+    const double now_sec = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string model_id = active_model_id();
+
+    std::ostringstream o;
+    o.setf(std::ios::fixed);
+    o.precision(1);
+    o << "{"
+      << "\"ts\":" << now_sec << ","
+      << "\"refresh_ms\":1000,"
+      << "\"online\":true,"
+      << "\"model\":\"" << json_escape(model_id) << "\","
+      << "\"gpu\":\"gfx1201\","
+      << "\"vram_total_gib\":" << total_gib << ","
+      << "\"vram_free_gib\":" << free_gib << ","
+      << "\"vram_used_gib\":" << used_gib << ","
+      << "\"vram_used_pct\":" << vram_pct << ","
+      << "\"has_ram\":" << (hw.has_ram ? "true" : "false") << ","
+      << "\"ram_total_bytes\":" << hw.ram_total_bytes << ","
+      << "\"ram_used_bytes\":" << hw.ram_used_bytes << ","
+      << "\"ram_pct\":" << hw.ram_pct << ","
+      << "\"has_dgpu\":" << (hw.has_dgpu ? "true" : "false") << ","
+      << "\"dgpu_power_w\":" << hw.dgpu_power_w << ","
+      << "\"dgpu_temp_edge_c\":" << hw.dgpu_temp_edge_c << ","
+      << "\"dgpu_temp_mem_c\":" << hw.dgpu_temp_mem_c << ","
+      << "\"dgpu_temp_hotspot_c\":" << hw.dgpu_temp_hotspot_c << ","
+      << "\"dgpu_fan_rpm\":" << hw.dgpu_fan_rpm << ","
+      << "\"dgpu_fan_pct\":" << hw.dgpu_fan_pct << ","
+      << "\"dgpu_activity_pct\":" << hw.dgpu_activity_pct << ","
+      << "\"dgpu_gfxclk_mhz\":" << hw.dgpu_gfxclk_mhz << ","
+      << "\"dgpu_memclk_mhz\":" << hw.dgpu_memclk_mhz << ","
+      << "\"has_igpu\":" << (hw.has_igpu ? "true" : "false") << ","
+      << "\"cpu_power_w\":" << hw.cpu_power_w << ","
+      << "\"igpu_power_w\":" << hw.igpu_gfx_power_w << ","
+      << "\"cpu_soc_power_w\":" << hw.cpu_soc_power_w << ","
+      << "\"cpu_temp_c\":" << hw.cpu_temp_c << ","
+      << "\"cpu_soc_temp_c\":" << hw.cpu_soc_temp_c << ","
+      << "\"phase\":\"" << phase << "\","
+      << "\"active_requests\":" << v.active_requests << ","
+      << "\"prompt_tokens\":" << v.prompt_tokens << ","
+      << "\"prefilled_tokens\":" << v.prefilled_tokens << ","
+      << "\"prefill_total\":" << v.prefill_total << ","
+      << "\"prefill_done\":" << v.prefill_done << ","
+      << "\"prefill_ms\":" << v.prefill_ms << ","
+      << "\"prefill_tok_s\":" << v.prefill_tok_s << ","
+      << "\"cached_tokens\":" << cached_tokens << ","
+      << "\"generated_tokens\":" << v.generated_tokens << ","
+      << "\"ctx_tokens\":" << ctx_tokens << ","
+      << "\"ctx_capacity\":" << cap << ","
+      << "\"ctx_pct\":" << ctx_pct << ","
+      << "\"ttft_ms\":" << v.ttft_ms << ","
+      << "\"decode_ms\":" << v.decode_ms << ","
+      << "\"total_ms\":" << v.total_ms << ","
+      << "\"decode_tok_s\":" << v.decode_tok_s << ","
+      << "\"requests_total\":" << tel.requests_total << ","
+      << "\"completion_tokens_total\":" << tel.completion_tokens_total << ","
+      << "\"avg_ttft_ms\":" << avg_ttft_ms << ","
+      << "\"avg_decode_tok_s\":" << avg_tok_s << ","
+      << "\"spec_drafted\":" << drafted << ","
+      << "\"spec_accepted\":" << accepted << ","
+      << "\"spec_accept_pct\":" << spec_pct << ","
+      << "\"kv_pages_used\":" << snap.prefix.kv_pages_used << ","
+      << "\"kv_pages_total\":" << snap.prefix.kv_pages_total << ","
+      << "\"last_finished_unix_ms\":" << v.last_finished_unix_ms
+      << "}";
+    return o.str();
 }
 
 void HttpApiServer::refresh_engine_metrics_locked() {
@@ -2037,8 +2276,13 @@ void HttpApiServer::handle_connection(int cli) {
 
         const bool managed = !cfg_.lease_key.empty();
         if (managed) req.keep_alive = false;
+        // The static dashboard shell is not secret; its /stats/data fetch still
+        // requires the bearer key (the page receives it via ?key=... or asks).
+        const bool stats_page_request =
+            req.method == "GET" &&
+            (req.path == "/stats" || req.path == "/stats/" || req.path == "/dashboard");
         const char* key = managed ? cfg_.lease_key.c_str() : std::getenv("QWEN4_SESSION_KEY");
-        if (key && *key) {
+        if (key && *key && !stats_page_request) {
             const auto auth = req.headers.find("authorization");
             if (auth == req.headers.end() || auth->second != std::string("Bearer ") + key) {
                 (void)send_openai_error(cli, 401, "Unauthorized", "Session key required",
@@ -2059,7 +2303,13 @@ void HttpApiServer::handle_connection(int cli) {
         // --------------------------------------------------------------------
         // System & Discovery Endpoints
         // --------------------------------------------------------------------
-        if (req.method == "GET" && path == "/health") {
+        if (req.method == "GET" && (path == "/stats" || path == "/stats/" || path == "/dashboard")) {
+            (void)send_http_response(cli, 200, "OK", "text/html; charset=utf-8",
+                                     std::string(kDashboardHtml), req.keep_alive);
+        } else if (req.method == "GET" && (path == "/stats/data" || path == "/dashboard/data")) {
+            const std::string body = build_stats_json();
+            (void)send_http_response(cli, 200, "OK", "application/json", body, req.keep_alive);
+        } else if (req.method == "GET" && path == "/health") {
             size_t free_b = 0, total_b = 0;
             (void)hipMemGetInfo(&free_b, &total_b);
             const auto snapshot = engine_metrics();
@@ -2128,6 +2378,10 @@ void HttpApiServer::handle_connection(int cli) {
             const double avg_nvme_us = es.nvme_reads
                 ? (es.total_nvme_us / static_cast<double>(es.nvme_reads))
                 : 0.0;
+            const int live_ctx_capacity = effective_max_context_tokens();
+            const LiveView lv = live_view();
+            const char* live_phase = (lv.phase == 1) ? "decode"
+                                   : (lv.phase == 0) ? "prefill" : "idle";
 
             std::ostringstream oss;
             oss << "{"
@@ -2136,6 +2390,24 @@ void HttpApiServer::handle_connection(int cli) {
                 << "\"completion_tokens_total\":" << tel.completion_tokens_total << ","
                 << "\"avg_ttft_ms\":" << avg_ttft << ","
                 << "\"avg_decode_tok_s\":" << avg_tok_s << ","
+                << "\"live\":{"
+                <<   "\"active_requests\":" << lv.active_requests << ","
+                <<   "\"phase\":\"" << live_phase << "\","
+                <<   "\"prompt_tokens\":" << lv.prompt_tokens << ","
+                <<   "\"prefilled_tokens\":" << lv.prefilled_tokens << ","
+                <<   "\"prefill_total\":" << lv.prefill_total << ","
+                <<   "\"prefill_done\":" << lv.prefill_done << ","
+                <<   "\"prefill_ms\":" << lv.prefill_ms << ","
+                <<   "\"generated_tokens\":" << lv.generated_tokens << ","
+                <<   "\"ctx_tokens\":" << (lv.prompt_tokens + lv.generated_tokens) << ","
+                <<   "\"ctx_capacity\":" << live_ctx_capacity << ","
+                <<   "\"ttft_ms\":" << lv.ttft_ms << ","
+                <<   "\"decode_ms\":" << lv.decode_ms << ","
+                <<   "\"total_ms\":" << lv.total_ms << ","
+                <<   "\"prefill_tok_s\":" << lv.prefill_tok_s << ","
+                <<   "\"decode_tok_s\":" << lv.decode_tok_s << ","
+                <<   "\"last_finished_unix_ms\":" << lv.last_finished_unix_ms
+                << "},"
                 << "\"prefix_cache\":{"
                 <<   "\"enabled\":" << (cfg_.use_prefix_cache ? "true" : "false") << ","
                 <<   "\"total_requests\":" << pcs.total_requests << ","

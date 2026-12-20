@@ -55,6 +55,23 @@ struct ApiTelemetry {
     double total_decode_ms = 0.0;
     uint64_t model_switches = 0;
     double last_model_switch_ms = 0.0;
+
+    // Live/last request snapshot, updated from generate_request() and streamed
+    // through /v1/metrics ("live") for external dashboards. While a request is
+    // in flight these fields track it; once idle they keep the last result.
+    uint64_t active_requests = 0;        // in-flight (queued or generating)
+    uint64_t live_request_id = 0;        // sequence id of the request owning live_*
+    int live_phase = 2;                  // 0 = prefill, 1 = decode, 2 = idle
+    uint64_t live_prompt_tokens = 0;
+    uint64_t live_prefilled_tokens = 0;  // uncached tokens actually prefilled
+    uint64_t live_generated_tokens = 0;
+    double live_ttft_ms = 0.0;
+    double live_decode_ms = 0.0;
+    double live_total_ms = 0.0;
+    double live_prefill_ms = 0.0;
+    double live_prefill_tok_s = 0.0;
+    double live_decode_tok_s = 0.0;
+    uint64_t last_finished_unix_ms = 0;
 };
 
 // High-performance multi-protocol HTTP/1.1 server:
@@ -104,6 +121,25 @@ private:
     };
     EngineMetrics engine_metrics();
     void refresh_engine_metrics_locked();
+    // Consolidated live view used by /v1/metrics ("live") and the /stats dashboard.
+    struct LiveView {
+        uint64_t active_requests = 0;
+        int phase = 2;                 // 0 = prefill, 1 = decode, 2 = idle
+        uint64_t prompt_tokens = 0;
+        uint64_t generated_tokens = 0;
+        uint64_t prefilled_tokens = 0; // last completed request: tokens actually prefilled
+        uint64_t prefill_total = 0;    // current/last request: tokens needing prefill
+        uint64_t prefill_done = 0;
+        double prefill_ms = 0.0;
+        double prefill_tok_s = 0.0;
+        double decode_tok_s = 0.0;
+        double ttft_ms = 0.0;
+        double decode_ms = 0.0;
+        double total_ms = 0.0;
+        uint64_t last_finished_unix_ms = 0;
+    };
+    LiveView live_view();
+    std::string build_stats_json();
     void handle_connection(int client_fd);
     int effective_max_context_tokens() const;
     int effective_max_output_tokens() const;
@@ -135,6 +171,7 @@ private:
 
     std::mutex engine_mu_;
     mutable std::mutex stats_mu_;
+    uint64_t live_request_seq_ = 0;      // guarded by stats_mu_
     std::mutex conn_mu_;
     std::condition_variable conn_cv_;
     ApiTelemetry telemetry_{};

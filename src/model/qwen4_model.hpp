@@ -9,6 +9,7 @@
 #include "kernels/deltanet.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/exl3_wmma.hpp"
+#include "kernels/exl3_wmma_i8.hpp"
 #include "kernels/hyper_conn.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/mtp_shortlist.hpp"
@@ -17,6 +18,7 @@
 #include "kernels/speculative_state.hpp"
 #include "loader/safetensors.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -45,6 +47,21 @@ struct Qwen4ModelConfig {
     PrefixCacheConfig prefix_cache;
     bool enable_mtp_shortlist = true;
     int max_decode_batch = 1;         // 1 keeps the single-request memory footprint
+    // KVMem-style host tier: place the full-attention INT4 KV page arrays (K/V for
+    // every full-attention layer + MTP layer) in pinned host RAM (hipHostMalloc,
+    // device-accessible zero-copy) instead of VRAM. The QSA sparse attention only
+    // reads the top-512 selected compressed blocks per token (~128 of 16-token
+    // pages), so the PCIe read volume is small while ~1.9 GiB of VRAM is freed at
+    // 320K context. QSA indexer caches / recurrent states stay in VRAM.
+    bool kvmem_host_kv = false;
+    // INT8 KV mode: group-32 symmetric INT8 (Int8Group32, 36 B / 32 elems) for
+    // every full-attention layer + MTP instead of INT4 (Int4Group32, 18 B).
+    // 2x KV bytes (host pinned with --kvmem), removes the 4-bit KV quant error.
+    bool kv_int8 = false;
+    // Prefill KV staging (kvmem_host_kv mode): gather the KV blocks selected by the
+    // QSA indexer into a VRAM staging buffer once per layer/chunk so attention reads
+    // VRAM instead of PCIe host memory. Capacity in MiB (0 = disabled).
+    int kv_stage_mb = 0;
 };
 
 struct LinearAttnWeightsGpu {
@@ -178,6 +195,7 @@ struct GenerateResult {
     size_t batched_decode_tokens = 0;
     bool effort_spliced = false;
     bool continuation_replayed = false;
+    double prefill_ms = 0.0;   // prefill-only wall time (0 when nothing was prefilled)
     double ttft_ms = 0.0;
     double decode_ms = 0.0;
     double total_ms = 0.0;
@@ -257,6 +275,16 @@ public:
     uint64_t hip_graph_captures() const { return hip_graph_captures_; }
     uint64_t speculative_drafted_total() const { return spec_drafted_total_; }
     uint64_t speculative_accepted_total() const { return spec_accepted_total_; }
+    // Lock-free prefill progress for external dashboards (/stats, /v1/metrics).
+    struct PrefillLiveInfo {
+        bool active = false;
+        uint64_t done_tokens = 0;
+        uint64_t total_tokens = 0;
+        double elapsed_ms = 0.0;
+    };
+    PrefillLiveInfo prefill_live_info() const;
+    uint64_t last_prefill_tokens() const { return last_prefill_tokens_.load(std::memory_order_relaxed); }
+    double last_prefill_ms() const { return last_prefill_ms_.load(std::memory_order_relaxed); }
     void reset_ngram_draft_cache();
     const Qwen4ModelConfig& config() const { return cfg_; }
 
@@ -356,11 +384,12 @@ private:
     void run_layer_devpos(int l, hipStream_t stream);
     void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
                          float* dn_state, __half* conv_state,
-                         Int4Group32* k_pages, Int4Group32* v_pages,
+                         void* k_pages, void* v_pages,
                          Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
                          hipStream_t stream, bool use_devpos = false,
                          bool per_tok_qsa = false, bool independent = false);
     void run_layer_prefill_wmma(int l, int start_pos, int M, hipStream_t stream, bool use_devpos = false);
+    void linear_prefill(const Exl3LinearGpu& w, const __half* x, __half* y, int M, hipStream_t stream);
     void run_segment_0_1(int M, hipStream_t stream);
     void run_segment_2_39(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
     void run_full_40_devpos(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
@@ -427,6 +456,14 @@ private:
     HipGraphRunner graph_prefill_seg1_[kNumPrefillBuckets];
     uint64_t hip_graph_captures_ = 0;
 
+    // Live prefill progress / last-prefill timing (read lock-free by the HTTP server).
+    std::atomic<uint64_t> prefill_live_done_{0};
+    std::atomic<uint64_t> prefill_live_total_{0};
+    std::atomic<uint64_t> prefill_live_start_ns_{0};
+    std::atomic<int> prefill_live_active_{0};
+    std::atomic<uint64_t> last_prefill_tokens_{0};
+    std::atomic<double> last_prefill_ms_{0.0};
+
     // Speculative decoding telemetry + learned cross-turn trigram table (64K entries = 2 MiB host RAM)
     uint64_t spec_drafted_total_ = 0;
     uint64_t spec_accepted_total_ = 0;
@@ -450,8 +487,8 @@ private:
     const __half* mtp_fc_hid_ = nullptr;
     Exl3LinearGpu mtp_fc_emb_exl3_{};
     Exl3LinearGpu mtp_fc_hid_exl3_{};
-    Int4Group32* d_mtp_k_pages_ = nullptr;
-    Int4Group32* d_mtp_v_pages_ = nullptr;
+    void* d_mtp_k_pages_ = nullptr;
+    void* d_mtp_v_pages_ = nullptr;
     Int8Vec128* d_mtp_idx_k_cache_ = nullptr;
     QsaIndexerTailState* d_mtp_idx_k_tail_ = nullptr;
     __half* d_last_hidden_streams_ = nullptr;          // [4 * D] packed inside d_recurrent_slab_
@@ -477,6 +514,16 @@ private:
     __half* d_x_norm_ = nullptr;        // [kMaxPrefillM, 2048]
     __half* d_x_rot_ = nullptr;         // [kMaxPrefillM, 8192]
     __half* d_y_rot_ = nullptr;         // [kMaxPrefillM, 8192] (WMMA output scratch)
+    int8_t* d_i8_plane_ = nullptr;      // int8 EXL3 weight fragment plane scratch (32 MiB)
+    int8_t* d_i8_q_ = nullptr;          // [kMaxPrefillM, 4096] int8 activations
+    float*  d_i8_s_ = nullptr;          // [kMaxPrefillM] activation scales
+    float*  d_qsa_rope_table_ = nullptr; // [kMaxPrefillM, 64] precomputed indexer mRoPE cos/sin
+    int8_t* d_hc_q_ = nullptr;           // [kMaxPrefillM, 8192] int8 quantized hc_normed (per 2048 group)
+    float*  d_hc_sx_ = nullptr;          // [kMaxPrefillM, 4] group scales
+    int8_t* d_hc_mid_q_ = nullptr;       // [kMaxPrefillM, 256] int8 SiLU(mid*0.25)
+    float*  d_hc_mid_sx_ = nullptr;      // [kMaxPrefillM] mid row scales
+    size_t  i8_plane_bytes_ = 0;
+    size_t  i8_q_bytes_ = 0;
     __half* d_sub_out_ = nullptr;       // [kMaxPrefillM, 2048]
     __half* d_qkv_ = nullptr;           // [kMaxPrefillM, 8192]
     __half* d_qkv_conv_ = nullptr;      // [kMaxPrefillM, 8192]
@@ -538,8 +585,8 @@ private:
     std::vector<__half*> d_conv_states_;
 
     // Per-layer INT4 Paged KV caches + QSA compressed indexer caches (10 full-attention layers)
-    std::vector<Int4Group32*> d_k_pages_;
-    std::vector<Int4Group32*> d_v_pages_;
+    std::vector<void*> d_k_pages_;
+    std::vector<void*> d_v_pages_;
     std::vector<Int8Vec128*> d_idx_k_caches_;
     std::vector<QsaIndexerTailState*> d_idx_k_tails_;
     int max_kv_pages_ = 0;
@@ -547,6 +594,16 @@ private:
     size_t kv_page_bytes_per_layer_ = 0;
     int32_t* d_page_table_ = nullptr;
     int32_t* d_selected_blocks_ = nullptr;  // [kMaxPrefillM * (indexer_block_budget + 1)]
+    // Prefill KV staging buffers (VRAM): resolved 4-token blocks + per-layer staging map.
+    void* d_kv_stage_k_ = nullptr;
+    void* d_kv_stage_v_ = nullptr;
+    int32_t* d_stage_bt_ = nullptr;      // [max_compressed_blocks_ + 8] block -> staging slot (or -1)
+    int32_t* d_stage_list_ = nullptr;    // [kv_stage_cap_blocks_] slot -> block id
+    int32_t* d_stage_count_ = nullptr;   // [4] claimed slot counter
+    int kv_stage_cap_blocks_ = 0;
+    int kv_stage_max_blocks_ = 0;
+    // Sparse-union prefill attention scratch (per 16-query tile union of selected KV blocks).
+    QsaSparseUnionScratch qsa_union_{};
     float* d_idx_scores_ = nullptr;
     float* d_qsa_split_o_ = nullptr;
     float* d_qsa_split_ml_ = nullptr;
@@ -555,6 +612,7 @@ private:
     MoePrefillScratch moe_prefill_scratch_{};
 
     std::vector<void*> owned_gpu_ptrs_;
+    std::vector<void*> owned_host_ptrs_;   // pinned host KV pages (kvmem_host_kv mode)
     template <typename T>
     T* gpu_alloc(size_t count) {
         T* p = nullptr;

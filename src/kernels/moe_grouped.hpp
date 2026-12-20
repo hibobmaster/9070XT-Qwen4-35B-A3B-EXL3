@@ -118,6 +118,19 @@ struct MoePrefillScratch {
     __half* shared_gate_out = nullptr;    // [kMaxPrefillM, 512]
     __half* shared_up_out = nullptr;      // [kMaxPrefillM, 512]
     __half* shared_down_out = nullptr;    // [kMaxPrefillM, 2048]
+    // INT8 WMMA MoE path scratch: int8 views aliasing sorted_buf_a/b plus per-row scales.
+    int8_t* sorted_q_a = nullptr;         // [kMaxAssign, 2048] int8 (aliases sorted_buf_a)
+    int8_t* sorted_q_b = nullptr;         // [kMaxAssign, 2048] int8 (aliases sorted_buf_b)
+    int8_t* sorted_q_inter = nullptr;     // [kMaxAssign, 512] int8 (aliases sorted_buf_b after gate/up)
+    float* sx_a = nullptr;                // [kMaxAssign] gate input scales
+    float* sx_b = nullptr;                // [kMaxAssign] up input scales
+    float* sx_inter = nullptr;            // [kMaxAssign] down input scales
+    // Shared-expert EXL3 int8 scratch (owned by the engine, shared with dense layers).
+    int8_t* i8_plane = nullptr;
+    int8_t* i8_q = nullptr;
+    float* i8_s = nullptr;
+    size_t i8_plane_bytes = 0;
+    size_t i8_q_bytes = 0;
 };
 
 // Grouped WMMA prefill for M in [1..kMaxPrefillM]. Each expert reuses decoded

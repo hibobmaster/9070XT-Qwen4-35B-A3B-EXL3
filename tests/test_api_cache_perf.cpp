@@ -11,6 +11,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+// wincompat/unistd.h maps POSIX write()/read() to qw_write/qw_read via macros;
+// this test only uses std::ofstream::write, so drop them here.
+#undef write
+#undef read
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>

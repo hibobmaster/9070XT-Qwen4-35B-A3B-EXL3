@@ -14,6 +14,16 @@ struct alignas(2) Int4Group32 {
 };
 static_assert(sizeof(Int4Group32) == 18, "Int4Group32 must be 18 bytes");
 
+// Group-32 symmetric INT8 KV block (36 bytes per 32 elements = 1.125 B/elem).
+// scale = max_abs / 127.0f, q[32] signed int8 in [-127..127].
+// q[] is 4-byte aligned (2-byte scale + 2-byte pad), 8 groups = 288 B per 256-dim head.
+struct alignas(4) Int8Group32 {
+    __half scale;
+    uint16_t pad;
+    int8_t q[32];
+};
+static_assert(sizeof(Int8Group32) == 36, "Int8Group32 must be 36 bytes");
+
 // Compressed QSA Indexer Key (1 head x 128 dim, 1 entry per 4 tokens, 16B-aligned INT8 + scale = 144 bytes)
 struct alignas(16) Int8Vec128 {
     int8_t q[128];
@@ -59,11 +69,12 @@ void kv_cache_append_int4(
     const __half* d_k,                // [num_kv_heads, head_dim]
     const __half* d_v,                // [num_kv_heads, head_dim]
     const int32_t* d_page_table,      // [max_pages] logical page -> physical page
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     int token_pos,
     const QsaConfig& cfg,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    bool kv_i8 = false);
 
 // Append/update compressed indexer K vector for block_idx = token_pos / 4.
 void qsa_indexer_append_k(
@@ -75,8 +86,8 @@ void qsa_indexer_append_k(
 // Fused single-launch Copy-on-Write copy of one physical page (K, V, and compressed indexer blocks)
 // across all full-attention layers on GPU.
 void kv_copy_page_all_layers_gpu(
-    Int4Group32* const* d_k_ptrs,     // [num_layers] device pointer array
-    Int4Group32* const* d_v_ptrs,     // [num_layers] device pointer array
+    void* const* d_k_ptrs,     // [num_layers] device pointer array
+    void* const* d_v_ptrs,     // [num_layers] device pointer array
     Int8Vec128* const* d_idx_ptrs,    // [num_layers] device pointer array (nullable)
     int num_layers,
     int32_t src_phys,
@@ -115,8 +126,8 @@ void qsa_indexer_topk_gpu(
 void qsa_sparse_flash_decode_int4(
     const __half* d_q,                // [num_q_heads, head_dim]
     const int32_t* d_page_table,      // [max_pages]
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks, // [num_selected] compressed block indices
     int num_selected,
     int seq_len,                      // total valid tokens (clamps last compressed block)
@@ -125,25 +136,27 @@ void qsa_sparse_flash_decode_int4(
     __half* d_out,                    // [num_q_heads, head_dim]
     const QsaConfig& cfg,
     int num_splits = 8,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    bool kv_i8 = false);
 
 // Batched M-token (M in 1..4) INT4 KV append + causal Sparse FlashDecoding (for MTP verification).
 void kv_cache_append_int4_batch(
     const __half* d_k,                // [M, num_kv_heads, head_dim]
     const __half* d_v,                // [M, num_kv_heads, head_dim]
     const int32_t* d_page_table,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     int start_pos,
     int M,
     const QsaConfig& cfg,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    bool kv_i8 = false);
 
 void qsa_sparse_flash_decode_int4_batch(
     const __half* d_q,                // [M, num_q_heads, head_dim]
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks,
     int num_selected,
     int start_seq_len,                // seq_len for m=0; token m attends up to start_seq_len + m
@@ -155,25 +168,27 @@ void qsa_sparse_flash_decode_int4_batch(
     int num_splits = 32,
     hipStream_t stream = nullptr,
     const __half* d_gate = nullptr,   // optional [M, num_q_heads, head_dim] for fused sigmoid gate
-    int sel_stride = 0);              // > 0 => per-token selected_blocks[m * sel_stride]
+    int sel_stride = 0,               // > 0 => per-token selected_blocks[m * sel_stride]
+    bool kv_i8 = false);
 
 // Position-independent (HIP Graph safe!) variants reading start_pos/seq_len/num_selected from d_meta.
 void kv_cache_append_int4_batch_devpos(
     const __half* d_k,
     const __half* d_v,
     const int32_t* d_page_table,
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     const QsaStepMeta* d_meta,
     int M,
     const QsaConfig& cfg,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    bool kv_i8 = false);
 
 void qsa_sparse_flash_decode_int4_batch_devpos(
     const __half* d_q,
     const int32_t* d_page_table,
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     const int32_t* d_selected_blocks,
     const QsaStepMeta* d_meta,
     int M,
@@ -184,7 +199,8 @@ void qsa_sparse_flash_decode_int4_batch_devpos(
     int num_splits = 32,
     hipStream_t stream = nullptr,
     const __half* d_gate = nullptr,   // optional [M, num_q_heads, head_dim] for fused sigmoid gate
-    int sel_stride = 0);              // > 0 => per-token selected_blocks[m * sel_stride]
+    int sel_stride = 0,               // > 0 => per-token selected_blocks[m * sel_stride]
+    bool kv_i8 = false);
 
 // Fused Qwen4 Full-Attention Q+Gate Split + Centered Q/K RMSNorm + Partial Interleaved M-RoPE
 // + INT4 Paged KV Cache Append (collapses 5 kernel launches into 1, HIP-Graph safe via d_meta!):
@@ -201,12 +217,26 @@ void qsa_prep_qkv_append_fused_fp16(
     int M,
     __half* d_q_out,                  // [M, num_q_heads, head_dim]
     __half* d_gate_out,               // [M, num_q_heads, head_dim]
-    Int4Group32* d_k_pages,
-    Int4Group32* d_v_pages,
+    void* d_k_pages,
+    void* d_v_pages,
     const QsaConfig& cfg,
     float eps = 1e-6f,
     float rope_theta = 10000000.0f,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    bool kv_i8 = false,
+    float* d_rope_table = nullptr);   // [M, 64] FP32 precomputed mRoPE cos/sin (prefill fast path)
+
+// Scratch for the sparse-union prefill attention path: per-16-query-tile union of
+// the indexer-selected 4-token KV blocks, with a 16-bit per-query membership mask.
+struct QsaSparseUnionScratch {
+    int32_t* bitmap = nullptr;   // [num_tiles * bitmap_words]
+    int32_t* prefix = nullptr;   // [num_tiles * bitmap_words]
+    int32_t* blocks = nullptr;   // [num_tiles * u_cap]
+    uint32_t* masks = nullptr;   // [num_tiles * u_cap]
+    int32_t* counts = nullptr;   // [num_tiles]
+    int bitmap_words = 0;
+    int u_cap = 0;
+};
 
 // Zero-scratch GQA-8 Batched Causal Prefill QSA Attention (M in 1..256, all context lengths 0..384K):
 //   - Updates group-4 QSA indexer tail & idx_k_cache across all M tokens
@@ -217,8 +247,8 @@ void qsa_prefill_causal_int4_batch(
     const __half* d_q,                // [M, 16, 256]
     const __half* d_gate,             // [M, 16, 256] (nullable)
     const int32_t* d_page_table,      // [max_pages]
-    const Int4Group32* d_k_pages,
-    const Int4Group32* d_v_pages,
+    const void* d_k_pages,
+    const void* d_v_pages,
     bool has_indexer,
     const __half* d_idx_qk,           // [M, 640] (nullable if !has_indexer)
     const __half* d_idx_q_norm_w,     // [128]
@@ -237,7 +267,19 @@ void qsa_prefill_causal_int4_batch(
     float rope_theta = 10000000.0f,
     hipStream_t stream = nullptr,
     const QsaStepMeta* d_meta = nullptr,
-    int score_stride = 0);            // compressed block stride per token in d_scores_scratch
+    int score_stride = 0,             // compressed block stride per token in d_scores_scratch
+    bool kv_i8 = false,
+    // Optional prefill KV staging (kvmem host KV): gather indexer-selected 4-token KV
+    // blocks into a VRAM staging pool once per layer/chunk before attention. Null = off.
+    void* d_stage_k = nullptr,
+    void* d_stage_v = nullptr,
+    int32_t* d_stage_bt = nullptr,
+    int32_t* d_stage_list = nullptr,
+    int32_t* d_stage_count = nullptr,
+    int stage_cap_blocks = 0,
+    int max_staged_blocks = 0,
+    // Optional sparse-union scratch (null = legacy per-query sparse kernel only).
+    const QsaSparseUnionScratch* union_scratch = nullptr);
 
 // Batched WMMA QSA Indexer Scoring + Parallel Top-K selection (public for direct parity/bench testing).
 void qsa_indexer_score_select_batch_gpu(

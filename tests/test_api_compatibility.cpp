@@ -12,6 +12,11 @@
 #include <unistd.h>
 #include <zlib.h>
 
+// wincompat/unistd.h maps POSIX write()/read() to qw_write/qw_read via macros;
+// this test only uses std::ifstream::read, so drop them here.
+#undef write
+#undef read
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>

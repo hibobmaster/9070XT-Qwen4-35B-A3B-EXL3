@@ -1395,6 +1395,7 @@ void dispatch_bpw_m(
     if constexpr (CB == 1) {
         switch (bpw) {
             case kExl3Bpw2_5: dispatch_m<kExl3Bpw2_5, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
+            case 3:           dispatch_m<3, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             case 4:           dispatch_m<4, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             case 5:           dispatch_m<5, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             case 6:           dispatch_m<6, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
@@ -1424,6 +1425,7 @@ void dispatch_reconstruct_bpw(
     if constexpr (CB == 1) {
         switch (bpw) {
             case kExl3Bpw2_5: reconstruct_mcg_kernel<kExl3Bpw2_5, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
+            case 3:           reconstruct_mcg_kernel<3, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
             case 4:           reconstruct_mcg_kernel<4, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
             case 5:           reconstruct_mcg_kernel<5, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
             case 6:           reconstruct_mcg_kernel<6, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;

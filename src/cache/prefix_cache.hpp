@@ -92,8 +92,8 @@ public:
               int page_tokens,
               size_t recurrent_slab_bytes,
               size_t kv_page_bytes_per_layer,
-              std::vector<Int4Group32*> full_attn_k_pages,
-              std::vector<Int4Group32*> full_attn_v_pages,
+              std::vector<void*> full_attn_k_pages,
+              std::vector<void*> full_attn_v_pages,
               std::vector<Int8Vec128*> full_attn_idx_k_caches = {});
 
     void reset();
@@ -216,11 +216,11 @@ private:
     size_t recurrent_slab_bytes_ = 0;
     size_t kv_page_bytes_per_layer_ = 0;
 
-    std::vector<Int4Group32*> full_k_pages_;
-    std::vector<Int4Group32*> full_v_pages_;
+    std::vector<void*> full_k_pages_;
+    std::vector<void*> full_v_pages_;
     std::vector<Int8Vec128*> full_idx_k_caches_;
-    Int4Group32** d_k_layer_ptrs_ = nullptr;
-    Int4Group32** d_v_layer_ptrs_ = nullptr;
+    void** d_k_layer_ptrs_ = nullptr;
+    void** d_v_layer_ptrs_ = nullptr;
     Int8Vec128** d_idx_layer_ptrs_ = nullptr;
     hipEvent_t snapshot_ready_ev_ = nullptr;
     hipEvent_t snapshot_dma_done_ev_ = nullptr;
