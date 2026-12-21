@@ -420,7 +420,12 @@ int32_t HybridPrefixCache::alloc_phys_page() {
 }
 
 bool HybridPrefixCache::unshare_tail(size_t tokens, hipStream_t stream) {
-    if (tokens % page_tokens_ == 0 || active_pages_.empty()) return false;
+    if (tokens == 0 || active_pages_.empty()) return false;
+    // Protect the page containing the final prefix token even when the prefix
+    // ends on a page boundary. The MTP layer's K/V and indexer cache lag the
+    // main prefix by one token and are written at tokens-1 when the next token
+    // arrives; writing into a page shared with a longer snapshot would corrupt
+    // that snapshot's MTP state.
     const int32_t tail = active_pages_.back();
     // At the context limit every physical page can belong to the live
     // sequence. Evicting the last reference makes an extra copy unnecessary.

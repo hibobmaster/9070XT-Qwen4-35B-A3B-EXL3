@@ -781,6 +781,38 @@ bool test_prefix_cache_cow_idx_and_async_save() {
                 replay_ok ? "PASS" : "FAIL");
     ok &= replay_ok;
 
+    // A page-aligned Tier1 restore must still CoW the page containing the
+    // final prefix token: the MTP layer writes K/V and indexer cache at
+    // tokens-1 when the next token arrives, and that page may be shared with
+    // a longer snapshot.
+    pc.clear_all();
+    pc.ensure_active_pages(2, d_pt, comp_s);
+    HIP_CHECK(hipStreamSynchronize(comp_s));
+    std::vector<int32_t> aligned_pt(2);
+    HIP_CHECK(hipMemcpy(aligned_pt.data(), d_pt, 2 * sizeof(int32_t), hipMemcpyDeviceToHost));
+    std::vector<int32_t> aligned_short(16);
+    std::vector<int32_t> aligned_long(32);
+    for (int i = 0; i < 16; ++i) aligned_short[static_cast<size_t>(i)] = 1000 + i;
+    for (int i = 0; i < 32; ++i) aligned_long[static_cast<size_t>(i)] = 1000 + i;
+    pc.save_snapshot(aligned_long.data(), aligned_long.size(), d_slab, true, false, -1,
+                     comp_s, false, d_backup, dma_s);
+    pc.save_snapshot(aligned_short.data(), aligned_short.size(), d_slab, true, false, -1,
+                     comp_s, false, d_backup, dma_s);
+    std::vector<int32_t> aligned_prompt = aligned_short;
+    aligned_prompt.push_back(9999);
+    const uint64_t cow_before = pc.stats().cow_page_copies;
+    auto aligned_match = pc.lookup(aligned_prompt);
+    pc.restore(aligned_match, aligned_prompt.size(), d_slab, d_pt, comp_s);
+    HIP_CHECK(hipStreamSynchronize(comp_s));
+    std::vector<int32_t> aligned_after(2);
+    HIP_CHECK(hipMemcpy(aligned_after.data(), d_pt, 2 * sizeof(int32_t), hipMemcpyDeviceToHost));
+    const bool aligned_ok = (aligned_match.matched_tokens == 16) &&
+                            (aligned_after[0] != aligned_pt[0]) &&
+                            (pc.stats().cow_page_copies == cow_before + 1);
+    std::printf("[PREFIX_COW]    page-aligned Tier1 tail CoW %s\n",
+                aligned_ok ? "PASS" : "FAIL");
+    ok &= aligned_ok;
+
     pc.reset();
     (void)hipStreamDestroy(comp_s);
     (void)hipStreamDestroy(dma_s);
