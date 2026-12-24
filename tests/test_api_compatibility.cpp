@@ -13,6 +13,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -932,6 +933,75 @@ bool test_multimodal_formats_and_protocols(Qwen4DecodeEngine& eng, const BpeToke
     return g_failures == before;
 }
 
+// An agent sends all screenshots of the conversation again with each request, and there can be dozens of them.
+bool test_vision_cache(Qwen4DecodeEngine& eng, const BpeTokenizer& tok) {
+    const int before = g_failures;
+    eng.clear_prefix_cache();
+
+    HttpServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.max_context_tokens = 2048;
+    scfg.max_output_tokens = 64;
+    scfg.synthetic_mode = true;
+
+    Qwen4VisionEncoder vis;
+    vis.init_synthetic();
+    TestServerGuard guard(eng, tok, scfg, &vis);
+
+    constexpr int kPrompts = 5, kImages = 8;
+    auto prompt = [&](int first, const char* scheme = "data:") {
+        std::string body = R"({"model":"Qwen4-35B-A3B-EXL3-16GB","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":[)";
+        for (int i = first; i < first + kImages; ++i) {
+            body += std::string(R"({"type":"image_url","image_url":{"url":")") + scheme + "image/png;base64," +
+                    b64_encode(make_solid_png(64, 64, static_cast<uint8_t>(5 * i), 128, 0)) + R"("}},)";
+        }
+        return body + R"({"type":"text","text":"Compare."}]}]})";
+    };
+    auto cache_stat = [&](const char* key) {
+        JsonValue j;
+        CHECK(parse_json(http_call(guard.port, "GET", "/v1/metrics", "").body, j));
+        return get_int(at(j, "vision_cache"), key);
+    };
+    auto text = [&](const RawHttpReply& r) {
+        JsonValue j;
+        CHECK(r.status == 200 && parse_json(r.body, j));
+        const JsonValue* choices = j.find("choices");
+        return choices ? dump_json(*choices) : std::string();
+    };
+
+    // The second round comes from the cache, with the same answers.
+    std::vector<std::string> answers;
+    for (int round = 0; round < 2; ++round) {
+        eng.clear_prefix_cache();
+        for (int p = 0; p < kPrompts; ++p) {
+            const std::string answer = text(http_call(guard.port, "POST", "/v1/chat/completions", prompt(p * kImages)));
+            if (round == 0) answers.push_back(answer);
+            else CHECK(answer == answers[static_cast<size_t>(p)]);
+        }
+        CHECK(cache_stat("encoded_images") == kPrompts * kImages);
+        CHECK(cache_stat("hits") == round * kPrompts * kImages);
+    }
+    CHECK(http_call(guard.port, "POST", "/v1/chat/completions", prompt(0, "DATA:")).status == 200);
+    CHECK(cache_stat("encoded_images") == kPrompts * kImages);
+
+    // Connections look images up while another request adds new ones.
+    std::vector<std::thread> clients;
+    std::atomic<int> served{0};
+    for (int c = 0; c < 4; ++c) {
+        clients.emplace_back([&, c]() {
+            for (int i = 0; i < 3; ++i) {
+                served += http_call(guard.port, "POST", "/v1/chat/completions", prompt(3 * (c + i))).status == 200;
+            }
+        });
+    }
+    for (auto& c : clients) c.join();
+    CHECK(served == 12);
+
+    std::printf("[TEST_VISION_CACHE] %s\n", (g_failures == before) ? "PASS" : "FAIL");
+    return g_failures == before;
+}
+
 // ============================================================================
 // 4. OpenAI Conversations API CRUD + Mid-Insertion + PATCH/DELETE + Compaction
 // ============================================================================
@@ -1702,6 +1772,7 @@ int main() {
     ok &= test_transport_and_discovery(engine, tok);
     ok &= test_openai_chat_and_completions(engine, tok);
     ok &= test_multimodal_formats_and_protocols(engine, tok);
+    ok &= test_vision_cache(engine, tok);
     ok &= test_openai_conversations_api(engine, tok);
     ok &= test_openai_responses_api(engine, tok);
     ok &= test_anthropic_messages_api(engine, tok);

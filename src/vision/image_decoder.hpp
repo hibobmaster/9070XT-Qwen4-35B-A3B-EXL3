@@ -75,6 +75,8 @@ uint64_t sha256_u64(const uint8_t* data, size_t len);
 // Base64 & data URI utilities
 bool base64_decode(std::string_view input, std::vector<uint8_t>& out, std::string* err = nullptr);
 bool parse_data_image_uri(std::string_view uri, ParsedImageUri& out, std::string* err = nullptr);
+// Encoded bytes of a data: URI or of plain base64. Remote URLs are refused.
+bool image_bytes_from_uri_or_base64(std::string_view input, std::vector<uint8_t>& out, std::string* err = nullptr);
 
 // Zero-network image decoders (PNG, baseline/progressive JPEG, WebP, BMP, PPM/PGM/PBM, GIF)
 bool decode_image(const uint8_t* data, size_t size, DecodedImage& out, std::string* err = nullptr);

@@ -2041,20 +2041,24 @@ bool decode_image(const std::vector<uint8_t>& data, DecodedImage& out, std::stri
     return decode_image(data.data(), data.size(), out, err);
 }
 
-bool decode_image_from_uri_or_base64(std::string_view input, DecodedImage& out, std::string* err) {
+bool image_bytes_from_uri_or_base64(std::string_view input, std::vector<uint8_t>& out, std::string* err) {
     while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1);
     if (input.size() >= 5 && iequals(input.substr(0, 5), "data:")) {
         ParsedImageUri parsed;
         if (!parse_data_image_uri(input, parsed, err)) return false;
-        return decode_image(parsed.bytes, out, err);
+        out = std::move(parsed.bytes);
+        return true;
     }
     if (input.rfind("http://", 0) == 0 || input.rfind("https://", 0) == 0) {
         set_err(err, "decode_image_from_uri_or_base64: remote URLs disallowed (zero-network policy)");
         return false;
     }
+    return base64_decode(input, out, err);
+}
+
+bool decode_image_from_uri_or_base64(std::string_view input, DecodedImage& out, std::string* err) {
     std::vector<uint8_t> raw;
-    if (!base64_decode(input, raw, err)) return false;
-    return decode_image(raw, out, err);
+    return image_bytes_from_uri_or_base64(input, raw, err) && decode_image(raw, out, err);
 }
 
 bool decode_image_file(const std::string& path, DecodedImage& out, std::string* err) {

@@ -24,6 +24,7 @@
 #include <ctime>
 #include <deque>
 #include <list>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -482,39 +483,65 @@ bool read_http_request(int fd,
 // ============================================================================
 
 struct PendingImage {
-    PreprocessedImage pre;
+    PreprocessedImage pre;            // empty when the image was in the vision cache at parse time
     std::array<uint8_t, 32> sha256{};
+    std::vector<uint8_t> raw;         // then the encoded bytes, in case the entry is gone at encode time
 };
 
 struct VisionCacheEntry {
-    const Qwen4VisionEncoder* encoder = nullptr;
     std::array<uint8_t, 32> sha256{};
-    int grid_h = 0;
-    int grid_w = 0;
     VisualEmbedSpan span;
+    uint64_t last_request = 0;
 };
 
 }  // namespace
 
+// Image embeddings by SHA-256 of the encoded image, most recently used first. Connection threads look images up
+// while they parse, at the same time as the request that owns the engine encodes.
 struct HttpApiServer::VisionCacheImpl {
-    static constexpr size_t kMaxEntries = 32;
+    // An agent sends every screenshot of the conversation again with each request.
+    static constexpr size_t kMaxEntries = 256;
+    static constexpr size_t kMaxBytes = 512ull << 20;
 
+    // Visual tokens of a cached image, 0 when it is not cached.
+    size_t cached_tokens(const std::array<uint8_t, 32>& sha) {
+        std::lock_guard lk(mu_);
+        const auto it = find(sha);
+        return it == entries_.end() ? 0 : it->span.num_tokens();
+    }
+
+    // The caller owns the engine, so only one request encodes at a time.
     std::vector<VisualEmbedSpan> encode_all_locked(Qwen4VisionEncoder* encoder,
                                                    const std::vector<PendingImage>& pending,
                                                    const std::vector<ImageSpan>& spans) {
         std::vector<VisualEmbedSpan> out;
         if (!encoder || spans.empty()) return out;
         out.reserve(spans.size());
-
         for (const auto& ispan : spans) {
             if (ispan.image_index >= pending.size()) {
                 throw std::runtime_error("Image index out of bounds during prompt encoding");
             }
+        }
+        {
+            // Mark the cached images of this prompt first, so that insert() does not evict one it still needs.
+            std::lock_guard lk(mu_);
+            ++request_;
+            for (const auto& ispan : spans) use(pending[ispan.image_index].sha256);
+        }
+
+        for (const auto& ispan : spans) {
             const PendingImage& pi = pending[ispan.image_index];
             VisualEmbedSpan ves;
-            if (!lookup(encoder, pi.sha256, pi.pre.grid_h, pi.pre.grid_w, ves)) {
-                ves = encoder->encode(pi.pre, ispan.start_token_pos);
-                insert(encoder, pi.sha256, pi.pre.grid_h, pi.pre.grid_w, ves);
+            if (!lookup(pi.sha256, ves)) {
+                if (pi.raw.empty()) {
+                    ves = encoder->encode(pi.pre, ispan.start_token_pos);
+                } else {
+                    DecodedImage dec;
+                    std::string err;
+                    if (!decode_image(pi.raw, dec, &err)) throw std::runtime_error("Failed to decode image: " + err);
+                    ves = encoder->encode(preprocess_image_for_qwen4(dec), ispan.start_token_pos);
+                }
+                insert(pi.sha256, ves);
             }
             ves.start_pos = ispan.start_token_pos;
             out.push_back(std::move(ves));
@@ -522,70 +549,127 @@ struct HttpApiServer::VisionCacheImpl {
         return out;
     }
 
-    void clear() { entries_.clear(); }
+    void clear() {
+        std::lock_guard lk(mu_);
+        entries_.clear();
+        bytes_ = 0;
+    }
+
+    struct Stats {
+        size_t entries = 0;
+        size_t bytes = 0;
+        uint64_t hits = 0;
+        uint64_t encoded = 0;
+    };
+    Stats stats() {
+        std::lock_guard lk(mu_);
+        return {entries_.size(), bytes_, hits_, encoded_};
+    }
 
 private:
-    bool lookup(const Qwen4VisionEncoder* enc,
-                const std::array<uint8_t, 32>& sha,
-                int gh,
-                int gw,
-                VisualEmbedSpan& out) {
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->encoder == enc && it->grid_h == gh && it->grid_w == gw && it->sha256 == sha) {
-                out = it->span;
-                entries_.splice(entries_.begin(), entries_, it);
-                return true;
-            }
-        }
-        return false;
+    using Entries = std::list<VisionCacheEntry>;
+
+    static size_t span_bytes(const VisualEmbedSpan& span) { return span.embeds_fp16.size() * sizeof(uint16_t); }
+
+    // The functions below run with mu_ held, except lookup() and insert(), which take it.
+    Entries::iterator find(const std::array<uint8_t, 32>& sha) {
+        return std::find_if(entries_.begin(), entries_.end(), [&](const VisionCacheEntry& e) { return e.sha256 == sha; });
     }
 
-    void insert(const Qwen4VisionEncoder* enc,
-                const std::array<uint8_t, 32>& sha,
-                int gh,
-                int gw,
-                const VisualEmbedSpan& span) {
-        if (entries_.size() >= kMaxEntries) {
+    Entries::iterator use(const std::array<uint8_t, 32>& sha) {
+        const auto it = find(sha);
+        if (it != entries_.end()) {
+            it->last_request = request_;
+            entries_.splice(entries_.begin(), entries_, it);
+        }
+        return it;
+    }
+
+    bool lookup(const std::array<uint8_t, 32>& sha, VisualEmbedSpan& out) {
+        std::lock_guard lk(mu_);
+        const auto it = use(sha);
+        if (it == entries_.end()) return false;
+        out = it->span;
+        ++hits_;
+        return true;
+    }
+
+    void insert(const std::array<uint8_t, 32>& sha, const VisualEmbedSpan& span) {
+        std::lock_guard lk(mu_);
+        ++encoded_;
+        const size_t need = span_bytes(span);
+        if (need > kMaxBytes) return;
+        while (entries_.size() >= kMaxEntries || bytes_ + need > kMaxBytes) {
+            // The images of this prompt are at the front. When only those are left, evicting one would make
+            // every request encode all of them again, so the new image stays out.
+            if (entries_.back().last_request == request_) return;
+            bytes_ -= span_bytes(entries_.back().span);
             entries_.pop_back();
         }
-        entries_.push_front(VisionCacheEntry{enc, sha, gh, gw, span});
+        entries_.push_front(VisionCacheEntry{sha, span, request_});
+        bytes_ += need;
     }
 
-    std::list<VisionCacheEntry> entries_;
+    std::mutex mu_;
+    Entries entries_;
+    size_t bytes_ = 0;
+    uint64_t request_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t encoded_ = 0;
 };
 
 namespace {
+
+// An image in the vision cache skips decoding, resizing and patchifying.
+bool queue_image_bytes(std::vector<uint8_t> raw,
+                       std::vector<ContentPart>& parts,
+                       std::vector<PendingImage>& pending_images,
+                       HttpApiServer::VisionCacheImpl& vision_cache,
+                       std::string& err) {
+    PendingImage pi;
+    pi.sha256 = sha256_bytes(raw.data(), raw.size());
+    size_t ntok = vision_cache.cached_tokens(pi.sha256);
+    if (ntok > 0) {
+        pi.raw = std::move(raw);
+    } else {
+        DecodedImage dec;
+        std::string derr;
+        if (!decode_image(raw, dec, &derr)) {
+            err = derr.empty() ? "Unsupported or corrupt image data" : derr;
+            return false;
+        }
+        pi.pre = preprocess_image_for_qwen4(dec);
+        ntok = static_cast<size_t>(std::max(0, pi.pre.num_visual_tokens()));
+    }
+    parts.push_back(ContentPart{ContentPart::Type::Image, "", pending_images.size(), ntok});
+    pending_images.push_back(std::move(pi));
+    return true;
+}
 
 bool decode_and_queue_image_uri(std::string_view uri_or_b64,
                                 bool vision_enabled,
                                 std::vector<ContentPart>& parts,
                                 std::vector<PendingImage>& pending_images,
+                                HttpApiServer::VisionCacheImpl& vision_cache,
                                 std::string& err) {
     if (!vision_enabled) {
         err = "Vision inputs are disabled on this server (--no-vision)";
         return false;
     }
-    DecodedImage dec;
+    std::vector<uint8_t> raw;
     std::string derr;
-    if (!decode_image_from_uri_or_base64(uri_or_b64, dec, &derr)) {
+    if (!image_bytes_from_uri_or_base64(uri_or_b64, raw, &derr)) {
         err = derr.empty() ? "Failed to decode image" : derr;
         return false;
     }
-    PreprocessedImage pre = preprocess_image_for_qwen4(dec);
-    const size_t img_idx = pending_images.size();
-    const size_t ntok = static_cast<size_t>(std::max(0, pre.num_visual_tokens()));
-    PendingImage pi;
-    pi.pre = std::move(pre);
-    pi.sha256 = dec.sha256;
-    pending_images.push_back(std::move(pi));
-    parts.push_back(ContentPart{ContentPart::Type::Image, "", img_idx, ntok});
-    return true;
+    return queue_image_bytes(std::move(raw), parts, pending_images, vision_cache, err);
 }
 
 bool decode_and_queue_raw_base64_image(std::string_view b64,
                                        bool vision_enabled,
                                        std::vector<ContentPart>& parts,
                                        std::vector<PendingImage>& pending_images,
+                                       HttpApiServer::VisionCacheImpl& vision_cache,
                                        std::string& err) {
     if (!vision_enabled) {
         err = "Vision inputs are disabled on this server (--no-vision)";
@@ -597,20 +681,7 @@ bool decode_and_queue_raw_base64_image(std::string_view b64,
         err = derr.empty() ? "Invalid base64 image data" : derr;
         return false;
     }
-    DecodedImage dec;
-    if (!decode_image(raw, dec, &derr)) {
-        err = derr.empty() ? "Unsupported or corrupt image data" : derr;
-        return false;
-    }
-    PreprocessedImage pre = preprocess_image_for_qwen4(dec);
-    const size_t img_idx = pending_images.size();
-    const size_t ntok = static_cast<size_t>(std::max(0, pre.num_visual_tokens()));
-    PendingImage pi;
-    pi.pre = std::move(pre);
-    pi.sha256 = dec.sha256;
-    pending_images.push_back(std::move(pi));
-    parts.push_back(ContentPart{ContentPart::Type::Image, "", img_idx, ntok});
-    return true;
+    return queue_image_bytes(std::move(raw), parts, pending_images, vision_cache, err);
 }
 
 // ============================================================================
@@ -874,6 +945,7 @@ bool parse_openai_content_parts_into(const JsonValue& content_val,
                                      std::vector<ContentPart>& parts,
                                      std::string& plain_text,
                                      std::vector<PendingImage>& pending_images,
+                                    HttpApiServer::VisionCacheImpl& vision_cache,
                                      std::string& err) {
     if (content_val.is_null()) return true;
     if (content_val.is_string()) {
@@ -907,7 +979,7 @@ bool parse_openai_content_parts_into(const JsonValue& content_val,
                 err = "image part missing image_url";
                 return false;
             }
-            if (!decode_and_queue_image_uri(img_url, vision_enabled, parts, pending_images, err)) {
+            if (!decode_and_queue_image_uri(img_url, vision_enabled, parts, pending_images, vision_cache, err)) {
                 return false;
             }
         } else if (ptype == "input_text" || ptype == "output_text" || ptype == "text" ||
@@ -1146,6 +1218,7 @@ bool conversation_items_to_chat_messages(const std::vector<ConversationItem>& it
                                          bool vision_enabled,
                                          std::vector<ChatMessage>& out_msgs,
                                          std::vector<PendingImage>& pending_images,
+                                         HttpApiServer::VisionCacheImpl& vision_cache,
                                          std::string& err) {
     auto flush_asst = [&](std::optional<ChatMessage>& pending_asst) {
         if (pending_asst.has_value()) {
@@ -1181,7 +1254,7 @@ bool conversation_items_to_chat_messages(const std::vector<ConversationItem>& it
             if (item.raw_item.is_object()) {
                 if (const JsonValue* o = item.raw_item.find("output")) {
                     if (!parse_openai_content_parts_into(*o, vision_enabled, tm.parts, tm.content,
-                                                         pending_images, err)) {
+                                                         pending_images, vision_cache, err)) {
                         return false;
                     }
                     if (tm.parts.size() <= 1 && (tm.parts.empty() || tm.parts[0].type == ContentPart::Type::Text)) {
@@ -1219,7 +1292,7 @@ bool conversation_items_to_chat_messages(const std::vector<ConversationItem>& it
                     std::vector<ContentPart> parsed_parts;
                     std::string parsed_txt;
                     if (!parse_openai_content_parts_into(*c, vision_enabled, parsed_parts, parsed_txt,
-                                                         pending_images, err)) {
+                                                         pending_images, vision_cache, err)) {
                         return false;
                     }
                     bool has_img = false;
@@ -1246,7 +1319,7 @@ bool conversation_items_to_chat_messages(const std::vector<ConversationItem>& it
         if (item.raw_item.is_object()) {
             if (const JsonValue* c = item.raw_item.find("content")) {
                 if (!parse_openai_content_parts_into(*c, vision_enabled, cm.parts, cm.content,
-                                                     pending_images, err)) {
+                                                     pending_images, vision_cache, err)) {
                     return false;
                 }
                 bool has_img = false;
@@ -2117,6 +2190,7 @@ void HttpApiServer::handle_connection(int cli) {
             const auto& es = snapshot.engram;
             auto tcs = tokenizer_.cache_stats();
             auto tel = telemetry();
+            const auto vcs = vis_cache_->stats();
             const std::string active_id = active_model_id();
             const double avg_ttft = tel.requests_total ? (tel.total_ttft_ms / tel.requests_total) : 0.0;
             const double avg_tok_s = (tel.total_decode_ms > 0.0)
@@ -2174,6 +2248,12 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"hits\":" << tcs.hits << ","
                 <<   "\"hit_rate_pct\":" << tcs.hit_rate() << ","
                 <<   "\"entries\":" << tcs.entries
+                << "},"
+                << "\"vision_cache\":{"
+                <<   "\"entries\":" << vcs.entries << ","
+                <<   "\"bytes\":" << vcs.bytes << ","
+                <<   "\"hits\":" << vcs.hits << ","
+                <<   "\"encoded_images\":" << vcs.encoded
                 << "},"
                 << "\"engine\":{"
                 <<   "\"max_decode_batch\":" << (generation_queue_ ? engine_.config().max_decode_batch : 1) << ","
@@ -2297,7 +2377,7 @@ void HttpApiServer::handle_connection(int cli) {
                     continue;
                 }
                 if (!conversation_items_to_chat_messages(conv->items, req_vision_enabled,
-                                                         messages, pending_images, parse_err)) {
+                                                         messages, pending_images, *vis_cache_, parse_err)) {
                     if (!send_openai_error(cli, 400, "Bad Request", parse_err,
                                            "invalid_request_error", "invalid_request", req.keep_alive)) {
                         break;
@@ -2323,7 +2403,7 @@ void HttpApiServer::handle_connection(int cli) {
                         if (const JsonValue* cv = mobj.find("content")) {
                             if (!parse_openai_content_parts_into(*cv, req_vision_enabled,
                                                                  msg.parts, msg.content,
-                                                                 pending_images, parse_err)) {
+                                                                 pending_images, *vis_cache_, parse_err)) {
                                 break;
                             }
                             bool has_img = false;
@@ -3063,7 +3143,7 @@ void HttpApiServer::handle_connection(int cli) {
             }
             std::string conv_err;
             if (!conversation_items_to_chat_messages(combined_items, req_vision_enabled,
-                                                     chat_msgs, pending_images, conv_err)) {
+                                                     chat_msgs, pending_images, *vis_cache_, conv_err)) {
                 if (!send_openai_error(cli, 400, "Bad Request", conv_err,
                                        "invalid_request_error", "invalid_image", req.keep_alive)) {
                     break;
@@ -4383,13 +4463,13 @@ void HttpApiServer::handle_connection(int cli) {
                                                     if (srct == "base64") {
                                                         if (!decode_and_queue_raw_base64_image(
                                                                 get_string(*src, "data"), req_vision_enabled,
-                                                                tm.parts, pending_images, parse_err)) {
+                                                                tm.parts, pending_images, *vis_cache_, parse_err)) {
                                                             break;
                                                         }
                                                     } else if (srct == "url") {
                                                         if (!decode_and_queue_image_uri(
                                                                 get_string(*src, "url"), req_vision_enabled,
-                                                                tm.parts, pending_images, parse_err)) {
+                                                                tm.parts, pending_images, *vis_cache_, parse_err)) {
                                                             break;
                                                         }
                                                     }
@@ -4417,13 +4497,13 @@ void HttpApiServer::handle_connection(int cli) {
                                     if (srct == "base64") {
                                         if (!decode_and_queue_raw_base64_image(
                                                 get_string(*src, "data"), req_vision_enabled,
-                                                user_parts, pending_images, parse_err)) {
+                                                user_parts, pending_images, *vis_cache_, parse_err)) {
                                             break;
                                         }
                                     } else if (srct == "url") {
                                         if (!decode_and_queue_image_uri(
                                                 get_string(*src, "url"), req_vision_enabled,
-                                                user_parts, pending_images, parse_err)) {
+                                                user_parts, pending_images, *vis_cache_, parse_err)) {
                                             break;
                                         }
                                     } else {

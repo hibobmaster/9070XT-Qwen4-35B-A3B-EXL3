@@ -65,6 +65,8 @@ struct ApiTelemetry {
 //   - Model Discovery (/v1/models, /models, /v1/models/{id}) & Telemetry (/health, /v1/metrics)
 class HttpApiServer {
 public:
+    struct VisionCacheImpl;
+
     HttpApiServer(Qwen4DecodeEngine& engine,
                   const BpeTokenizer& tokenizer,
                   const HttpServerConfig& cfg = {},
@@ -140,7 +142,6 @@ private:
     ApiTelemetry telemetry_{};
     EngineMetrics metrics_{};
 
-    struct VisionCacheImpl;
     std::unique_ptr<VisionCacheImpl> vis_cache_;
     struct GenerationQueue;
     std::unique_ptr<GenerationQueue> generation_queue_;
