@@ -12,10 +12,12 @@
 #include "kernels/hyper_conn.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "model/expert_store.hpp"
+#include "kernels/lora.hpp"
 #include "kernels/mtp_shortlist.hpp"
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
 #include "kernels/speculative_state.hpp"
+#include "loader/lora_adapter.hpp"
 #include "loader/safetensors.hpp"
 #include "model/kv_stream.hpp"
 
@@ -58,6 +60,10 @@ struct Qwen4ModelConfig {
     // instead of VRAM. The GPU swaps in the ones decode needs. 0 = all in VRAM.
     int expert_ram_mib = 0;
     int engram_cache_mib = 8192;  // RAM cache of an n-gram table read from disk
+    // LoRA adapter (loader/lora_adapter.hpp): directory of a PEFT adapter of lm_head, or GGUF file that edits the
+    // layer outputs. Empty = none.
+    std::string lora_path;
+    float lora_scale = 1.0f;
 };
 
 struct LinearAttnWeightsGpu {
@@ -124,6 +130,8 @@ struct LayerWeightsGpu {
     LinearAttnWeightsGpu linear_attn;
     FullAttnWeightsGpu full_attn;
     MoeLayerExl3Gpu moe;
+    OutputEditGpu attn_edit;
+    OutputEditGpu moe_edit;
 };
 
 struct DecodeTimings {
@@ -280,6 +288,10 @@ public:
     void reset_ngram_draft_cache();
     const Qwen4ModelConfig& config() const { return cfg_; }
 
+    // Edits what the layers write to the residual stream, one entry per layer. Only before the first request.
+    // Returns the number of edited outputs.
+    int set_layer_edits(const std::vector<LayerEdits>& edits);
+
     // Compute exact Qwen4 3D mRoPE (T, H, W) positions [prompt_ids.size(), 3] and trailing rope_delta.
     static void compute_mrope_positions(
         const std::vector<int32_t>& prompt_ids,
@@ -371,10 +383,22 @@ private:
                                    int32_t suppress_tok_id = -1,
                                    bool use_last_hidden = false);
 
-    void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject = false);
+    // fuse_prev_inject first adds d_sub_out_, the output of the previous sublayer, with the LoRA edit of that sublayer.
+    void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject = false,
+                       const OutputEditGpu& prev_edit = {});
     // d_idx_qk_ = index_qk_proj(d_x_norm_) for M rows from FP16 weights (EXL3-KFC MTP indexer).
     void project_indexer_fp16(const FullAttnWeightsGpu& fa, int M, hipStream_t stream);
     void run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream);
+    struct LoraAdapter {
+        HeadLora head;
+        std::vector<LayerEdits> edits;
+    };
+    // Reads and checks cfg_.lora_path without changing the engine. repo is null for the synthetic model.
+    LoraAdapter read_lora(const SafetensorsRepo* repo);
+    void upload_lora(const LoraAdapter& adapter);
+    std::vector<LayerEdits> read_layer_edits(const SafetensorsRepo& repo);
+    // lm_head and its LoRA on d_x_norm_: the best token of each row, or d_logits_ when greedy_tokens is null.
+    void run_lm_head(int M, int32_t* greedy_tokens, hipStream_t stream);
     void run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream);
     void run_layer_devpos(int l, hipStream_t stream);
     void run_layer_batch(const LayerWeightsGpu& lw, int l, int pos, int M,
@@ -487,6 +511,8 @@ private:
     hipEvent_t mtp_copy_done_ev_[2] = {nullptr, nullptr};
     bool mtp_copy_pending_[2] = {false, false};
     Exl3LinearGpu lm_head_{};
+    LoraGpu lm_head_lora_{};
+    float* d_lora_proj_ = nullptr;      // [kMaxDecodeM, rank]
     MtpShortlist mtp_shortlist_{};
     FinalHyperConnMixerGpu final_hc_mixer_{};
 

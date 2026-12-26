@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +91,15 @@ static bool parse_int_option(const std::string& text, int lo, int hi, int& out) 
     return true;
 }
 
+static bool parse_scale_option(const std::string& text, float& out) {
+    float v = 0.0f;
+    const char* last = text.data() + text.size();
+    auto [end, ec] = std::from_chars(text.data(), last, v);
+    if (text.empty() || ec != std::errc{} || end != last || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     (void)std::signal(SIGPIPE, SIG_IGN);
 
@@ -124,6 +134,14 @@ int main(int argc, char** argv) {
     if (const char* env = std::getenv("QWEN4_ENGRAM_CACHE_MB");
         env && *env && !parse_int_option(env, 1, 1 << 20, engram_cache_mib)) {
         std::fprintf(stderr, "Error: QWEN4_ENGRAM_CACHE_MB expects a size in MiB from 1 to 1048576\n");
+        return 1;
+    }
+    // --lora: adapter to apply (loader/lora_adapter.hpp).
+    std::string lora_path;
+    float lora_scale = 1.0f;
+    if (const char* env = std::getenv("QWEN4_LORA")) lora_path = env;
+    if (const char* env = std::getenv("QWEN4_LORA_SCALE"); env && *env && !parse_scale_option(env, lora_scale)) {
+        std::fprintf(stderr, "Error: QWEN4_LORA_SCALE expects a number\n");
         return 1;
     }
     bool no_vision = false;
@@ -214,6 +232,20 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (arg == "--lora") {
+            lora_path = i + 1 < argc ? argv[++i] : "";
+            if (lora_path.empty()) {
+                std::fprintf(stderr, "Error: --lora expects the directory of a PEFT adapter or a GGUF file\n");
+                return 1;
+            }
+        }
+        else if (arg == "--lora-scale") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            if (!parse_scale_option(value, lora_scale)) {
+                std::fprintf(stderr, "Error: --lora-scale expects a number\n");
+                return 1;
+            }
+        }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
             explicit_prefix_cache_slots = true;
@@ -258,6 +290,8 @@ int main(int argc, char** argv) {
     cfg.kv_resident_tokens = kv_resident_tokens;
     cfg.expert_ram_mib = expert_ram_mib;
     cfg.engram_cache_mib = engram_cache_mib;
+    cfg.lora_path = lora_path;
+    cfg.lora_scale = lora_scale;
     if (kv_resident_tokens > 0 && kv_host_layers == 0) {
         std::fprintf(stderr, "[KV] --kv-resident has no effect without --kv-host-layers\n");
     }

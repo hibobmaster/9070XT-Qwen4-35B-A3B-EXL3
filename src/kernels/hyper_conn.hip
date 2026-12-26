@@ -1080,7 +1080,8 @@ void hc_block_inject_proj_general_kernel(
 }
 
 // Fused [Optional Prior Inject Add] + Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..kPrefillRows)
-template <bool FUSE_INJECT>
+// EDIT applies a LoRA edit to sub_out before it is added.
+template <bool FUSE_INJECT, bool EDIT>
 __global__ __launch_bounds__(256)
 void hc_norm_and_inject_proj_2k_kernel(
     __half* __restrict__ streams,              // [M, 4, 2048] (in-place updated if FUSE_INJECT)
@@ -1089,7 +1090,8 @@ void hc_norm_and_inject_proj_2k_kernel(
     const __half* __restrict__ block_inject_w, // [4, 8192]
     __half* __restrict__ hc_normed,            // [M, 4, 2048]
     float* __restrict__ inject_w,              // [M, 4] (read prev if FUSE_INJECT, write next at done==4)
-    float eps)
+    float eps,
+    OutputEditGpu edit)
 {
     constexpr int D = 2048;
     constexpr int HC_DIM = 8192;
@@ -1114,12 +1116,38 @@ void hc_norm_and_inject_proj_2k_kernel(
         const float prev_b = inject_w[static_cast<size_t>(m) * 4 + g];
         const uint4 sv = *reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(m) * D + col);
         const __half2* s2 = reinterpret_cast<const __half2*>(&sv);
+        float2 sub[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) sub[i] = __half22float2(s2[i]);
+        if constexpr (EDIT) {
+            __shared__ float s_edit[4][8];
+            for (int r = 0; r < edit.rank; ++r) {
+                const float* c = edit.c + r * D + col;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dot = fmaf(c[2 * i], sub[i].x, fmaf(c[2 * i + 1], sub[i].y, dot));
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) s_edit[r][warp] = dot;
+            }
+            hc_lds_barrier();
+            for (int r = 0; r < edit.rank; ++r) {
+                const float* v = edit.v + r * D + col;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) dot += s_edit[r][w];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sub[i].x = fmaf(dot, v[2 * i], sub[i].x);
+                    sub[i].y = fmaf(dot, v[2 * i + 1], sub[i].y);
+                }
+            }
+        }
         uint4 upd_v;
         __half2* upd2 = reinterpret_cast<__half2*>(&upd_v);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 xp = __half22float2(x2[i]);
-            const float2 sp = __half22float2(s2[i]);
+            const float2 sp = sub[i];
             const __half2 h = __floats2half2_rn(fmaf(prev_b, sp.x, xp.x), fmaf(prev_b, sp.y, xp.y));
             upd2[i] = h;
             const float2 hp = __half22float2(h);
@@ -2745,8 +2773,8 @@ void hc_norm_and_inject_proj_fp16(
 {
     if (M <= 0 || D <= 0) return;
     if (D == 2048 && M <= kPrefillRows) {
-        hc_norm_and_inject_proj_2k_kernel<false><<<dim3(4, M), dim3(256), 0, stream>>>(
-            const_cast<__half*>(d_streams), nullptr, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+        hc_norm_and_inject_proj_2k_kernel<false, false><<<dim3(4, M), dim3(256), 0, stream>>>(
+            const_cast<__half*>(d_streams), nullptr, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps, OutputEditGpu{});
         HIP_CHECK(hipGetLastError());
         return;
     }
@@ -2756,7 +2784,7 @@ void hc_norm_and_inject_proj_fp16(
 
 void hc_inject_add_norm_proj_fp16(
     __half* d_streams,
-    const __half* d_sub_out,
+    __half* d_sub_out,
     const __half* d_hc_norm_w,
     const __half* d_block_inject_w,
     __half* d_hc_normed,
@@ -2764,15 +2792,23 @@ void hc_inject_add_norm_proj_fp16(
     int M,
     int D,
     float eps,
-    hipStream_t stream)
+    hipStream_t stream,
+    const OutputEditGpu& edit)
 {
     if (M <= 0 || D <= 0) return;
     if (D == 2048 && M <= kPrefillRows) {
-        hc_norm_and_inject_proj_2k_kernel<true><<<dim3(4, M), dim3(256), 0, stream>>>(
-            d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
+        if (edit.rank > 4) throw std::invalid_argument("hc_inject_add_norm_proj_fp16: the rank must be at most 4");
+        if (edit.rank > 0) {
+            hc_norm_and_inject_proj_2k_kernel<true, true><<<dim3(4, M), dim3(256), 0, stream>>>(
+                d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps, edit);
+        } else {
+            hc_norm_and_inject_proj_2k_kernel<true, false><<<dim3(4, M), dim3(256), 0, stream>>>(
+                d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps, edit);
+        }
         HIP_CHECK(hipGetLastError());
         return;
     }
+    output_edit(edit, d_sub_out, M, stream);
     hc_inject_add_dynamic_fp16(d_streams, d_sub_out, d_inject_w, M, D, stream);
     hc_norm_and_inject_proj_fp16(d_streams, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, M, D, eps, stream);
 }

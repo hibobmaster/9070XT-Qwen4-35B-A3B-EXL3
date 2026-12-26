@@ -127,6 +127,8 @@ void Qwen4DecodeEngine::free_all() {
     page_table_is_identity_ = true;
 
     mtp_shortlist_ = {};
+    lm_head_lora_ = {};
+    d_lora_proj_ = nullptr;
     mtp_layer_ = LayerWeightsGpu{};
     has_mtp_layer_ = false;
     has_mtp_hc_mixer_ = false;
@@ -697,6 +699,24 @@ void Qwen4DecodeEngine::restore_identity_page_table() {
     page_table_is_identity_ = true;
 }
 
+// A saved K/V or recurrent state is only valid with the LoRA adapter it was computed with.
+static std::string lora_fingerprint(const Qwen4ModelConfig& cfg) {
+    namespace fs = std::filesystem;
+    if (cfg.lora_path.empty()) return "";
+    std::error_code ec;
+    fs::path path = fs::weakly_canonical(cfg.lora_path, ec);
+    if (ec) path = cfg.lora_path;
+    std::string out = "|lora=" + path.string();
+    for (const fs::path& file : {path, path / "adapter_config.json", path / "adapter_model.safetensors"}) {
+        if (!fs::is_regular_file(file, ec)) continue;
+        out += ":" + std::to_string(fs::file_size(file, ec)) + ":" +
+               std::to_string(fs::last_write_time(file, ec).time_since_epoch().count());
+    }
+    char scale[32];
+    std::snprintf(scale, sizeof(scale), "|scale=%.9g", cfg.lora_scale);
+    return out + scale;
+}
+
 static std::string compute_model_fingerprint(const std::string& model_dir, const Qwen4ModelConfig& cfg) {
     namespace fs = std::filesystem;
     std::string id_part = "synthetic";
@@ -726,7 +746,7 @@ static std::string compute_model_fingerprint(const std::string& model_dir, const
                   cfg.ple_layer_id, cfg.qsa.page_tokens, cfg.qsa.num_kv_heads, cfg.qsa.head_dim,
                   cfg.qsa.indexer_head_dim, cfg.qsa.indexer_compress_ratio,
                   cfg.rope_theta, cfg.rms_eps);
-    return id_part + buf;
+    return id_part + buf + lora_fingerprint(cfg);
 }
 
 void Qwen4DecodeEngine::init_synthetic_40layer(
@@ -739,6 +759,7 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
         cfg_.prefix_cache.model_fingerprint = compute_model_fingerprint("", cfg_);
     }
     engram_ = engram_store;
+    const LoraAdapter lora = read_lora(nullptr);
     allocate_runtime_buffers();
 
     const int D = cfg_.hidden_size;
@@ -893,6 +914,7 @@ void Qwen4DecodeEngine::init_synthetic_40layer(
         layers_[l].full_attn    = proto_full;
         layers_[l].moe          = proto_moe;
     }
+    upload_lora(lora);
 
     load_embed_row_to_pinned(0);
 }
@@ -1224,6 +1246,8 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     owned_repo_ = std::make_unique<SafetensorsRepo>();
     owned_repo_->open(model_dir);
     const SafetensorsRepo& repo = *owned_repo_;
+    // Opening the prefix cache wipes the checkpoints of another adapter, so an adapter that cannot be used must fail first.
+    const LoraAdapter lora = read_lora(&repo);
     std::jthread prefetch;
     try {
         prefetch = std::jthread([&repo] {
@@ -1736,6 +1760,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     final_hc_mixer_.input_mix_down = upload_fp16_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", 256 * hc_dim);
     final_hc_mixer_.input_mix_up   = upload_fp16_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", hc_dim * 256);
     lm_head_                       = upload_exl3("lm_head");
+    upload_lora(lora);
 
     // 3b. Load Layer-1 PLE / Engram fusion weights
     {
@@ -1924,12 +1949,13 @@ void Qwen4DecodeEngine::project_indexer_fp16(const FullAttnWeightsGpu& fa, int M
     dense_gemv_fp16(d_x_norm_, fa.index_qk_proj_fp16, d_idx_qk_, M, cfg_.hidden_size, fa.index_qk_proj.N, stream);
 }
 
-void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject) {
+void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject,
+                                      const OutputEditGpu& prev_edit) {
     const int D = cfg_.hidden_size;
     const int hc_dim = cfg_.hc_count * D;
     if (fuse_prev_inject) {
         hc_inject_add_norm_proj_fp16(d_streams_, d_sub_out_, hc.hc_norm, hc.block_inject_w,
-                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+                                     d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream, prev_edit);
     } else {
         hc_norm_and_inject_proj_fp16(d_streams_, hc.hc_norm, hc.block_inject_w,
                                      d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
@@ -2023,7 +2049,8 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
 
     const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
     const bool emit_exit_inject  = (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
-    run_hc_mix_in(lw.attn_hc, 1, stream, fuse_entry_inject);
+    run_hc_mix_in(lw.attn_hc, 1, stream, fuse_entry_inject,
+                  fuse_entry_inject ? layers_[l - 1].moe_edit : OutputEditGpu{});
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
@@ -2097,9 +2124,10 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, 1, stream);
     }
 
-    run_hc_mix_in(lw.mlp_hc, 1, stream, /*fuse_prev_inject=*/true);
+    run_hc_mix_in(lw.mlp_hc, 1, stream, /*fuse_prev_inject=*/true, lw.attn_edit);
     moe_decode_exl3_forward(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, stream);
     if (emit_exit_inject) {
+        output_edit(lw.moe_edit, d_sub_out_, 1, stream);
         hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, 1, D, stream);
     }
 }
@@ -2143,7 +2171,8 @@ void Qwen4DecodeEngine::run_layer_batch(
 
     const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
     const bool emit_exit_inject  = (l < 0) || (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
-    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
+    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject,
+                  fuse_entry_inject ? layers_[l - 1].moe_edit : OutputEditGpu{});
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
@@ -2250,9 +2279,10 @@ void Qwen4DecodeEngine::run_layer_batch(
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     }
 
-    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
+    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true, lw.attn_edit);
     moe_decode_exl3_batch(lw.moe, d_x_norm_, d_sub_out_, moe_scratch_, M, stream);
     if (emit_exit_inject) {
+        output_edit(lw.moe_edit, d_sub_out_, M, stream);
         hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
     }
 }
@@ -2279,7 +2309,8 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
 
     const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
     const bool emit_exit_inject  = (l == cfg_.ple_layer_id - 1) || (l == cfg_.num_layers - 1);
-    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject);
+    run_hc_mix_in(lw.attn_hc, M, stream, fuse_entry_inject,
+                  fuse_entry_inject ? layers_[l - 1].moe_edit : OutputEditGpu{});
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
@@ -2318,9 +2349,10 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
             max_compressed_blocks_);
         exl3_wmma_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
     }
-    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true);
+    run_hc_mix_in(lw.mlp_hc, M, stream, /*fuse_prev_inject=*/true, lw.attn_edit);
     moe_prefill_wmma_exl3(lw.moe, d_x_norm_, d_sub_out_, moe_prefill_scratch_, M, stream);
     if (emit_exit_inject) {
+        output_edit(lw.moe_edit, d_sub_out_, M, stream);
         hc_inject_add_dynamic_fp16(d_streams_, d_sub_out_, d_hc_inject_w_, M, D, stream);
     }
 }
@@ -2339,15 +2371,159 @@ void Qwen4DecodeEngine::run_segment_0_1(int M, hipStream_t stream) {
     }
 }
 
-void Qwen4DecodeEngine::run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream) {
-    if (head_mode == OutputHeadMode::kNone) return;
-    run_final_hc_mixer(final_hc_mixer_, M, stream);
-    if (head_mode == OutputHeadMode::kArgmax) {
+std::vector<LayerEdits> Qwen4DecodeEngine::read_layer_edits(const SafetensorsRepo& repo) {
+    const int N = cfg_.hidden_size;
+    // Normalized Walsh-Hadamard transform of each block of 128, as in the EXL3 rotation.
+    auto rotate = [](float* x, int size) {
+        for (int block = 0; block < size; block += 128) {
+            for (int half = 1; half < 128; half *= 2) {
+                for (int i = 0; i < 128; ++i) {
+                    if (i & half) continue;
+                    const float a = x[block + i], b = x[block + i + half];
+                    x[block + i] = a + b;
+                    x[block + i + half] = a - b;
+                }
+            }
+            for (int i = 0; i < 128; ++i) x[block + i] *= 0.08838834764831845f;
+        }
+    };
+    struct Free {
+        void operator()(void* p) const { (void)hipFree(p); }
+    };
+    // Kept between weights, and only replaced by a larger one.
+    struct Buffer {
+        std::unique_ptr<void, Free> data;
+        size_t size = 0;
+        void* reserve(size_t bytes) {
+            if (bytes > size) {
+                data.reset();
+                size = 0;
+                void* p = nullptr;
+                HIP_CHECK(hipMalloc(&p, bytes));
+                data.reset(p);
+                size = bytes;
+            }
+            return data.get();
+        }
+    } trellis_buffer, weight_buffer;
+    const WriterProjection project = [&](int layer, LayerWriter writer, int expert, const std::vector<float>& v, int rank) {
+        const std::string name = "model.language_model.layers." + std::to_string(layer) +
+                                 (writer == LayerWriter::LinearAttn     ? ".linear_attn.out_proj"
+                                  : writer == LayerWriter::FullAttn     ? ".self_attn.o_proj"
+                                  : writer == LayerWriter::SharedExpert ? ".mlp.shared_expert.down_proj"
+                                                                        : ".mlp.experts." + std::to_string(expert) + ".down_proj");
+        Exl3TensorGroup g;
+        if (!repo.get_exl3_group(name, g) || g.N != N) throw std::runtime_error("LoRA: the model has no weight " + name + " to change");
+        const size_t size = static_cast<size_t>(g.K) * N;
+        const std::vector<float> suh = read_floats(repo, *g.suh), svh = read_floats(repo, *g.svh);
+        if (suh.size() != static_cast<size_t>(g.K) || svh.size() != static_cast<size_t>(N)) {
+            throw std::runtime_error("LoRA: unexpected size of the scales of " + name);
+        }
+        void* trellis = trellis_buffer.reserve(g.trellis->nbytes);
+        void* weight = weight_buffer.reserve(size * sizeof(__half));
+        HIP_CHECK(hipMemcpy(trellis, repo.data_ptr(*g.trellis), g.trellis->nbytes, hipMemcpyHostToDevice));
+        exl3_reconstruct_mcg(static_cast<const uint16_t*>(trellis), static_cast<__half*>(weight), g.K, N, g.bpw,
+                             nullptr, g.has_mul1 ? Exl3Codebook::Mul1 : Exl3Codebook::Mcg);
+        HIP_CHECK(hipStreamSynchronize(nullptr));
+        std::vector<uint16_t> w(size);
+        HIP_CHECK(hipMemcpy(w.data(), weight, size * sizeof(__half), hipMemcpyDeviceToHost));
+
+        std::vector<float> out(static_cast<size_t>(rank) * g.K), row(N);
+        for (int r = 0; r < rank; ++r) {
+            float* q = &out[static_cast<size_t>(r) * g.K];
+            for (int n = 0; n < N; ++n) row[n] = v[static_cast<size_t>(r) * N + n] * svh[n];
+            rotate(row.data(), N);
+            for (int k = 0; k < g.K; ++k) {
+                for (int n = 0; n < N; ++n) q[k] += row[n] * _cvtsh_ss(w[static_cast<size_t>(k) * N + n]);
+            }
+            rotate(q, g.K);
+            for (int k = 0; k < g.K; ++k) q[k] *= suh[k];
+        }
+        return out;
+    };
+    return load_output_edits(cfg_.lora_path, cfg_.lora_scale, cfg_.num_layers, /*num_experts=*/256, N, project);
+}
+
+int Qwen4DecodeEngine::set_layer_edits(const std::vector<LayerEdits>& edits) {
+    if (persistent_graphs_captured_ || edits.size() != layers_.size()) {
+        throw std::logic_error("set_layer_edits: needs one entry per layer, before the first request");
+    }
+    for (const LayerEdits& layer : edits) {
+        for (const OutputEdit* e : {&layer.attn, &layer.moe}) {
+            if (e->rank < 0 || e->rank > 4 || (e->rank > 0 && (e->c.size() != static_cast<size_t>(e->rank) * cfg_.hidden_size ||
+                                                               e->v.size() != e->c.size()))) {
+                throw std::invalid_argument("set_layer_edits: an edit needs a rank in [0..4], and rank * hidden_size values in c and v");
+            }
+        }
+    }
+    int count = 0;
+    auto upload = [&](const OutputEdit& e) -> OutputEditGpu {
+        if (e.rank == 0) return {};
+        const size_t size = static_cast<size_t>(e.rank) * cfg_.hidden_size;
+        float* d = gpu_alloc<float>(2 * size);
+        HIP_CHECK(hipMemcpy(d, e.c.data(), size * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d + size, e.v.data(), size * sizeof(float), hipMemcpyHostToDevice));
+        ++count;
+        return {d, d + size, e.rank, cfg_.hidden_size};
+    };
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        layers_[l].attn_edit = upload(edits[l].attn);
+        layers_[l].moe_edit = upload(edits[l].moe);
+    }
+    return count;
+}
+
+Qwen4DecodeEngine::LoraAdapter Qwen4DecodeEngine::read_lora(const SafetensorsRepo* repo) {
+    LoraAdapter out;
+    if (cfg_.lora_path.empty()) return out;
+    if (cfg_.lora_path.ends_with(".gguf")) {
+        if (!repo) throw std::runtime_error("LoRA: a GGUF adapter needs a checkpoint");
+        out.edits = read_layer_edits(*repo);
+        return out;
+    }
+    int K = cfg_.hidden_size, N = cfg_.vocab_size;
+    if (Exl3TensorGroup head; repo && repo->get_exl3_group("lm_head", head)) {
+        K = head.K;
+        N = head.N;
+    }
+    out.head = load_head_lora(cfg_.lora_path, cfg_.lora_scale, K, N);
+    return out;
+}
+
+void Qwen4DecodeEngine::upload_lora(const LoraAdapter& adapter) {
+    if (!adapter.edits.empty()) {
+        const int count = set_layer_edits(adapter.edits);
+        std::printf("[LORA] Edits %d layer outputs, scale %g: %s\n", count, cfg_.lora_scale, cfg_.lora_path.c_str());
+    }
+    const HeadLora& lora = adapter.head;
+    if (lora.rank == 0) return;
+    float* a = gpu_alloc<float>(lora.a.size());
+    __half* b = gpu_alloc<__half>(lora.b.size());
+    HIP_CHECK(hipMemcpy(a, lora.a.data(), lora.a.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(b, lora.b.data(), lora.b.size() * sizeof(__half), hipMemcpyHostToDevice));
+    d_lora_proj_ = gpu_alloc<float>(static_cast<size_t>(kMaxDecodeM) * lora.rank);
+    lm_head_lora_ = {a, b, lora.rank, lm_head_.K, lm_head_.N};
+    std::printf("[LORA] Rank %d adapter on lm_head, scale %g, %.1f MiB: %s\n", lora.rank, cfg_.lora_scale,
+                (lora.a.size() * 4 + lora.b.size() * 2) / 1048576.0, cfg_.lora_path.c_str());
+}
+
+void Qwen4DecodeEngine::run_lm_head(int M, int32_t* greedy_tokens, hipStream_t stream) {
+    if (greedy_tokens && lm_head_lora_.rank == 0) {
         exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
-                                 d_argmax_vals_, d_argmax_ids_, h_pinned_out_tok_, M, stream);
+                                 d_argmax_vals_, d_argmax_ids_, greedy_tokens, M, stream);
         return;
     }
     exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, M, stream);
+    if (lm_head_lora_.rank > 0) lora_add(lm_head_lora_, d_x_norm_, d_lora_proj_, d_logits_, M, stream);
+    if (greedy_tokens) {
+        argmax_fp16_batch(d_logits_, M, cfg_.vocab_size, greedy_tokens, d_argmax_vals_, d_argmax_ids_, stream);
+    }
+}
+
+void Qwen4DecodeEngine::run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream) {
+    if (head_mode == OutputHeadMode::kNone) return;
+    run_final_hc_mixer(final_hc_mixer_, M, stream);
+    run_lm_head(M, head_mode == OutputHeadMode::kArgmax ? h_pinned_out_tok_ : nullptr, stream);
     if (head_mode == OutputHeadMode::kSampleDev && M == 1) {
         sample_logits_devmeta_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
                                    d_samp_meta_, h_pinned_out_tok_, stream,
@@ -2508,14 +2684,12 @@ void Qwen4DecodeEngine::mtp_sync_after_main(
 void Qwen4DecodeEngine::project_mtp_head(int32_t* greedy_token, hipStream_t stream) {
     if (mtp_shortlist_.signs) {
         mtp_shortlist_.project(lm_head_, d_x_norm_, d_logits_, stream);
+        if (lm_head_lora_.rank > 0) lora_add(lm_head_lora_, d_x_norm_, d_lora_proj_, d_logits_, 1, stream);
         if (greedy_token) {
             argmax_fp16(d_logits_, cfg_.vocab_size, greedy_token, d_argmax_vals_, d_argmax_ids_, stream);
         }
-    } else if (greedy_token) {
-        exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
-                                 d_argmax_vals_, d_argmax_ids_, greedy_token, 1, stream);
     } else {
-        exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
+        run_lm_head(1, greedy_token, stream);
     }
 }
 
@@ -2757,11 +2931,10 @@ int32_t Qwen4DecodeEngine::sample_from_stream_row(
                                (sampling->presence_penalty != 0.0f) ||
                                (sampling->repetition_penalty != 1.0f));
     if (!need_sampler && suppress_tok_id < 0) {
-        exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
-                                 d_argmax_vals_, d_argmax_ids_, h_pinned_out_tok_, 1, compute_stream_);
+        run_lm_head(1, h_pinned_out_tok_, compute_stream_);
     } else {
         stage_sampling_meta(sampling, step_rng_salt, suppress_tok_id, 0, nullptr, compute_stream_);
-        exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, compute_stream_);
+        run_lm_head(1, nullptr, compute_stream_);
         sample_logits_devmeta_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
                                    d_samp_meta_, h_pinned_out_tok_, compute_stream_,
                                    d_samp_stage_vals_, d_samp_stage_ids_);
@@ -4190,8 +4363,7 @@ void Qwen4DecodeEngine::run_verify_m4(int pos, hipStream_t stream) {
                         d_idx_k_caches_[l], d_idx_k_tails_[l], stream, /*use_devpos=*/false);
     }
     run_final_hc_mixer(final_hc_mixer_, 4, stream);
-    exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
-                             d_argmax_vals_, d_argmax_ids_, h_pinned_out_tok_, 4, stream);
+    run_lm_head(4, h_pinned_out_tok_, stream);
 }
 
 void Qwen4DecodeEngine::run_mtp_draft_1(int pos, hipStream_t stream) {

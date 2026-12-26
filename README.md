@@ -118,6 +118,8 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `--kv-host-layers <N>` | `0` | Keep the K/V pools of the first N QSA (full-attention) layers in pinned, coherent host RAM; any negative value offloads every QSA layer. Frees about 0.18 GiB per layer at 320K and trades PCIe reads for VRAM. |
 | `--kv-resident <tokens>` | `0` | Optional VRAM page ring per host-backed QSA layer. Before decode attention the GPU resolver copies the selected pages from the pinned host pool into the ring. Requires `--kv-host-layers` and `--continuous-batch 1`; `0` disables it. Use e.g. `40960` or `81920`. |
 | `--expert-ram-mib <MiB>` | `0` | Keep this much of the routed experts in pinned host RAM instead of VRAM. The GPU swaps in the experts decode needs. Needs a `mul1` checkpoint. |
+| `--lora <path>` | — | Apply an adapter: the directory of a PEFT adapter that changes only the output layer (`lm_head`), or a llama.cpp LoRA (`.gguf`) that rescales directions of the layer outputs. |
+| `--lora-scale <x>` | `1` | Strength of the `--lora` adapter |
 | `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots (defaults to `8` automatically when `--disk-cache-dir` is enabled without an explicit override) |
 | `--disk-cache-dir <PATH>` | — | Enable persistent Tier-2 NVMe SSD prefix & recurrent checkpoint cache at `<PATH>` |
 | `--disk-cache-gb <N>` | `32` | Tier-2 NVMe cache quota in GiB (weighted LRU eviction with reference-counted superblock GC) |
@@ -141,6 +143,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_EXPERT_RAM_MIB` | `0` | Default for `--expert-ram-mib` when the flag is not passed. |
 | `QWEN4_DISK_CACHE_DIR` | — | Default for `--disk-cache-dir` when the flag is not passed. |
 | `QWEN4_DISK_CACHE_GB` | `32` | Default for `--disk-cache-gb` when the flag is not passed. |
+| `QWEN4_LORA` / `QWEN4_LORA_SCALE` | — / `1` | Defaults for `--lora` and `--lora-scale` when the flags are not passed. |
 | `QWEN4_EXPERT_STATS` | off | Set to `1` to print expert cache counters (hits, misses, swaps) to stdout after each request. With `--continuous-batch` they cover a whole batch and are printed when it empties. |
 | `QWEN4_KV_RING_STATS` | off | Set to `1` to print per-request resident-page-ring counters (hits, misses, evictions, unresolved pages, resolve calls) to stdout. `unresolved` must stay `0`. |
 
@@ -164,6 +167,21 @@ the cache alone, since one 2048-token chunk uses most experts of a layer. The ke
 read either place, so the setting changes speed and memory but not the output. The n-gram
 table stays in RAM only if it fits next to the experts. Loading stops with an error when
 the experts and the RAM cache of that table do not fit either.
+
+`--lora` never changes the EXL3 weights:
+
+- **PEFT adapter of `lm_head`:** adds `scale * alpha / rank * B(A x)` to the logits, for the model and
+  for the MTP drafts.
+- **llama.cpp LoRA (`.gguf`) of the layer outputs:** abliteration removes the same few directions from
+  every expert of a layer, `W' = W + V^T C W`. The server applies `V^T C` once to the sum of the
+  experts, instead of running 257 LoRAs per layer. `C` is fitted at load time to the model's own
+  weights, with rank 4 at most. The directions are checked for every expert, and `C` for 16 experts
+  per layer.
+
+Any other adapter is refused at load time, since a skipped layer would go unnoticed. The adapter
+applies to every model that the server loads. Saved Tier-2 checkpoints are only valid with the
+adapter and scale that made them, and starting with others clears the cache, so give each adapter its
+own `--disk-cache-dir`.
 
 The n-gram table can be a 4-bit (9.83 GiB) or an 8-bit (19.37 GiB) `exl3_ngram_trellis`;
 the loader reads the width from the file. With `QWEN4_ENGRAM_RAM=s3fifo` only the cache
@@ -231,7 +249,7 @@ shorter reasoning, or `off` / `none` to disable thinking.
 
 ## Verification & Test Suites
 
-Eleven C++ test/benchmark binaries are built alongside `qwen4_server`:
+Twelve C++ test/benchmark binaries are built alongside `qwen4_server`:
 
 ```bash
 # Core kernel, EXL3 mul1/mcg, INT8 HC, GPU trellis Engram, WMMA, MTP, and QSA parity suites
@@ -239,6 +257,7 @@ Eleven C++ test/benchmark binaries are built alongside `qwen4_server`:
 ./build/test_phase2_ops
 ./build/test_phase3_engine
 ./build/test_phase4_wmma_mtp
+./build/test_lora
 ./build/bench_gfx1201
 
 # Tokenizer, prefix cache (Tier 1 & Tier 2 NVMe), API compatibility, and multimodal Vision suites

@@ -33,6 +33,7 @@ set(CMAKE_INSTALL_RPATH "${ROCM_PATH}/lib")
 add_library(qwen4_engine STATIC
     src/loader/safetensors.cpp
     src/loader/checkpoint_loader.cpp
+    src/loader/lora_adapter.cpp
     src/tokenizer/bpe_tokenizer.cpp
     src/engram/engram_store.cpp
     src/cache/disk_prefix_store.cpp
@@ -57,6 +58,7 @@ add_library(qwen4_engine STATIC
     src/kernels/deltanet.hip
     src/kernels/qsa_attention.hip
     src/kernels/kv_ring.hip
+    src/kernels/lora.hip
     src/kernels/expert_cache.hip
     src/kernels/sampling.hip
     src/kernels/speculative_state.hip
@@ -103,6 +105,11 @@ target_compile_options(test_exl3_parity PRIVATE -O3 -march=native -Wall -Wextra)
 add_executable(test_expert_cache tests/test_expert_cache.cpp)
 target_link_libraries(test_expert_cache PRIVATE qwen4_engine)
 target_compile_options(test_expert_cache PRIVATE -O2 -Wall -Wextra)
+
+# LoRA adapters: loaders, kernels vs CPU, and every decode path of the engine
+add_executable(test_lora tests/test_lora.cpp)
+target_link_libraries(test_lora PRIVATE qwen4_engine)
+target_compile_options(test_lora PRIVATE -O2 -march=native -Wall -Wextra)
 
 # KV streaming: resident page ring vs direct host-pool attention
 add_executable(test_kv_ring tests/test_kv_ring.cpp)
