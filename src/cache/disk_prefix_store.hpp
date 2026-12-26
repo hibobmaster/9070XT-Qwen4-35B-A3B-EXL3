@@ -279,6 +279,7 @@ private:
     std::unordered_map<Hash128, BlockEntry, Hash128Hasher> blocks_;
     uint64_t bytes_used_ = 0;
     uint64_t next_ckpt_id_ = 1;
+    uint64_t pending_save_ckpt_id_ = 0;
     std::atomic<uint64_t> protected_ckpt_id_{0};
     uint64_t journal_ops_since_compact_ = 0;
     bool journal_dirty_ = false;

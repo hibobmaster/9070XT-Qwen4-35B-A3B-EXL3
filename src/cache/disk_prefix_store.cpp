@@ -434,6 +434,7 @@ void DiskPrefixStore::reset() {
         blocks_.clear();
         bytes_used_ = 0;
         next_ckpt_id_ = 1;
+        pending_save_ckpt_id_ = 0;
         protected_ckpt_id_.store(0, std::memory_order_release);
         journal_ops_since_compact_ = 0;
         journal_dirty_ = false;
@@ -448,6 +449,7 @@ void DiskPrefixStore::clear_all() {
     ckpts_.clear();
     blocks_.clear();
     bytes_used_ = 0;
+    pending_save_ckpt_id_ = 0;
     journal_ops_since_compact_ = 0;
     journal_dirty_ = false;
     std::error_code ec;
@@ -1262,6 +1264,10 @@ uint64_t DiskPrefixStore::save_checkpoint(
         HIP_CHECK(hipEventRecord(gather_ev_, stream));
         HIP_CHECK(hipEventSynchronize(gather_ev_));
 
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_save_ckpt_id_ = ckpt_id;
+        }
         enqueue_task(std::move(task));
         if (sync_writer) {
             wait_write_idle();
@@ -1351,6 +1357,10 @@ uint64_t DiskPrefixStore::save_checkpoint(
         HIP_CHECK(hipEventRecord(gather_ev_, stream));
         HIP_CHECK(hipEventSynchronize(gather_ev_));
 
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_save_ckpt_id_ = ckpt_id;
+        }
         enqueue_task(std::move(task));
         if (sync_writer) {
             wait_write_idle();
@@ -1565,16 +1575,19 @@ void DiskPrefixStore::touch_checkpoint(uint64_t ckpt_id,
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = ckpts_.find(ckpt_id);
-        if (it == ckpts_.end()) return;
-        it->second.last_used_tick = last_used_tick;
-        it->second.hit_count = hit_count;
-        if (is_priority_boundary) it->second.is_priority_boundary = true;
-        if (has_next_tok && is_deterministic) {
-            it->second.has_next_tok = true;
-            it->second.is_deterministic = true;
-            it->second.next_tok = next_tok;
+        if (it != ckpts_.end()) {
+            it->second.last_used_tick = last_used_tick;
+            it->second.hit_count = hit_count;
+            if (is_priority_boundary) it->second.is_priority_boundary = true;
+            if (has_next_tok && is_deterministic) {
+                it->second.has_next_tok = true;
+                it->second.is_deterministic = true;
+                it->second.next_tok = next_tok;
+            }
         }
     }
+    // Always enqueue onto the single FIFO writer thread so metadata updates racing
+    // an in-flight async save_checkpoint are applied right after the save commits.
     WriteTask task;
     task.is_touch = true;
     task.rec.ckpt_id = ckpt_id;
@@ -1594,10 +1607,11 @@ void DiskPrefixStore::update_continuation(uint64_t ckpt_id,
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = ckpts_.find(ckpt_id);
-        if (it == ckpts_.end()) return;
-        it->second.is_deterministic = true;
-        it->second.det_continuation = generated_tokens;
-        it->second.det_hit_stop = hit_stop_token;
+        if (it != ckpts_.end()) {
+            it->second.is_deterministic = true;
+            it->second.det_continuation = generated_tokens;
+            it->second.det_hit_stop = hit_stop_token;
+        }
     }
     WriteTask task;
     task.is_cont = true;
@@ -1736,16 +1750,40 @@ void DiskPrefixStore::writer_loop() {
 
 void DiskPrefixStore::execute_write_task(const WriteTask& task) {
     if (task.is_touch) {
-        append_journal_touch(task.rec.ckpt_id, task.rec.last_used_tick, task.rec.hit_count,
-                             task.rec.is_priority_boundary, task.rec.has_next_tok,
-                             task.rec.is_deterministic, task.rec.next_tok);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = ckpts_.find(task.rec.ckpt_id);
+        if (it == ckpts_.end()) return;
+        it->second.last_used_tick = std::max(it->second.last_used_tick, task.rec.last_used_tick);
+        it->second.hit_count = std::max(it->second.hit_count, task.rec.hit_count);
+        if (task.rec.is_priority_boundary) it->second.is_priority_boundary = true;
+        if (task.rec.has_next_tok && task.rec.is_deterministic) {
+            it->second.has_next_tok = true;
+            it->second.is_deterministic = true;
+            it->second.next_tok = task.rec.next_tok;
+        }
+        append_journal_touch(it->second.ckpt_id, it->second.last_used_tick, it->second.hit_count,
+                             it->second.is_priority_boundary, it->second.has_next_tok,
+                             it->second.is_deterministic, it->second.next_tok);
         return;
     }
     if (task.is_cont) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = ckpts_.find(task.rec.ckpt_id);
+        if (it == ckpts_.end()) return;
+        it->second.is_deterministic = true;
+        it->second.det_continuation = task.rec.det_continuation;
+        it->second.det_hit_stop = task.rec.det_hit_stop;
         append_journal_cont(task.rec.ckpt_id, task.rec.det_continuation, task.rec.det_hit_stop);
         return;
     }
     if (!task.is_save) return;
+
+    auto clear_pending = [&] {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (pending_save_ckpt_id_ == task.rec.ckpt_id) {
+            pending_save_ckpt_id_ = 0;
+        }
+    };
 
     // 1. Write any pending superblocks gathered into io_write_slot_
     std::vector<std::pair<Hash128, uint64_t>> new_blocks;
@@ -1753,6 +1791,7 @@ void DiskPrefixStore::execute_write_task(const WriteTask& task) {
     for (const auto& pb : task.pending_blocks) {
         uint64_t fb = 0;
         if (!write_superblock_file(pb.hash, io_write_slot_.host + pb.buf_offset, fb)) {
+            clear_pending();
             return;
         }
         new_blocks.emplace_back(pb.hash, fb);
@@ -1766,11 +1805,15 @@ void DiskPrefixStore::execute_write_task(const WriteTask& task) {
                          task.tail_aligned_bytes,
                          task.pinned_recurrent,
                          ckpt_bytes)) {
+        clear_pending();
         return;
     }
 
     // 3. Commit to in-memory tables, append journal, enforce quota
     std::lock_guard<std::mutex> lk(mu_);
+    if (pending_save_ckpt_id_ == task.rec.ckpt_id) {
+        pending_save_ckpt_id_ = 0;
+    }
     for (const auto& [h, fb] : new_blocks) {
         auto& be = blocks_[h];
         if (be.refcount == 0) {
@@ -1795,7 +1838,7 @@ void DiskPrefixStore::execute_write_task(const WriteTask& task) {
 
 bool DiskPrefixStore::has_checkpoint(uint64_t ckpt_id) const {
     std::lock_guard<std::mutex> lk(mu_);
-    return ckpts_.find(ckpt_id) != ckpts_.end();
+    return pending_save_ckpt_id_ == ckpt_id || ckpts_.find(ckpt_id) != ckpts_.end();
 }
 
 DiskStoreStats DiskPrefixStore::stats() const {

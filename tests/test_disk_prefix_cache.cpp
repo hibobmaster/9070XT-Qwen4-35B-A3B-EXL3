@@ -302,6 +302,40 @@ void test_unit_mtp_lag_superblocks() {
     CHECK(h_slab_out == h_slab_b);
     CHECK(verify_pattern(dst_b, 0x55));
 
+    // 4. Async save race regression: has_checkpoint, update_continuation, and touch_checkpoint
+    //    called immediately while the ~61.5 MiB background save is still in flight must not
+    //    drop metadata or journal updates before execute_write_task commits ckpts_[id_async].
+    auto tok_async = make_seq(280, 99);
+    std::vector<int32_t> pages_async(18);
+    for (int i = 0; i < 18; ++i) pages_async[i] = i;
+    fill_pattern(pages_async, 0x77);
+    const std::vector<int32_t> expected_cont = {901, 902, 903, 904};
+    uint64_t id_async = store.save_checkpoint(
+        tok_async.data(), tok_async.size(), pages_async, h_slab_a.data(),
+        4, 0, false, false, -1, true, {}, false, nullptr, /*sync_writer=*/false);
+    CHECK(id_async != 0);
+    CHECK(store.has_checkpoint(id_async));
+    store.update_continuation(id_async, expected_cont, /*hit_stop_token=*/true);
+    store.touch_checkpoint(id_async, 99, 5, /*is_priority_boundary=*/true,
+                           /*has_next_tok=*/true, 901, /*is_deterministic=*/true);
+    store.reset();
+
+    {
+        auto recovered = store.init(dcfg);
+        auto it = std::find_if(recovered.begin(), recovered.end(),
+                               [&](const DiskCheckpointRecord& r) { return r.ckpt_id == id_async; });
+        CHECK(it != recovered.end());
+        if (it != recovered.end()) {
+            CHECK(it->is_deterministic);
+            CHECK(same_tokens(it->det_continuation, expected_cont));
+            CHECK(it->det_hit_stop);
+            CHECK(it->last_used_tick == 99);
+            CHECK(it->hit_count == 5);
+            CHECK(it->is_priority_boundary);
+            CHECK(it->has_next_tok && it->next_tok == 901);
+        }
+    }
+
     store.reset();
     HIP_CHECK(hipFree(d_slab));
     HIP_CHECK(hipFree(d_k_arr));
